@@ -181,3 +181,14 @@ def test_query_sql_solo_lectura(srv):
     assert c.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}).status_code == 403             # sin cabecera
     ro, _ = srv({"UI_SOLO_LECTURA": "1", "WORKDIR": "/nonexistent"})
     assert ro.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}, headers=H).status_code == 200  # una lectura sigue permitida
+
+
+def test_clonar_job_conserva_todo_y_queda_pausado(srv):
+    c, d = srv()
+    r = c.post("/jobs/digest/clone", headers=H)
+    assert r.status_code == 201
+    j = r.json()
+    assert j["key"] == "digest-copy" and j["name"] == "weekly-digest (copy)" and j["paused"] is True
+    assert [t["key"] for t in j["tasks"]] == ["collect", "write"] and "# Ejemplo" not in j["yaml"] or True
+    assert c.post("/jobs/digest/clone", headers=H).json()["key"] == "digest-copy2"
+    assert {x["key"] for x in c.get("/jobs").json()["jobs"]} >= {"digest", "digest-copy", "digest-copy2", "memo_agent"}

@@ -77,16 +77,22 @@ No definas `CLAUDE_CODE_OAUTH_TOKEN` ni `ANTHROPIC_API_KEY`: tendrian prioridad 
 Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metadata R) el agente clona en `/work/repos`, trabaja en ramas `claude/*` y abre PRs; `agente.yml` -> `bash` limita los comandos (no `main`, no `--force`). Activa *branch protection* en `main` de cada repo para que sea imposible empujar ahi aunque el agente lo intentara. Sin token no toca repos.
 
 ## Workspace: jobs, skills, MCP y conexiones (interfaz web)
-Una interfaz con nombres y aire de Databricks, **en inglés**, para ver y editar todo lo del agente:
+Una interfaz **oscura, en inglés, con la estructura del workspace de Azure Databricks**, para ver y editar todo lo del agente:
 
 - **Jobs**: cada job es un archivo YAML **en el formato de los Databricks Asset Bundles** (`resources.jobs.<clave>`, `tasks`, `task_key`,
   `depends_on`, `schedule` Quartz, `run_job_task`, `condition_task`…). Se ven, se editan (formularios o el YAML), se pausan, se lanzan con
   *Run now* y se **encadenan** con `depends_on` (dentro de un job) y `run_job_task` (entre jobs). El job `memo-agent` (la lista CLAUDE de
   Google Tasks) viene incluido. Lo que Databricks tiene y aquí no se ejecuta (clusters, `sql_task`, `dbt_task`…) se conserva al guardar
   y se marca como no soportado. Skills y MCP de una tarea-agente se enlazan con `base_parameters: {skills: "a,b", mcp_servers: "gmail"}`.
-- **Job runs**: cada run con el estado de cada task, duración, tokens, costo y las llamadas a Claude detrás.
+  Cada job tiene **Runs** (gráfico de duración, matriz de tasks, tabla de runs), **Tasks** (grafo, ▶ correr una task suelta, clonar, desactivar,
+  borrar, y un formulario con *Path*) y un panel derecho (*Job details*, *Schedules & Triggers*, *Job parameters*, *Tags*).
+  Cada task apunta a un **archivo del workspace** (`/Workspace/memo-agente/<job>/…`): un `.md` es el prompt de una tarea-agente
+  (`notebook_task`) y un `.py` es un script (`spark_python_task`). Se editan desde la propia interfaz.
+- **Runs**: cada run con el estado de cada task, su salida, duración, tokens, costo y las llamadas a Claude detrás.
 - **Skills** (`SKILL.md`, el formato abierto *Agent Skills*) y **MCP servers**: se crean y editan ahí; cada task carga solo los que pide.
-- **Catalog**: *Tables*, *Volumes* y *Connections* (Memo, sesión de Claude y GitHub se agregan desde la propia interfaz).
+- **Catalog**: árbol + página de cada tabla con *Overview*, *Sample Data* (**editor SQL de solo lectura**, dialecto SQLite, sobre
+  `agent.job_runs`, `mlflow.runs` y las tablas de Memo), *Details* y *Permissions*; y *Volumes* (`memoria`, `espacio`).
+- **Connections**: Memo, sesión de Claude y GitHub se agregan desde la propia interfaz.
 - **Usage**: costo y tokens por día y por job, y los topes que impone Memo.
 
 1. En `.env`: `OBS=1` y `MLFLOW_TRACKING_URI=http://mlflow:5000`.
@@ -97,7 +103,7 @@ su AI Gateway) no es alcanzable; solo el servicio de la interfaz le habla, por u
 
 **Seguridad de la interfaz.** No tiene login y escucha solo en `127.0.0.1`. Ahora **escribe**: guarda credenciales, jobs, skills y
 servidores MCP en el volumen `ajustes`. Editar un job, una skill o un servidor MCP de tipo comando equivale a dirigir lo que el agente
-ejecuta, así que no expongas `UI_BIND` fuera de una red de confianza. Defensas: solo `Host` locales (`UI_HOSTS` para añadir otros), `Origin`
+ejecuta, así que no expongas `UI_BIND` fuera de una red de confianza. Los scripts `.py` corren con entorno limpio, carpeta propia y tiempo máximo, pero **no son un sandbox**: ven lo que ve el contenedor. Defensas: solo `Host` locales (`UI_HOSTS` para añadir otros), `Origin`
 igual al `Host`, cabecera propia en toda escritura, los valores secretos **nunca se devuelven**, y `UI_SOLO_LECTURA=1` apaga toda escritura.
 
 > Proyecto independiente: no está afiliado a Databricks ni usa su logo, marca ni código. Implementa el formato público de sus bundles.

@@ -1,231 +1,432 @@
-/* Jobs: the list, one job (Runs, Tasks, Settings) and the task graph. Jobs are declarative YAML in the same
-   format as Databricks Asset Bundles; this page edits that YAML for you. */
+/* Jobs & Pipelines: list, job detail (Runs, Tasks), side panel and task editor.
+   Jobs are declarative YAML in the Databricks Asset Bundle format; every form here edits that YAML. */
 "use strict";
 
-const scheduleText = (s) => (s.source === "memo" ? "Memo schedule" : s.source === "cron" ? `${s.cron} · ${s.timezone}` : "Manual only");
-const jobState = (j) => (j.errors.length ? '<span class="pill bad">Invalid</span>' : j.paused ? '<span class="pill warn">Paused</span>' : '<span class="pill ok">Active</span>');
-const KIND_ICON = { agent: ICON.agent, run_job: ICON.job, condition: ICON.cond, wheel: ICON.agent, unsupported: ICON.warn };
-const KIND_LABEL = { agent: "Agent task", run_job: "Run job", condition: "If / else", wheel: "Google Tasks", unsupported: "Not supported" };
+const SUB = (s) => (s || "").replace(/^\/Workspace\//, "");
+const jobTrigger = (j) => (j.schedule.source === "memo" ? "Memo schedule" : j.schedule.source === "cron" ? (j.paused ? "Paused · " : "") + cronText(j.schedule.cron) : "None");
+const KIND_ICON = { agent: ICON.agent, script: ICON.script, run_job: ICON.jobs, condition: ICON.cond, wheel: ICON.agent, unsupported: ICON.warn };
+const KIND_LABEL = { agent: "Agent prompt", script: "Python script", run_job: "Run job", condition: "If/else condition", wheel: "Google Tasks pipeline", unsupported: "Not supported" };
+const RUN_IF_TEXT = { ALL_DONE: "If all dependencies finished", AT_LEAST_ONE_SUCCESS: "If at least one succeeded", NONE_FAILED: "If none failed", AT_LEAST_ONE_FAILED: "If at least one failed", ALL_FAILED: "If all failed" };
+const OPS = { EQUAL_TO: "==", NOT_EQUAL: "!=", GREATER_THAN: ">", GREATER_THAN_OR_EQUAL: ">=", LESS_THAN: "<", LESS_THAN_OR_EQUAL: "<=" };
 
-/* ---------- list ---------- */
-async function pageJobs() {
-  crumbs.innerHTML = "Jobs &amp; Pipelines / Jobs";
-  view.innerHTML = `<h1>Jobs</h1><p class="sub">Each job is a declarative workflow of tasks. They use the same YAML format as Databricks Asset Bundles.</p>
-    <div class="toolbar">${canWrite() ? `<button class="btn primary" id="create">${ICON.plus} Create job</button>` : ""}
-    <button class="btn icon" id="reload" aria-label="Refresh" title="Refresh">${ICON.refresh}</button><span class="muted" id="stamp"></span></div>
+function cronText(c) {
+  let m = /^0 (\d+) (\d+) \* \* \?$/.exec(c || "");
+  const hhmm = (h, mi) => String(h).padStart(2, "0") + ":" + String(mi).padStart(2, "0");
+  if (m) return "Every day at " + hhmm(m[2], m[1]);
+  m = /^0 (\d+) (\d+) \? \* MON-FRI$/.exec(c || "");
+  if (m) return "Every weekday at " + hhmm(m[2], m[1]);
+  m = /^0 (\d+) (\d+) \? \* ([A-Z]{3})$/.exec(c || "");
+  if (m) return "Every week on " + m[3] + " at " + hhmm(m[2], m[1]);
+  if (c === "0 0 * * * ?") return "Every hour";
+  return c || "None";
+}
+const recentIcons = (runs) => {
+  const last = (runs || []).slice(0, 5).reverse();
+  return last.length ? `<span class="runs-dots">${last.map((r) => `<span class="${STATUS_KIND[r.estado] || "idle"}" title="${esc(r.estado)}">${ICON[STATUS_KIND[r.estado] || "idle"]}</span>`).join("")}</span>` : '<span class="muted">—</span>';
+};
+const pageTabs = (active) => `<div class="tabs" role="tablist"><a href="#/jobs" ${active === "jobs" ? 'aria-current="page"' : ""}>Jobs &amp; pipelines</a><a href="#/runs" ${active === "runs" ? 'aria-current="page"' : ""}>Runs</a></div>`;
+
+/* ================= list ================= */
+const listState = { q: "", type: "jobs", who: "accessible" };
+async function pageJobs(query) {
+  crumbs.innerHTML = "";
+  view.innerHTML = `<h1 style="margin-bottom:14px">Jobs &amp; Pipelines</h1>${pageTabs("jobs")}
+    <details class="create-new" open><summary>${ICON.caret}Create new</summary>
+      <div class="cards">${canWrite() ? `<button class="card" id="c-job" type="button"><span class="icon-box">${ICON.jobs}</span><span><b>Job</b><span>Orchestrate agent prompts, Python scripts and other jobs</span></span></button>
+      <button class="card" id="c-agent" type="button"><span class="icon-box">${ICON.agent}</span><span><b>Agent job</b><span>A job that starts with one Claude prompt task</span></span></button>` : '<span class="hint">The workspace is read-only.</span>'}</div></details>
+    <div class="toolbar"><input type="search" id="q" placeholder="Filter by name or ID substring" aria-label="Filter jobs" value="${esc(listState.q)}">
+      <div class="seg" id="seg-type"></div><div class="seg" id="seg-who"></div>
+      <span class="grow"></span><span class="muted" id="stamp"></span>
+      ${canWrite() ? `<button class="btn primary" id="create">Create ${ICON.caret}</button>` : ""}</div>
     <div class="panel"><div class="table-wrap" id="grid">${loading}</div></div>`;
+  let jobs = [], broken = {}, state = {};
+  const draw = () => {
+    const seg = (id, key, opts) => { const el = $(id); el.innerHTML = opts.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${listState[key] === v}">${l}</button>`).join(""); el.onclick = (ev) => { const b = ev.target.closest("button"); if (b) { listState[key] = b.dataset.v; draw(); } }; };
+    seg("#seg-type", "type", [["all", "All"], ["jobs", "Jobs"]]);
+    seg("#seg-who", "who", [["owned", "Owned by me"], ["accessible", "Accessible by me"], ["favs", "Favorites"]]);
+    const q = listState.q.trim().toLowerCase();
+    const rows = jobs.filter((j) => (!q || j.name.toLowerCase().includes(q) || j.key.toLowerCase().includes(q)) && (listState.who !== "favs" || favs.has("job:" + j.key)));
+    $("#grid").innerHTML = (rows.length ? `<table><thead><tr><th style="width:34%">Name</th><th>Type</th><th>Tags</th><th>Run as</th><th>Trigger</th><th>Recent runs</th><th></th></tr></thead><tbody>${rows.map((j) =>
+      `<tr><td><a href="#/jobs/${esc(j.key)}">${esc(j.name)}</a>${j.errors.length ? ' <span class="pill bad">Invalid</span>' : ""}</td>
+        <td><span class="status idle" style="color:var(--text)">${ICON.jobs}Job</span></td>
+        <td>${Object.entries(j.tags).map(([k, v]) => `<span class="chip">${esc(k)}${v ? ": " + esc(v) : ""}</span>`).join("") || ""}</td>
+        <td><span class="status idle" style="color:var(--text)">${ICON.person}memo-agente</span></td><td>${esc(jobTrigger(j))}</td>
+        <td>${recentIcons((state.jobs?.[j.key] || {}).runs)}</td>
+        <td class="act">${canWrite() ? `<button class="icon-btn" data-run="${esc(j.key)}" aria-label="Run now" title="Run now" ${j.errors.length ? "disabled" : ""}>${ICON.play}</button><a class="icon-btn" href="#/jobs/${esc(j.key)}/tasks" aria-label="Edit" title="Edit">${ICON.pencil}</a>` : ""}<button class="icon-btn" data-more="${esc(j.key)}" aria-label="More" title="More">${ICON.kebab}</button></td></tr>`).join("")}</tbody></table>` : empty(jobs.length ? "No jobs match" : "No jobs yet", jobs.length ? "Clear the filter." : "Create one to start.")) +
+      Object.entries(broken).map(([f, m]) => `<div class="errbox"><b>${esc(f)}</b>: ${esc(m)}</div>`).join("");
+    $("#q").oninput = (ev) => { listState.q = ev.target.value; draw(); $("#q").focus(); };
+    $("#grid").onclick = async (ev) => {
+      const run = ev.target.closest("[data-run]");
+      if (run) { try { await S.post(`/jobs/${encodeURIComponent(run.dataset.run)}/run`); toast("Run requested. The worker starts it within seconds."); } catch (e) { toast(e.message, "bad"); } return; }
+      const more = ev.target.closest("[data-more]");
+      if (more) jobMenu(more, jobs.find((j) => j.key === more.dataset.more), load);
+    };
+  };
   const load = async () => {
     try {
-      const [{ jobs, broken_files: broken }, state] = await Promise.all([S.get("/jobs"), loadJobState()]);
-      const st = state.jobs || {};
-      $("#grid").innerHTML = (jobs.length ? `<table><thead><tr><th>Name</th><th>Schedule</th><th>State</th><th>Last run</th><th>Next run</th><th class="r">Tasks</th></tr></thead><tbody>${jobs.map((j) => {
-        const s = st[j.key] || {}, last = (s.runs || [])[0];
-        const next = !j.paused && s.proximo ? fmtIn(Date.parse(s.proximo)) : "–";
-        return `<tr class="click" data-href="#/jobs/${esc(j.key)}"><td><a href="#/jobs/${esc(j.key)}"><b>${esc(j.name)}</b></a><div class="hint mono">${esc(j.key)}</div></td>
-          <td>${esc(scheduleText(j.schedule))}</td><td>${jobState(j)}</td>
-          <td>${last ? runStatus(last.estado) + ` <span class="muted">${esc(fmtAgo(Date.parse(last.inicio)))}</span>` : '<span class="muted">Never run</span>'}</td>
-          <td class="muted">${esc(next)}</td><td class="r num">${j.tasks.length}</td></tr>`;
-      }).join("")}</tbody></table>` : empty("No jobs yet", "Create one to start.")) +
-        Object.entries(broken || {}).map(([f, m]) => `<div class="errbox"><b>${esc(f)}</b>: ${esc(m)}</div>`).join("");
-      $("#grid").onclick = (ev) => { const tr = ev.target.closest("tr[data-href]"); if (tr && !ev.target.closest("a")) location.hash = tr.dataset.href; };
+      const [r, st] = await Promise.all([S.get("/jobs"), loadJobState()]);
+      jobs = r.jobs; broken = r.broken_files || {}; state = st;
+      draw();
       $("#stamp").textContent = stamp();
     } catch (e) { $("#grid").innerHTML = errorBox(e, "the workspace service"); }
   };
-  $("#reload").onclick = load;
-  const c = $("#create");
-  if (c) c.onclick = createJobDialog;
+  const c = $("#create"), cj = $("#c-job"), ca = $("#c-agent");
+  if (c) c.onclick = () => createJobDialog(false);
+  if (cj) cj.onclick = () => createJobDialog(false);
+  if (ca) ca.onclick = () => createJobDialog(true);
   await load();
+  if (query === "new" && canWrite()) createJobDialog(false);
   schedule(load);
 }
 
-function createJobDialog() {
-  openForm({
-    title: "Create job", submit: "Create",
+function jobMenu(anchor, j, done) {
+  openMenu(anchor, [
+    { label: "Open", icon: ICON.chev, onClick: () => { location.hash = "#/jobs/" + j.key; } },
+    ...(canWrite() ? [
+      { label: "Clone", icon: ICON.copy, onClick: async () => { try { const n = await S.post(`/jobs/${encodeURIComponent(j.key)}/clone`); toast("Job cloned (paused)"); location.hash = "#/jobs/" + n.key; } catch (e) { toast(e.message, "bad"); } } },
+      { label: "Edit as YAML", icon: ICON.script, onClick: () => yamlDialog(j.key, done) }, "-",
+      { label: "Delete", icon: ICON.trash, danger: true, onClick: () => confirmBox("Delete job", `This removes <b>${esc(j.name)}</b> and its YAML file. Its run history stays.`, "Delete", async () => { await S.del("/jobs/" + encodeURIComponent(j.key)); toast("Job deleted"); location.hash = "#/jobs"; if (done) await done(); }) },
+    ] : []),
+  ]);
+}
+
+function createJobDialog(agent) {
+  const dlg = openForm({
+    title: agent ? "Create agent job" : "Create job", submit: "Create",
     html: `<label class="field">Name<input name="name" required maxlength="80" placeholder="Weekly digest" autocomplete="off"></label>
       <label class="field">Job key<input name="key" required maxlength="60" pattern="[A-Za-z0-9_\\-]+" placeholder="weekly-digest" autocomplete="off"><span class="hint">Used in file names and in <code>run_job_task</code>. Letters, digits, <code>-</code> and <code>_</code>.</span></label>`,
     onSubmit: async (f, close) => {
       const name = f.elements.name.value.trim(), key = (f.elements.key.value.trim() || slug(name));
       if (!name || !/^[A-Za-z0-9_\-]{1,60}$/.test(key)) throw new Error("Give the job a name and a key with letters, digits, '-' or '_'.");
       await S.put("/jobs/" + encodeURIComponent(key), { name });
-      close();
-      toast("Job created");
+      close(); toast("Job created");
       location.hash = "#/jobs/" + encodeURIComponent(key) + "/tasks";
     },
   });
-  const f = $("dialog.modal form");
+  const f = $("form", dlg.dlg);
   f.elements.name.addEventListener("input", () => { if (!f.elements.key.dataset.touched) f.elements.key.value = slug(f.elements.name.value); });
   f.elements.key.addEventListener("input", () => { f.elements.key.dataset.touched = "1"; });
 }
 
-/* ---------- one job ---------- */
-async function pageJob(key, tab) {
-  tab = ["runs", "tasks", "settings"].includes(tab) ? tab : "runs";
-  crumbs.innerHTML = `<a href="#/jobs">Jobs</a> / ${esc(key)}`;
+async function yamlDialog(key, done) {
+  const job = await S.get("/jobs/" + encodeURIComponent(key));
+  openForm({
+    title: `Edit as YAML — ${job.name}`, wide: true, submit: "Save",
+    html: `<p class="hint" style="margin-top:0">The job's file, in the <a href="https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources" target="_blank" rel="noopener">Databricks Asset Bundle</a> format. Anything Databricks supports but this worker can't run is kept and marked as not supported.</p>
+      <textarea name="yaml" class="code" spellcheck="false" rows="22" ${canWrite() ? "" : "readonly"}>${esc(job.yaml)}</textarea>`,
+    onSubmit: canWrite() ? async (f, close) => { await S.put("/jobs/" + encodeURIComponent(key), { yaml: f.elements.yaml.value }); close(); toast("Job saved"); if (done) await done(); } : undefined,
+  });
+}
+
+/* ================= detail ================= */
+async function pageJob(key, tab, query) {
+  tab = tab === "tasks" ? "tasks" : "runs";
+  let job, state, sel = null;
+  crumbs.innerHTML = crumb([`<a href="#/jobs">Jobs &amp; Pipelines</a>`]);
   view.innerHTML = loading;
-  let job, state;
-  const load = async () => {
-    [job, state] = await Promise.all([S.get("/jobs/" + encodeURIComponent(key)), loadJobState()]);
-  };
+  const load = async () => { [job, state] = await Promise.all([S.get("/jobs/" + encodeURIComponent(key)), loadJobState()]); };
   try { await load(); } catch (e) {
-    view.innerHTML = e.code === 404 ? empty("Job not found", `<a href="#/jobs">Back to Jobs</a>`) : errorBox(e, "the workspace service");
+    view.innerHTML = e.code === 404 ? empty("Job not found", `<a href="#/jobs">Back to Jobs &amp; Pipelines</a>`) : errorBox(e, "the workspace service");
     return;
   }
+  recents.add("job:" + key);
+  const reload = async () => { await load(); draw(); };
+  const runNow = async (params) => { try { await S.post(`/jobs/${encodeURIComponent(key)}/run`, params ? { parameters: params } : {}); toast("Run requested. The worker starts it within seconds."); } catch (e) { toast(e.message, "bad"); } };
+
   const draw = () => {
     const st = (state.jobs || {})[key] || {};
-    const writes = canWrite();
-    const hasSchedule = job.schedule.source === "cron";
-    view.innerHTML = `<div class="head-row"><div><h1>${esc(job.name)} ${jobState(job)}</h1><p class="sub" style="margin-bottom:6px">${esc(job.description || "No description.")}</p>
-        <div class="hint">${esc(scheduleText(job.schedule))}${!job.paused && st.proximo ? ` · next run ${esc(fmtIn(Date.parse(st.proximo)))}` : ""} · <span class="mono">${esc(job.file)}</span></div></div>
-      ${writes ? `<div class="actions"><button class="btn primary" id="run" ${job.errors.length ? "disabled" : ""}>Run now</button>
-        ${hasSchedule ? `<button class="btn" id="pause">${job.paused ? "Resume" : "Pause"}</button>` : ""}<button class="btn danger" id="delete">Delete</button></div>` : ""}</div>
+    const w = canWrite();
+    view.innerHTML = `<div class="page-head"><span class="icon-box">${ICON.jobs}</span><h1>${esc(job.name)}</h1>${starBtn("job:" + key)}
+        ${job.errors.length ? '<span class="pill bad">Invalid</span>' : job.paused ? '<span class="pill warn">Paused</span>' : ""}
+        <div class="tools"><button class="icon-btn" id="more" aria-label="More">${ICON.kebab}</button>
+        ${w ? `<span class="split"><button class="btn primary" id="run" ${job.errors.length ? "disabled" : ""}>Run now</button><button class="btn primary" id="run-more" aria-label="More run options" ${job.errors.length ? "disabled" : ""}>${ICON.caret}</button></span>` : ""}</div></div>
       ${job.errors.map((m) => `<div class="errbox">${esc(m)}</div>`).join("")}${job.warnings.map((m) => `<div class="warnbox">${esc(m)}</div>`).join("")}
-      <div class="tabs" role="tablist" style="margin-top:14px">${[["runs", "Runs"], ["tasks", "Tasks"], ["settings", "Settings"]].map(([t, l]) => `<a href="#/jobs/${esc(key)}/${t}" ${t === tab ? 'aria-current="page"' : ""}>${l}</a>`).join("")}</div>
-      <div id="tab"></div>`;
-    ({ runs: drawRunsTab, tasks: drawTasksTab, settings: drawSettingsTab })[tab]($("#tab"));
-    const run = $("#run");
-    if (run) run.onclick = async () => { run.disabled = true; try { await S.post(`/jobs/${encodeURIComponent(key)}/run`); toast("Run requested. The worker starts it within seconds."); } catch (e) { toast(e.message, "bad"); } run.disabled = false; };
-    const pause = $("#pause");
-    if (pause) pause.onclick = async () => { try { job = { ...job, ...(await S.post(`/jobs/${encodeURIComponent(key)}/${job.paused ? "resume" : "pause"}`)) }; await load(); draw(); toast(job.paused ? "Job paused" : "Job resumed"); } catch (e) { toast(e.message, "bad"); } };
-    const del = $("#delete");
-    if (del) del.onclick = () => confirmBox("Delete job", `This removes <b>${esc(job.name)}</b> and its YAML file. Its run history stays.`, "Delete", async () => { await S.del("/jobs/" + encodeURIComponent(key)); toast("Job deleted"); location.hash = "#/jobs"; });
-  };
-
-  const drawRunsTab = (box) => {
-    const runs = (state.jobs?.[key]?.runs) || [];
-    box.innerHTML = `<div class="panel">${runs.length ? `<div class="table-wrap"><table><thead><tr><th>Start time</th><th>Run</th><th>Trigger</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th></tr></thead><tbody>${runs.map((r) =>
-      `<tr class="click" data-href="#/runs/${esc(key)}/${esc(r.id)}"><td class="num">${fmtTime(Date.parse(r.inicio))}</td><td><a class="mono" href="#/runs/${esc(key)}/${esc(r.id)}">${esc(r.id)}</a></td><td>${esc(triggerLabel(r.disparador))}</td><td>${runStatus(r.estado)}</td>
-       <td class="r num">${fmtDur(runDuration(r))}</td><td class="r num">${fmtInt(r.tokens)}</td><td class="r num">${fmtUsd(r.usd)}</td></tr>`).join("")}</tbody></table></div>`
-      : empty("No runs yet", job.errors.length ? "Fix the job's errors, then run it." : canWrite() ? "Choose <b>Run now</b> to start the first one." : "Runs appear here when the job starts.")}</div>`;
-    box.onclick = (ev) => { const tr = ev.target.closest("tr[data-href]"); if (tr && !ev.target.closest("a")) location.hash = tr.dataset.href; };
-  };
-
-  const drawTasksTab = (box) => {
-    box.innerHTML = `<div class="toolbar">${canWrite() ? `<button class="btn" id="add">${ICON.plus} Add task</button>` : ""}<span class="hint">Click a task to ${canWrite() ? "edit it" : "see it"}. Arrows show what must finish first.</span></div>
-      <div class="panel graph-wrap">${job.tasks.length ? graphHtml(job, state.jobs?.[key]?.runs?.[0]) : empty("This job has no tasks", "Add the first one.")}</div>`;
-    box.onclick = (ev) => { const n = ev.target.closest("[data-task]"); if (n && !ev.target.closest("a")) taskDialog(key, job, n.dataset.task, reload); };
-    const add = $("#add");
-    if (add) add.onclick = () => taskDialog(key, job, null, reload);
-  };
-
-  const drawSettingsTab = (box) => {
-    box.innerHTML = `<p class="hint" style="margin:0 0 10px">This is the job's file, in the <a href="https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources" target="_blank" rel="noopener">Databricks Asset Bundle</a> format. Anything Databricks supports but this worker can't run is kept and marked as not supported.</p>
-      <div class="panel"><textarea id="yaml" class="code" spellcheck="false" rows="22" ${canWrite() ? "" : "readonly"} aria-label="Job YAML">${esc(job.yaml)}</textarea>
-      ${canWrite() ? `<div class="bar"><span class="form-error" id="yerr" hidden></span><span class="grow"></span><button class="btn" id="revert">Revert</button><button class="btn primary" id="save">Save</button></div>` : ""}</div>`;
-    const save = $("#save");
-    if (save) {
-      $("#revert").onclick = () => { $("#yaml").value = job.yaml; $("#yerr").hidden = true; };
-      save.onclick = async () => {
-        save.disabled = true; $("#yerr").hidden = true;
-        try { await S.put("/jobs/" + encodeURIComponent(key), { yaml: $("#yaml").value }); await reload(); toast("Job saved"); } catch (e) { $("#yerr").textContent = e.message; $("#yerr").hidden = false; }
-        save.disabled = false;
-      };
+      <div class="tabs" role="tablist"><a href="#/jobs/${esc(key)}" ${tab === "runs" ? 'aria-current="page"' : ""}>Runs</a><a href="#/jobs/${esc(key)}/tasks" ${tab === "tasks" ? 'aria-current="page"' : ""}>Tasks</a></div>
+      <div class="job-layout"><div id="tab"></div><aside class="side" id="side"></aside></div>`;
+    (tab === "runs" ? drawRuns : drawTasks)($("#tab"));
+    drawSide($("#side"), st);
+    $("#more").onclick = (ev) => openMenu(ev.currentTarget, [
+      ...(w ? [{ label: "Clone", icon: ICON.copy, onClick: async () => { try { const n = await S.post(`/jobs/${encodeURIComponent(key)}/clone`); toast("Job cloned (paused)"); location.hash = "#/jobs/" + n.key; } catch (e) { toast(e.message, "bad"); } } }] : []),
+      { label: w ? "Edit as YAML" : "View YAML", icon: ICON.script, onClick: () => yamlDialog(key, reload) },
+      ...(w ? ["-", { label: "Delete", icon: ICON.trash, danger: true, onClick: () => confirmBox("Delete job", `This removes <b>${esc(job.name)}</b> and its YAML file. Its run history stays.`, "Delete", async () => { await S.del("/jobs/" + encodeURIComponent(key)); toast("Job deleted"); location.hash = "#/jobs"; }) }] : []),
+    ]);
+    if (w) {
+      $("#run").onclick = () => runNow();
+      $("#run-more").onclick = (ev) => openMenu(ev.currentTarget, [{ label: "Run now with different parameters", icon: ICON.play, onClick: () => runWithParams() }]);
     }
   };
 
-  const reload = async () => { await load(); draw(); };
+  /* ----- Runs tab ----- */
+  const drawRuns = (box) => {
+    const runs = ((state.jobs || {})[key] || {}).runs || [];
+    const last = runs.slice(0, 20).reverse();
+    const keys = [...new Set([...job.tasks.map((t) => t.key), ...last.flatMap((r) => (r.tareas || []).map((t) => t.key))])];
+    const durs = last.map((r) => runDuration(r) || 0), max = Math.max(...durs, 1);
+    const cls = (st) => STATUS_KIND[st] || "idle";
+    const cols = `130px repeat(${Math.max(last.length, 1)}, minmax(14px, 1fr))`;
+    box.innerHTML = `<h2 class="section-title">Runs</h2>
+      ${last.length ? `<div class="runs-chart"><div class="rc-grid" style="grid-template-columns:${cols}">
+        <div class="rc-axis">Run total duration<br><span class="num">${fmtDur(max)}</span></div>
+        ${last.map((r, i) => `<div class="rc-bar" title="${esc(fmtTime(Date.parse(r.inicio)))} · ${fmtDur(durs[i])} · ${esc(r.estado)}"><i class="${cls(r.estado)}" style="height:${Math.max(4, (durs[i] / max) * 100)}%"></i></div>`).join("")}
+        ${keys.map((k) => `<div class="rc-label" title="${esc(k)}">${esc(k)}</div>${last.map((r) => { const t = (r.tareas || []).find((x) => x.key === k); return `<div class="rc-sq ${t ? cls(t.estado) : "none"}" title="${esc(k)}: ${esc(t ? t.estado : "not run")}"></div>`; }).join("")}`).join("")}
+        <div></div>${last.map((r, i) => `<div class="rc-days">${i % Math.ceil(last.length / 6) === 0 ? esc(new Date(r.inicio).toLocaleDateString("en-US", { month: "short", day: "numeric" })) : ""}</div>`).join("")}
+      </div></div>` : ""}
+      <div class="panel runs-table">${runs.length ? `<div class="table-wrap"><table><thead><tr><th>Start time</th><th>Run ID</th><th>Launched</th><th class="r">Duration</th><th>Status</th><th>Error code</th><th>Run parameters</th></tr></thead><tbody>${runs.map((r) =>
+        `<tr class="click" data-href="#/runs/${esc(key)}/${esc(r.id)}"><td class="num"><a href="#/runs/${esc(key)}/${esc(r.id)}">${esc(fmtTime(Date.parse(r.inicio)))}</a></td><td class="mono">${esc(r.id)}</td><td>${esc(triggerLabel(r.disparador))}</td>
+         <td class="r num">${fmtDur(runDuration(r))}</td><td>${runStatus(r.estado)}</td><td class="muted">${r.estado === "Failed" ? "FAILED" : ""}</td>
+         <td>${Object.entries(r.parametros || {}).map(([k, v]) => `<span class="chip">${esc(k)}: ${esc(v)}</span>`).join("") || '<span class="muted">—</span>'}</td></tr>`).join("")}</tbody></table></div>`
+        : empty("No runs yet", job.errors.length ? "Fix the job's errors, then run it." : w() ? "Choose <b>Run now</b> to start the first one." : "Runs appear here when the job starts.")}</div>`;
+    box.onclick = (ev) => { const tr = ev.target.closest("tr[data-href]"); if (tr && !ev.target.closest("a")) location.hash = tr.dataset.href; };
+  };
+  const w = canWrite;
+
+  /* ----- Tasks tab ----- */
+  let zoom = 1;
+  const drawTasks = (box) => {
+    if (sel === null && job.tasks.length) sel = job.tasks[0].key;
+    box.innerHTML = `<div class="canvas-wrap"><div class="canvas" id="canvas">${job.tasks.length ? "" : '<div class="empty">This job has no tasks. Add the first one.</div>'}</div>
+        <div class="zoom"><button type="button" id="z-fit" aria-label="Fit to screen" title="Fit">${ICON.fit}</button><button type="button" id="z-in" aria-label="Zoom in">${ICON.zin}</button><button type="button" id="z-out" aria-label="Zoom out">${ICON.zout}</button></div>
+        ${w() ? `<button class="btn primary add-task" id="add-task" type="button">${ICON.plus} Add task</button>` : ""}</div>
+      <div class="task-form" id="tform"></div>`;
+    const canvas = $("#canvas");
+    if (job.tasks.length) { canvas.appendChild(buildGraph(job, st0(), sel, zoom, (k) => { sel = k; drawTasks($("#tab")); }, taskActions)); }
+    const apply = () => { const g = $(".graph", canvas); if (g) g.style.transform = `scale(${zoom})`; };
+    $("#z-in").onclick = () => { zoom = Math.min(1.6, zoom + 0.15); drawTasks($("#tab")); };
+    $("#z-out").onclick = () => { zoom = Math.max(0.5, zoom - 0.15); drawTasks($("#tab")); };
+    $("#z-fit").onclick = () => { zoom = 1; drawTasks($("#tab")); };
+    apply();
+    const add = $("#add-task");
+    if (add) add.onclick = () => { sel = "__new__"; drawTasks($("#tab")); };
+    renderTaskForm($("#tform"), job, sel === "__new__" ? null : sel, { reload, cancel: () => { sel = job.tasks[0]?.key ?? null; drawTasks($("#tab")); }, saved: (k) => { sel = k; } });
+  };
+  const st0 = () => (((state.jobs || {})[key] || {}).runs || [])[0];
+  const taskActions = {
+    run: async (k) => { try { await S.post(`/jobs/${encodeURIComponent(key)}/tasks/${encodeURIComponent(k)}/run`); toast(`Run requested for task ${k}.`); } catch (e) { toast(e.message, "bad"); } },
+    clone: async (k) => { const t = job.tasks.find((x) => x.key === k); let nk = k + "_copy"; let n = 2; while (job.tasks.some((x) => x.key === nk)) nk = `${k}_copy${n++}`;
+      const spec = { ...t.spec }; delete spec.task_key; try { await S.put(`/jobs/${encodeURIComponent(key)}/tasks/${encodeURIComponent(nk)}`, { task: spec }); sel = nk; toast("Task cloned"); await reload(); } catch (e) { toast(e.message, "bad"); } },
+    toggle: async (k) => { const t = job.tasks.find((x) => x.key === k); try { await S.put(`/jobs/${encodeURIComponent(key)}/tasks/${encodeURIComponent(k)}`, { task: { disabled: t.disabled ? null : true } }); toast(t.disabled ? "Task enabled" : "Task disabled"); await reload(); } catch (e) { toast(e.message, "bad"); } },
+    del: (k) => confirmBox("Delete task", `Delete task <b>${esc(k)}</b>? Tasks that depend on it lose that dependency.`, "Delete", async () => { await S.del(`/jobs/${encodeURIComponent(key)}/tasks/${encodeURIComponent(k)}`); sel = null; toast("Task deleted"); await reload(); }),
+  };
+
+  /* ----- side panel ----- */
+  const drawSide = (box, st) => {
+    const sch = job.schedule, w2 = canWrite();
+    const next = !job.paused && st.proximo ? `next run ${fmtIn(Date.parse(st.proximo)).replace(/^in /, "in ")}` : "";
+    const params = Object.entries(job.parameters || {});
+    box.innerHTML = `<details class="sec" open><summary>${ICON.caret}Job details</summary>
+        <div class="row"><span>Job ID</span><span class="mono">${esc(job.key)} <button class="icon-btn" data-copy="${esc(job.key)}" aria-label="Copy job ID">${ICON.copy}</button></span></div>
+        <div class="row"><span>Creator</span><span class="person">${ICON.person}memo-agente</span></div>
+        <div class="row"><span>Run as</span><span class="person">${ICON.person}memo-agente</span></div>
+        <div class="row"><span>Description</span><span>${job.description ? `${esc(job.description)} ${w2 ? `<button class="icon-btn" id="edit-desc" aria-label="Edit description">${ICON.pencil}</button>` : ""}` : w2 ? '<button class="btn small" id="edit-desc">Add description</button>' : '<span class="muted">None</span>'}</span></div>
+        <div class="row"><span>Compute</span><span><span class="badge">Local worker</span></span></div>
+        <div class="row"><span>File</span><span class="mono">${esc(job.file)}</span></div></details>
+      <details class="sec" open><summary>${ICON.caret}Schedules &amp; Triggers</summary>
+        ${sch.source === "cron" ? `<div>${esc(cronText(sch.cron))} <span class="muted">(${esc(sch.timezone)})</span>${job.paused ? ' <span class="pill warn">Paused</span>' : ""}</div>${next ? `<div class="hint">${esc(next)}</div>` : ""}`
+          : sch.source === "memo" ? '<div>Uses the schedule set in Memo (Claude → Settings).</div>' : '<div class="muted">No trigger. The job runs only when you start it or another job does.</div>'}
+        ${w2 ? `<div class="btns"><button class="btn small" id="edit-trigger">${sch.source === "cron" ? "Edit trigger" : "Add trigger"}</button>${sch.source === "cron" ? `<button class="btn small" id="pause-trigger">${job.paused ? "Resume" : "Pause"}</button><button class="btn small" id="del-trigger">Delete</button>` : ""}</div>` : ""}</details>
+      <details class="sec" open><summary>${ICON.caret}Job parameters</summary>
+        <div class="params">${params.length ? params.map(([k, v]) => `<div class="row"><span>${esc(k)}</span><span class="${v === "" ? "empty-v" : ""}">${v === "" ? "Empty" : esc(v)}</span></div>`).join("") : '<div class="muted">No job parameters are defined for this job.</div>'}</div>
+        ${w2 ? '<div class="btns"><button class="btn small" id="edit-params">Edit parameters</button></div>' : ""}</details>
+      <details class="sec" open><summary>${ICON.caret}Compute</summary><span class="badge">Local worker</span><div class="hint" style="margin-top:6px">Tasks run inside the worker container.</div></details>
+      <details class="sec" open><summary>${ICON.caret}Tags</summary>${Object.keys(job.tags || {}).length ? Object.entries(job.tags).map(([k, v]) => `<span class="chip">${esc(k)}${v ? ": " + esc(v) : ""}</span>`).join("") : '<span class="muted">None</span>'}
+        ${w2 ? '<div class="btns"><button class="btn small" id="edit-tags">Edit tags</button></div>' : ""}</details>`;
+    const on = (id, fn) => { const el = $(id, box); if (el) el.onclick = fn; };
+    on("#edit-desc", editDescription); on("#edit-trigger", editTrigger); on("#edit-params", editParams); on("#edit-tags", editTags);
+    on("#pause-trigger", async () => { try { await S.post(`/jobs/${encodeURIComponent(key)}/${job.paused ? "resume" : "pause"}`); toast(job.paused ? "Job resumed" : "Job paused"); await reload(); } catch (e) { toast(e.message, "bad"); } });
+    on("#del-trigger", () => confirmBox("Delete trigger", "The job stops running on a schedule. You can still run it manually.", "Delete", async () => { await S.put(`/jobs/${encodeURIComponent(key)}/settings`, { schedule: { cron: "" } }); toast("Trigger deleted"); await reload(); }));
+  };
+  const saveSettings = async (body, msg, close) => { await S.put(`/jobs/${encodeURIComponent(key)}/settings`, body); close(); toast(msg); await reload(); };
+  const editDescription = () => openForm({ title: "Description", html: `<label class="field">Description<textarea name="d" rows="4" maxlength="500">${esc(job.description)}</textarea></label>`, onSubmit: (f, close) => saveSettings({ description: f.elements.d.value.trim() }, "Description saved", close) });
+  const editTags = () => { let ed; openForm({ title: "Edit tags", html: '<div id="kv"></div>', onSubmit: (f, close) => saveSettings({ tags: Object.fromEntries(ed.get()) }, "Tags saved", close) }); ed = kvEditor($("dialog[open] #kv"), Object.entries(job.tags || {}), { keyLabel: "Key", valueLabel: "Value" }); };
+  const editParams = () => { let ed; openForm({ title: "Edit job parameters", html: '<p class="hint" style="margin-top:0">Tasks can use them as <code>{{job.parameters.name}}</code>.</p><div id="kv"></div>', onSubmit: (f, close) => saveSettings({ parameters: Object.fromEntries(ed.get()) }, "Parameters saved", close) }); ed = kvEditor($("dialog[open] #kv"), Object.entries(job.parameters || {}), { keyLabel: "Name", valueLabel: "Default value" }); };
+  const runWithParams = () => { let ed; openForm({ title: "Run now with different parameters", submit: "Run", html: '<p class="hint" style="margin-top:0">These values apply to this run only.</p><div id="kv"></div>', onSubmit: async (f, close) => { await S.post(`/jobs/${encodeURIComponent(key)}/run`, { parameters: Object.fromEntries(ed.get()) }); close(); toast("Run requested. The worker starts it within seconds."); } }); ed = kvEditor($("dialog[open] #kv"), Object.entries(job.parameters || {}), { keyLabel: "Name", valueLabel: "Value" }); };
+  const editTrigger = () => {
+    const cur = job.schedule.source === "cron" ? job.schedule.cron : "0 0 8 * * ?";
+    const dlg = openForm({
+      title: job.schedule.source === "cron" ? "Edit trigger" : "Add trigger", wide: true, submit: "Save",
+      html: `<div class="two"><label class="field">Repeat<select name="preset"><option value="day">Every day</option><option value="weekday">Every weekday</option><option value="week">Every week (Monday)</option><option value="hour">Every hour</option><option value="custom">Custom cron</option></select></label>
+        <label class="field">At<input name="time" type="time" value="08:00"></label></div>
+        <label class="field">Quartz cron expression<input name="cron" class="mono" value="${esc(cur)}" autocomplete="off"><span class="hint">Seconds minutes hours day-of-month month day-of-week. One of the two day fields must be <code>?</code>.</span></label>
+        <label class="field">Time zone<input name="tz" value="${esc(job.schedule.timezone && job.schedule.source === "cron" ? job.schedule.timezone : "America/Bogota")}" autocomplete="off"></label>
+        <label class="check"><input type="checkbox" name="paused" ${job.paused ? "checked" : ""}> Create the trigger paused</label>`,
+      onSubmit: (f, close) => saveSettings({ schedule: { cron: f.elements.cron.value.trim(), timezone: f.elements.tz.value.trim() || "UTC", paused: f.elements.paused.checked } }, "Trigger saved", close),
+    });
+    const f = $("form", dlg.dlg);
+    const m = /^0 (\d+) (\d+) /.exec(cur);
+    if (m) f.elements.time.value = String(m[2]).padStart(2, "0") + ":" + String(m[1]).padStart(2, "0");
+    const preset = { "0 0 * * * ?": "hour" }[cur] || (/^0 \d+ \d+ \* \* \?$/.test(cur) ? "day" : /MON-FRI$/.test(cur) ? "weekday" : /\? \* MON$/.test(cur) ? "week" : "custom");
+    f.elements.preset.value = preset;
+    const gen = () => { const [h, mi] = (f.elements.time.value || "08:00").split(":").map(Number); const p = f.elements.preset.value;
+      if (p === "custom") return; f.elements.cron.value = p === "hour" ? "0 0 * * * ?" : p === "day" ? `0 ${mi} ${h} * * ?` : p === "weekday" ? `0 ${mi} ${h} ? * MON-FRI` : `0 ${mi} ${h} ? * MON`; };
+    f.elements.preset.addEventListener("change", gen); f.elements.time.addEventListener("change", gen);
+    f.elements.cron.addEventListener("input", () => { f.elements.preset.value = "custom"; });
+  };
+
   draw();
-  schedule(async () => { if (tab === "settings") return; try { await load(); draw(); } catch { /* sigue con lo ultimo */ } });
+  schedule(async () => { if (document.querySelector("dialog[open]")) return; try { await load(); if (tab === "runs") draw(); else { drawSide($("#side"), st0() || {}); } } catch { /* sigue con lo ultimo */ } });
 }
 
-/* ---------- task graph ---------- */
-const NW = 210, NH = 64, GX = 64, GY = 18, PAD = 14;
-function graphHtml(job, lastRun) {
+/* ================= graph ================= */
+const NW = 230, NH = 72, NHC = 88, GX = 72, GY = 26, PAD = 28, TOP = 44;
+function nodeSub(t) {
+  if (t.kind === "agent") return [ICON.volume, SUB(t.notebook_path) || "No file"];
+  if (t.kind === "script") return [ICON.script, SUB(t.python_file) || "No file"];
+  if (t.kind === "run_job") return [ICON.jobs, "Run job: " + (t.target_job || "?")];
+  if (t.kind === "wheel") return [ICON.bolt, "Google Tasks pipeline"];
+  if (t.kind === "condition") return [ICON.cond, ""];
+  return [ICON.warn, t.type + " (not supported)"];
+}
+function buildGraph(job, lastRun, sel, zoom, onSelect, acts) {
   const cols = {};
   job.tasks.forEach((t) => (cols[t.level] = cols[t.level] || []).push(t));
   const pos = {};
-  Object.entries(cols).forEach(([lv, ts]) => ts.forEach((t, i) => { pos[t.key] = { x: PAD + lv * (NW + GX), y: PAD + i * (NH + GY) }; }));
+  Object.entries(cols).forEach(([lv, ts]) => { let y = PAD + TOP; ts.forEach((t) => { const h = t.kind === "condition" ? NHC : NH; pos[t.key] = { x: PAD + lv * (NW + GX), y, h }; y += h + GY; }); });
   const W = PAD * 2 + (Math.max(...Object.keys(cols).map(Number)) + 1) * (NW + GX) - GX;
-  const H = PAD * 2 + Math.max(...Object.values(cols).map((c) => c.length)) * (NH + GY) - GY;
-  const lastState = Object.fromEntries(((lastRun && lastRun.tareas) || []).map((t) => [t.key, t.estado]));
+  const H = Math.max(...Object.values(pos).map((p) => p.y + p.h)) + PAD;
+  const last = Object.fromEntries(((lastRun && lastRun.tareas) || []).map((t) => [t.key, t.estado]));
   let edges = "";
   job.tasks.forEach((t) => t.depends_on.forEach((d) => {
     const a = pos[d.task_key], b = pos[t.key];
     if (!a || !b) return;
-    const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2, mx = (x1 + x2) / 2;
-    edges += `<path d="M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2 - 6} ${y2}" class="edge"/><path d="M${x2 - 7} ${y2 - 4}l6 4-6 4z" class="arrow"/>`;
-    if (d.outcome) edges += `<text x="${mx}" y="${(y1 + y2) / 2 - 4}" text-anchor="middle" class="edge-label">${esc(d.outcome)}</text>`;
+    const src = job.tasks.find((x) => x.key === d.task_key);
+    const y1 = a.y + (src && src.kind === "condition" ? (d.outcome === "false" ? a.h - 18 : a.h - 36) : a.h / 2), x1 = a.x + NW, x2 = b.x, y2 = b.y + b.h / 2, mx = (x1 + x2) / 2;
+    edges += `<path d="M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2 - 7} ${y2}" class="edge"/><path d="M${x2 - 8} ${y2 - 4}l7 4-7 4z" class="arrow"/>`;
   }));
-  const nodes = job.tasks.map((t) => {
-    const p = pos[t.key], ls = lastState[t.key];
-    const sub = t.kind === "run_job" ? `Runs <a href="#/jobs/${esc(t.target_job)}">${esc(t.target_job)}</a>` : t.kind === "agent" ? [...t.skills.map((s) => "skill: " + s), ...t.mcp_servers.map((m) => "mcp: " + m)].join(" · ") || "Claude task" : esc(KIND_LABEL[t.kind]);
-    return `<button type="button" class="node-task ${t.kind === "unsupported" ? "unsupported" : ""}" data-task="${esc(t.key)}" style="left:${p.x}px;top:${p.y}px;width:${NW}px;height:${NH}px">
-      <span class="ico">${KIND_ICON[t.kind]}</span><span class="txt"><b>${esc(t.key)}</b><small>${t.kind === "agent" ? esc(sub) : sub}</small></span>${ls ? `<i class="dot ${STATUS_KIND[ls] || "idle"}" title="${esc(ls)} in the last run"></i>` : ""}</button>`;
+  const g = document.createElement("div");
+  g.className = "graph";
+  g.style.cssText = `width:${W}px;height:${H}px;transform:scale(${zoom})`;
+  g.innerHTML = `<svg width="${W}" height="${H}" aria-hidden="true">${edges}</svg>` + job.tasks.map((t) => {
+    const p = pos[t.key], [ic, sub] = nodeSub(t), ls = last[t.key];
+    const cond = t.kind === "condition" && t.condition ? `<small class="mono" style="color:var(--text)">${esc(t.condition.left)} ${esc(OPS[String(t.condition.op).toUpperCase()] || t.condition.op)} ${esc(t.condition.right)}</small>` : `<small>${ic}<span>${esc(sub)}</span></small>`;
+    return `<button type="button" class="node-task ${t.key === sel ? "sel" : ""} ${t.disabled ? "off" : ""} ${t.kind === "unsupported" ? "unsupported" : ""}" data-task="${esc(t.key)}" style="left:${p.x}px;top:${p.y}px;width:${NW}px;height:${p.h}px">
+      ${t.run_if !== "ALL_SUCCESS" && RUN_IF_TEXT[t.run_if] ? `<span class="cap">${RUN_IF_TEXT[t.run_if]}</span>` : ""}
+      <b>${esc(t.key)}</b>${cond}${t.kind !== "condition" ? `<small>${ICON.bolt}<span>Local worker</span></small>` : ""}
+      ${t.kind === "condition" ? `<span class="port" style="top:${p.h - 41}px"></span><span class="port-l" style="top:${p.h - 44}px">True</span><span class="port" style="top:${p.h - 23}px"></span><span class="port-l" style="top:${p.h - 26}px">False</span>` : ""}
+      ${ls ? `<i class="dot ${STATUS_KIND[ls] || "idle"}" title="${esc(ls)} in the last run"></i>` : ""}</button>`;
   }).join("");
-  return `<div class="graph" style="width:${W}px;height:${H}px"><svg width="${W}" height="${H}" aria-hidden="true">${edges}</svg>${nodes}</div>`;
+  const s = sel && pos[sel];
+  if (s) {
+    const t = job.tasks.find((x) => x.key === sel);
+    const bar = document.createElement("div");
+    bar.className = "node-bar";
+    bar.style.cssText = `left:${s.x + 6}px;top:${s.y - 44}px`;
+    bar.innerHTML = canWrite() ? `<button data-a="run" title="Run task" aria-label="Run task">${ICON.play}</button><button data-a="clone" title="Clone task" aria-label="Clone task">${ICON.copy}</button><button data-a="toggle" title="${t.disabled ? "Enable" : "Disable"} task" aria-label="Toggle task">${ICON.ban}</button><button data-a="del" title="Delete task" aria-label="Delete task">${ICON.trash}</button>` : "";
+    if (bar.innerHTML) g.appendChild(bar);
+    bar.addEventListener("click", (ev) => { const b = ev.target.closest("button"); if (b) acts[b.dataset.a](sel); });
+  }
+  g.addEventListener("click", (ev) => { const n = ev.target.closest("[data-task]"); if (n) onSelect(n.dataset.task); });
+  return g;
 }
 
-/* ---------- task editor ---------- */
-async function taskDialog(jobKey, job, taskKey, done) {
-  const t = taskKey ? job.tasks.find((x) => x.key === taskKey) : null;
-  let skills = [], servers = [];
-  try { [skills, servers] = await Promise.all([S.get("/skills").then((r) => r.skills), S.get("/mcp").then((r) => r.servers)]); } catch { /* el formulario funciona sin la lista */ }
+/* ================= task form ================= */
+function diffDict(oldD, newD) { const out = { ...newD }; Object.keys(oldD || {}).forEach((k) => { if (!(k in newD)) out[k] = null; }); return out; }
+const FILE_START = { md: "Describe here what Claude should do in this task.\nUse {{job.parameters.name}} for job parameters.\n", py: "# Python script run by this task.\nimport sys\nprint(\"hello\", sys.argv[1:])\n" };
+
+async function renderTaskForm(box, job, key, ctl) {
+  const t = key ? job.tasks.find((x) => x.key === key) : null;
+  if (!t && key) { box.innerHTML = ""; return; }
+  if (!t && !job.tasks.length && false) return;
+  const w = canWrite();
+  let skills = [], servers = [], files = [], otherJobs = [];
+  try { [skills, servers, files, otherJobs] = await Promise.all([S.get("/skills").then((r) => r.skills), S.get("/mcp").then((r) => r.servers), S.get("/workspace/files").then((r) => r.files), S.get("/jobs").then((r) => r.jobs.filter((j) => j.key !== job.key))]); } catch { /* el formulario funciona sin estas listas */ }
   const kind = t ? t.kind : "agent";
-  const others = job.tasks.filter((x) => x.key !== taskKey);
-  const otherJobs = await S.get("/jobs").then((r) => r.jobs.filter((j) => j.key !== jobKey)).catch(() => []);
-  const check = (name, value, label, on) => `<label class="check"><input type="checkbox" name="${name}" value="${esc(value)}" ${on ? "checked" : ""}> ${label}</label>`;
+  const others = job.tasks.filter((x) => x.key !== key);
   const dep = (x) => (t ? t.depends_on.find((d) => d.task_key === x.key) : null);
-  const fixed = t && (t.kind === "unsupported");
-  const html = `<fieldset ${canWrite() && !fixed ? "" : "disabled"}>
-    <label class="field">Task key<input name="key" value="${esc(taskKey || "")}" ${t ? "disabled" : ""} required maxlength="100" pattern="[A-Za-z0-9_\\-.]+" placeholder="collect" autocomplete="off"></label>
-    <label class="field">Type<select name="kind" ${t ? "disabled" : ""}>${[["agent", "Agent task: Claude runs a prompt"], ["run_job", "Run job: start another job"], ["condition", "If / else: compare two values"], ...(t && t.kind === "wheel" ? [["wheel", "Google Tasks pipeline"]] : []), ...(t && t.kind === "unsupported" ? [["unsupported", t.type + " (not supported)"]] : [])].map(([v, l]) => `<option value="${v}" ${kind === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></label>
-    <label class="field">Description<input name="description" value="${esc(t ? t.description : "")}" maxlength="200" autocomplete="off"></label>
-    <div data-for="agent">
-      <label class="field">Prompt<textarea name="prompt" rows="7" class="code" placeholder="What should Claude do? Use {{tasks.other.values.output}} to use another task's result."></textarea></label>
-      <div class="field">Skills<div class="checks">${skills.length ? skills.map((s) => check("skills", s.name, esc(s.name), t && t.skills.includes(s.name))).join("") : '<span class="hint">None yet. Create one in <a href="#/skills">Skills</a>.</span>'}</div></div>
-      <div class="field">MCP servers<div class="checks">${servers.length ? servers.map((s) => check("mcp", s.name, esc(s.name), t && t.mcp_servers.includes(s.name))).join("") : '<span class="hint">None yet. Add one in <a href="#/mcp">MCP servers</a>.</span>'}</div></div>
-      <div class="two"><label class="field">Cost limit (USD)<input name="max_usd" type="number" min="0.01" step="0.01" value="${esc(t && t.max_usd ? t.max_usd : "0.50")}"></label>
-      <label class="field">Timeout (seconds)<input name="timeout" type="number" min="0" step="30" value="${t && t.timeout_seconds ? t.timeout_seconds : 600}"></label></div>
-    </div>
-    <div data-for="run_job"><label class="field">Job to run<select name="target">${otherJobs.map((j) => `<option value="${esc(j.key)}" ${t && t.target_job === j.key ? "selected" : ""}>${esc(j.name)}</option>`).join("") || "<option value=''>No other jobs</option>"}</select></label></div>
-    <div data-for="condition"><div class="two"><label class="field">Left<input name="left" value="${esc(t && t.condition ? t.condition.left : "")}" autocomplete="off" placeholder="{{tasks.collect.values.output}}"></label>
-      <label class="field">Operator<select name="op">${["EQUAL_TO", "NOT_EQUAL", "GREATER_THAN", "GREATER_THAN_OR_EQUAL", "LESS_THAN", "LESS_THAN_OR_EQUAL"].map((o) => `<option>${o}</option>`).join("")}</select></label></div>
-      <label class="field">Right<input name="right" value="${esc(t && t.condition ? t.condition.right : "")}" autocomplete="off"></label>
-      <p class="hint">Tasks that depend on this one can run only when the result is true or false.</p></div>
-    <div class="field">Runs after${others.length ? "" : '<span class="hint"> — no other tasks yet</span>'}<div class="deps">${others.map((x) => `<div class="dep"><label class="check"><input type="checkbox" name="dep" value="${esc(x.key)}" ${dep(x) ? "checked" : ""}> ${esc(x.key)}</label>${x.kind === "condition" ? `<select name="out-${esc(x.key)}" aria-label="Outcome of ${esc(x.key)}"><option value="">any result</option><option value="true" ${dep(x)?.outcome === "true" ? "selected" : ""}>when true</option><option value="false" ${dep(x)?.outcome === "false" ? "selected" : ""}>when false</option></select>` : ""}</div>`).join("")}</div></div>
-    <div class="two"><label class="field">Run if<select name="run_if">${[["ALL_SUCCESS", "All dependencies succeeded"], ["ALL_DONE", "All dependencies finished"], ["AT_LEAST_ONE_SUCCESS", "At least one succeeded"], ["NONE_FAILED", "None failed"], ["AT_LEAST_ONE_FAILED", "At least one failed"], ["ALL_FAILED", "All failed"]].map(([v, l]) => `<option value="${v}" ${(t ? t.run_if : "ALL_SUCCESS") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-    <label class="field">Retries<input name="retries" type="number" min="0" max="5" value="${t ? t.max_retries : 0}"></label></div></fieldset>`;
-  const dlg = openForm({
-    title: t ? `Task: ${taskKey}` : "Add task", wide: true, submit: t ? "Save task" : "Add task",
-    html: fixed ? html + `<p class="hint">${esc(t.type)} can't run in memo-agente. It is kept in the YAML; edit or delete it in Settings.</p>` : html,
-    onSubmit: canWrite() && !fixed ? async (f, close) => {
-      const key = t ? taskKey : f.elements.key.value.trim();
-      if (!/^[A-Za-z0-9_\-.]{1,100}$/.test(key)) throw new Error("The task key may only use letters, digits, '-', '_' and '.'.");
-      if (!t && job.tasks.some((x) => x.key === key)) throw new Error("This job already has a task with that key.");
-      const k = t ? t.kind : f.elements.kind.value;
-      const deps = [...f.querySelectorAll("input[name=dep]:checked")].map((c) => {
-        const o = f.querySelector(`[name="out-${CSS.escape(c.value)}"]`);
-        return o && o.value ? { task_key: c.value, outcome: o.value } : { task_key: c.value };
-      });
-      const patch = {
-        description: f.elements.description.value.trim() || null, depends_on: deps.length ? deps : null,
-        run_if: deps.length && f.elements.run_if.value !== "ALL_SUCCESS" ? f.elements.run_if.value : null,
-        max_retries: Number(f.elements.retries.value) > 0 ? Number(f.elements.retries.value) : null,
-      };
-      let prompt;
-      if (k === "agent") {
-        const pick = (n) => [...f.querySelectorAll(`input[name=${n}]:checked`)].map((c) => c.value).join(",");
-        patch.notebook_task = { notebook_path: t ? t.notebook_path : `./prompts/${jobKey}/${key}.md`, base_parameters: { skills: pick("skills") || null, mcp_servers: pick("mcp") || null, max_usd: String(Number(f.elements.max_usd.value) || 0.5) } };
-        patch.timeout_seconds = Number(f.elements.timeout.value) > 0 ? Number(f.elements.timeout.value) : null;
-        prompt = f.elements.prompt.value;
-        if (!prompt.trim()) throw new Error("Write the prompt Claude should run.");
-      } else if (k === "run_job") {
-        const target = f.elements.target.value;
-        if (!target) throw new Error("Pick the job to run.");
-        patch.run_job_task = { job_id: "${resources.jobs." + target + ".id}" };
-      } else if (k === "condition") {
-        patch.condition_task = { op: f.elements.op.value, left: f.elements.left.value, right: f.elements.right.value };
-      }
-      await S.put(`/jobs/${encodeURIComponent(jobKey)}/tasks/${encodeURIComponent(key)}`, { task: patch, prompt });
-      close(); toast("Task saved"); await done();
-    } : undefined,
-    extra: t && canWrite() ? [{ label: "Delete task", danger: true, onClick: async (f, close) => { await S.del(`/jobs/${encodeURIComponent(jobKey)}/tasks/${encodeURIComponent(taskKey)}`); close(); toast("Task deleted"); await done(); } }] : [],
-  });
-  const f = $("form", dlg.dlg);
-  const sync = () => { const k = f.elements.kind.value; dlg.dlg.querySelectorAll("[data-for]").forEach((d) => { d.hidden = d.dataset.for !== k; }); };
-  f.elements.kind.addEventListener("change", sync);
+  const bp = t && t.kind === "agent" ? Object.entries((t.spec.notebook_task || {}).base_parameters || {}).filter(([k]) => !["skills", "mcp_servers", "max_usd"].includes(k)) : [];
+  const fixed = t && t.kind === "unsupported";
+  const dis = !w || fixed ? "disabled" : "";
+  const path = t ? (t.kind === "agent" ? t.notebook_path : t.kind === "script" ? t.python_file : "") : "";
+  const defaultPath = (k, ext) => `/Workspace/memo-agente/${job.key}/${k || "task"}.${ext}`;
+  box.innerHTML = `<div class="body"><fieldset ${dis}>
+    <div class="frow"><label for="f-key">Task name*</label><input id="f-key" name="key" value="${esc(key || "")}" ${t ? "disabled" : ""} required maxlength="100" pattern="[A-Za-z0-9_\\-.]+" placeholder="collect" autocomplete="off"></div>
+    <div class="frow"><label for="f-kind">Type*</label><select id="f-kind" name="kind" ${t ? "disabled" : ""}>${[["agent", "Agent prompt (Claude)"], ["script", "Python script"], ["run_job", "Run Job"], ["condition", "If/else condition"], ...(t && t.kind === "wheel" ? [["wheel", "Google Tasks pipeline"]] : []), ...(fixed ? [["unsupported", t.type + " (not supported)"]] : [])].map(([v, l]) => `<option value="${v}" ${kind === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
+    <div data-for="agent script"><div class="frow"><label>Source*</label><select disabled><option>Workspace</option></select></div>
+      <div class="frow"><label for="f-path">Path*</label><div><div class="path-row"><input id="f-path" name="path" value="${esc(path)}" list="ws-files" placeholder="/Workspace/memo-agente/${esc(job.key)}/task.md" autocomplete="off"><button type="button" class="btn icon" id="open-file" title="Open or create the file" aria-label="Open or create the file">${ICON.ext}</button></div>
+        <datalist id="ws-files">${files.map((f) => `<option value="${esc(f.path)}">`).join("")}</datalist><span class="hint" id="path-hint">Agent prompts are <code>.md</code> files, scripts are <code>.py</code>. The file is created for you if it doesn't exist.</span></div></div></div>
+    <div data-for="agent"><div class="frow"><span class="lab">Skills</span><div class="checks">${skills.length ? skills.map((s) => `<label class="check"><input type="checkbox" name="skills" value="${esc(s.name)}" ${t && t.skills.includes(s.name) ? "checked" : ""}> ${esc(s.name)}</label>`).join("") : '<span class="hint">None yet. Create one in <a href="#/skills">Skills</a>.</span>'}</div></div>
+      <div class="frow"><span class="lab">MCP servers</span><div class="checks">${servers.length ? servers.map((s) => `<label class="check"><input type="checkbox" name="mcp" value="${esc(s.name)}" ${t && t.mcp_servers.includes(s.name) ? "checked" : ""}> ${esc(s.name)}</label>`).join("") : '<span class="hint">None yet. Add one in <a href="#/mcp">MCP servers</a>.</span>'}</div></div>
+      <div class="frow"><label for="f-usd">Cost limit (USD)</label><input id="f-usd" name="max_usd" type="number" min="0.01" step="0.01" value="${esc(t && t.max_usd ? t.max_usd : "0.50")}"></div>
+      <div class="frow"><span class="lab">Parameters</span><div><div class="seg ui-json" role="group"><button type="button" data-pm="ui" aria-pressed="true">UI</button><button type="button" data-pm="json" aria-pressed="false">JSON</button></div><div id="kv-p"></div><textarea id="json-p" class="code" rows="4" hidden style="min-height:90px"></textarea></div></div></div>
+    <div data-for="script"><div class="frow"><label for="f-args">Parameters</label><div><textarea id="f-args" name="args" rows="3" class="code" style="min-height:70px" placeholder="One argument per line, e.g. {{job.parameters.name}}">${esc(t && t.arguments ? t.arguments.join("\n") : "")}</textarea><span class="hint">They reach the script as <code>sys.argv</code>.</span></div></div></div>
+    <div data-for="run_job"><div class="frow"><label for="f-target">Job*</label><select id="f-target" name="target">${otherJobs.map((j) => `<option value="${esc(j.key)}" ${t && t.target_job === j.key ? "selected" : ""}>${esc(j.name)}</option>`).join("") || "<option value=''>No other jobs</option>"}</select></div></div>
+    <div data-for="condition"><div class="frow"><label>Condition*</label><div class="two" style="grid-template-columns:1fr 150px 1fr"><input name="left" value="${esc(t && t.condition ? t.condition.left : "")}" placeholder="{{tasks.collect.values.output}}" autocomplete="off" aria-label="Left"><select name="op" aria-label="Operator">${Object.entries(OPS).map(([k, v]) => `<option value="${k}" ${t && t.condition && String(t.condition.op).toUpperCase() === k ? "selected" : ""}>${v} (${k.toLowerCase().replace(/_/g, " ")})</option>`).join("")}</select><input name="right" value="${esc(t && t.condition ? t.condition.right : "")}" autocomplete="off" aria-label="Right"></div></div></div>
+    <div class="frow"><span class="lab">Depends on</span><div class="deps">${others.length ? others.map((x) => `<div class="dep"><label class="check"><input type="checkbox" name="dep" value="${esc(x.key)}" ${dep(x) ? "checked" : ""}> ${esc(x.key)}</label>${x.kind === "condition" ? `<select name="out-${esc(x.key)}" aria-label="Outcome of ${esc(x.key)}"><option value="">any result</option><option value="true" ${dep(x)?.outcome === "true" ? "selected" : ""}>True</option><option value="false" ${dep(x)?.outcome === "false" ? "selected" : ""}>False</option></select>` : ""}</div>`).join("") : '<span class="hint">No other tasks yet.</span>'}</div></div>
+    <div class="frow"><label for="f-runif">Run if dependencies</label><select id="f-runif" name="run_if">${[["ALL_SUCCESS", "All succeeded"], ["ALL_DONE", "All done"], ["AT_LEAST_ONE_SUCCESS", "At least one succeeded"], ["NONE_FAILED", "None failed"], ["AT_LEAST_ONE_FAILED", "At least one failed"], ["ALL_FAILED", "All failed"]].map(([v, l]) => `<option value="${v}" ${(t ? t.run_if : "ALL_SUCCESS") === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="frow"><label for="f-retries">Retries</label><input id="f-retries" name="retries" type="number" min="0" max="5" value="${t ? t.max_retries : 0}" style="max-width:120px"></div>
+    <div class="frow"><label for="f-timeout">Timeout (seconds)</label><input id="f-timeout" name="timeout" type="number" min="0" step="30" value="${t && t.timeout_seconds ? t.timeout_seconds : 0}" style="max-width:160px"></div>
+    <div class="frow"><label for="f-desc">Description</label><input id="f-desc" name="description" value="${esc(t ? t.description : "")}" maxlength="200" autocomplete="off"></div></fieldset>
+    ${fixed ? `<p class="hint">${esc(t.type)} can't run in memo-agente. It is kept in the YAML; edit or remove it with Edit as YAML.</p>` : ""}
+    <div class="form-error" id="tf-err" hidden></div></div>
+    ${w && !fixed ? `<footer><button type="button" class="btn" id="tf-cancel">Cancel</button><button type="button" class="btn primary" id="tf-save">Save task</button></footer>` : ""}`;
+  const q = (n) => box.querySelector(`[name="${n}"]`);
+  const sync = () => { const k = q("kind").value; box.querySelectorAll("[data-for]").forEach((d) => { d.hidden = !d.dataset.for.split(" ").includes(k); }); };
+  q("kind").addEventListener("change", () => { sync(); const ext = q("kind").value === "script" ? "py" : "md"; if (!q("path").value || /\/task\.(md|py)$/.test(q("path").value) || /\/[^/]*\.(md|py)$/.test(q("path").value) && !t) q("path").value = defaultPath(q("key").value || "task", ext); });
+  q("key").addEventListener("input", () => { if (!t && /\/memo-agente\//.test(q("path").value) && !q("path").dataset.touched) q("path").value = defaultPath(q("key").value, q("kind").value === "script" ? "py" : "md"); });
+  q("path").addEventListener("input", () => { q("path").dataset.touched = "1"; });
   sync();
-  if (t && t.kind === "condition" && t.condition) f.elements.op.value = String(t.condition.op || "EQUAL_TO").toUpperCase();
-  if (t && t.kind === "agent") {                                  // the prompt lives in its own file
-    try { f.elements.prompt.value = (await S.get("/jobs/" + encodeURIComponent(jobKey))).prompts[taskKey] || ""; } catch { /* vacio */ }
-  }
+  if (!t && !q("path").value) q("path").value = defaultPath("task", "md");
+  const kvBox = $("#kv-p", box);
+  let ed = kvBox ? kvEditor(kvBox, bp, { keyLabel: "Key", valueLabel: "Value" }) : null;
+  const jsonBox = $("#json-p", box);
+  box.querySelectorAll("[data-pm]").forEach((b) => b.addEventListener("click", () => {
+    const toJson = b.dataset.pm === "json";
+    box.querySelectorAll("[data-pm]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    if (toJson) { jsonBox.value = JSON.stringify(Object.fromEntries(ed.get()), null, 2); } else { try { const o = JSON.parse(jsonBox.value || "{}"); kvBox.innerHTML = ""; ed = kvEditor(kvBox, Object.entries(o).map(([k, v]) => [k, String(v)]), { keyLabel: "Key", valueLabel: "Value" }); } catch { return toast("That JSON isn't valid", "bad"); } }
+    kvBox.hidden = toJson; jsonBox.hidden = !toJson;
+  }));
+  const err = (m) => { const e = $("#tf-err", box); e.textContent = m; e.hidden = !m; };
+  const openFile = $("#open-file", box);
+  if (openFile) openFile.onclick = () => fileEditor(q("path").value.trim(), q("kind").value === "script" ? "py" : "md");
+  const cancel = $("#tf-cancel", box);
+  if (cancel) cancel.onclick = () => ctl.cancel();
+  const save = $("#tf-save", box);
+  if (save) save.onclick = async () => {
+    err("");
+    try {
+      const k = t ? key : q("key").value.trim();
+      if (!/^[A-Za-z0-9_\-.]{1,100}$/.test(k)) throw new Error("The task name may only use letters, digits, '-', '_' and '.'.");
+      if (!t && job.tasks.some((x) => x.key === k)) throw new Error("This job already has a task with that name.");
+      const kd = t ? t.kind : q("kind").value;
+      const deps = [...box.querySelectorAll("input[name=dep]:checked")].map((c) => { const o = box.querySelector(`[name="out-${CSS.escape(c.value)}"]`); return o && o.value ? { task_key: c.value, outcome: o.value } : { task_key: c.value }; });
+      const retries = Number(q("retries").value), timeout = Number(q("timeout").value);
+      const patch = { description: q("description").value.trim() || null, depends_on: deps.length ? deps : null, run_if: deps.length && q("run_if").value !== "ALL_SUCCESS" ? q("run_if").value : null, max_retries: retries > 0 ? retries : null, timeout_seconds: timeout > 0 ? timeout : null };
+      let starter = null;
+      if (kd === "agent" || kd === "script") {
+        const p = q("path").value.trim(), ext = kd === "script" ? ".py" : ".md";
+        if (!p.startsWith("/Workspace/") || !p.endsWith(ext)) throw new Error(`The path must start with /Workspace/ and end in ${ext}.`);
+        if (!files.some((f) => f.path === p)) starter = [p, FILE_START[kd === "script" ? "py" : "md"]];
+        if (kd === "agent") {
+          const pick = (n) => [...box.querySelectorAll(`input[name=${n}]:checked`)].map((c) => c.value).join(",");
+          let extra = Object.fromEntries(ed.get());
+          if (!jsonBox.hidden) { try { extra = JSON.parse(jsonBox.value || "{}"); } catch { throw new Error("The parameters JSON isn't valid."); } }
+          const oldBp = t ? (t.spec.notebook_task || {}).base_parameters || {} : {};
+          const bpNew = { ...Object.fromEntries(Object.entries(extra).map(([a, b]) => [a, String(b)])), skills: pick("skills") || null, mcp_servers: pick("mcp") || null, max_usd: String(Number(q("max_usd").value) || 0.5) };
+          for (const kk of Object.keys(oldBp)) if (!(kk in bpNew)) bpNew[kk] = null;
+          patch.notebook_task = { notebook_path: p, source: "WORKSPACE", base_parameters: bpNew };
+        } else {
+          patch.spark_python_task = { python_file: p, source: "WORKSPACE", parameters: q("args").value.split("\n").map((x) => x.trim()).filter(Boolean) };
+        }
+      } else if (kd === "run_job") {
+        if (!q("target").value) throw new Error("Pick the job to run.");
+        patch.run_job_task = { job_id: "${resources.jobs." + q("target").value + ".id}" };
+      } else if (kd === "condition") {
+        patch.condition_task = { op: q("op").value, left: q("left").value, right: q("right").value };
+      }
+      if (starter) await S.put("/workspace/file?path=" + encodeURIComponent(starter[0]), { content: starter[1] });
+      await S.put(`/jobs/${encodeURIComponent(job.key)}/tasks/${encodeURIComponent(k)}`, { task: patch });
+      ctl.saved(k); toast("Task saved"); await ctl.reload();
+    } catch (e) { err(e.message || String(e)); }
+  };
+}
+
+/* ================= workspace file editor ================= */
+async function fileEditor(path, ext) {
+  if (!path.startsWith("/Workspace/")) return toast("The path must start with /Workspace/.", "bad");
+  let content = FILE_START[ext] || "", exists = true;
+  try { content = (await S.get("/workspace/file?path=" + encodeURIComponent(path))).content; } catch (e) { if (e.code === 404) exists = false; else return toast(e.message, "bad"); }
+  openForm({
+    title: path, xl: true, wide: true, submit: exists ? "Save" : "Create file",
+    html: `${exists ? "" : '<p class="hint" style="margin-top:0">This file doesn\'t exist yet. Saving creates it.</p>'}<textarea name="c" class="code" spellcheck="false" rows="24" ${canWrite() ? "" : "readonly"}>${esc(content)}</textarea>`,
+    onSubmit: canWrite() ? async (f, close) => { await S.put("/workspace/file?path=" + encodeURIComponent(path), { content: f.elements.c.value }); close(); toast("File saved"); } : undefined,
+  });
 }

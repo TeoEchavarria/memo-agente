@@ -1,7 +1,7 @@
 /* MCP servers: the tools agent tasks can reach (Gmail, Drive, your own). Values of env vars and headers are write-only. */
 "use strict";
 
-async function pageMcp() {
+async function pageMcp(query) {
   crumbs.innerHTML = "Agent / MCP servers";
   view.innerHTML = `<h1>MCP servers</h1><p class="sub">Servers that give agent tasks extra tools. A task only loads the servers you pick for it, and only their read-only tools unless a job is approved to act.</p>
     ${canWrite() ? `<div class="warnbox">A command server runs inside the worker container with its secrets. Only add servers you trust.</div>` : ""}
@@ -21,6 +21,7 @@ async function pageMcp() {
   try { await reload(); } catch (e) { $("#grid").innerHTML = errorBox(e, "the workspace service"); }
   const add = $("#add");
   if (add) add.onclick = () => mcpDialog(null, reload);
+  if (query === "new" && canWrite()) mcpDialog(null, reload);
 }
 
 function mcpDialog(s, done) {

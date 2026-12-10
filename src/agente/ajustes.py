@@ -201,6 +201,19 @@ def tarea_borrar(d: Path, semillas: Path, clave: str, key: str) -> dict:
     return job_detalle(d, semillas, clave)
 
 
+def job_clonar(d: Path, semillas: Path, clave: str) -> dict:
+    j = _job(d, semillas, clave)
+    _, texto = _texto_archivo(d, semillas, j)
+    existentes = {x.clave for x in _jobs(d, semillas)[0]}
+    n, nueva = 1, f"{clave}-copy"
+    while nueva in existentes:
+        n += 1
+        nueva = f"{clave}-copy{n}"
+    nuevo = J.clonar(texto, clave, nueva, f"{j.nombre} (copy)")
+    declaracion.guardar_archivo_job(d, nueva, nuevo, semillas)
+    return job_detalle(d, semillas, nueva)
+
+
 def job_pausar(d: Path, semillas: Path, clave: str, pausado: bool) -> dict:
     j = _job(d, semillas, clave)
     ruta, texto = _texto_archivo(d, semillas, j)
@@ -425,7 +438,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}
-            m = re.fullmatch(r"/jobs/([A-Za-z0-9_\-]{1,60})(?:/(run|pause|resume|settings)|/tasks/([A-Za-z0-9_\-.]{1,100})(?:/(run))?)?", ruta)
+            m = re.fullmatch(r"/jobs/([A-Za-z0-9_\-]{1,60})(?:/(run|pause|resume|settings|clone)|/tasks/([A-Za-z0-9_\-.]{1,100})(?:/(run))?)?", ruta)
             if m:
                 clave, accion, tk, rest = m.groups()
                 if accion == "settings":
@@ -441,6 +454,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                         return 200, tarea_guardar(d, semillas, clave, tk, self._cuerpo())
                     if metodo == "DELETE":
                         return 200, tarea_borrar(d, semillas, clave, tk)
+                elif accion == "clone" and metodo == "POST":
+                    log.info("job %s cloned", clave)
+                    return 201, job_clonar(d, semillas, clave)
                 elif accion and metodo == "POST":
                     log.info("job %s: %s", clave, accion)
                     if accion == "run":

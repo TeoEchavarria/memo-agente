@@ -34,6 +34,15 @@ if [ "$got" = "403" ]; then echo "ok    Origin ajeno -> 403"; else echo "FALLA O
 for ruta in connections mcp; do
   if curl -s "$B/api/settings/$ruta" | grep -Eqi '"(token|password|secret|api_key)": *"[^"]{4,}'; then echo "FALLA /api/settings/$ruta devuelve un valor secreto"; fallos=$((fallos+1)); else echo "ok    /api/settings/$ruta no devuelve valores secretos"; fi
 done
+# archivos del workspace y consultas SQL: sin cabecera 403; con ella, rutas fuera de /Workspace/ y sentencias de escritura 400
+espera GET  /api/settings/workspace/files       200
+espera PUT  "/api/settings/workspace/file?path=/Workspace/x.md" 403
+espera POST /api/settings/query                 403
+H='X-Requested-With: memo-agente'
+got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$H" -H 'Content-Type: application/json' -d '{"content":"x"}' "$B/api/settings/workspace/file?path=/Workspace/../conexiones.json")
+if [ "$got" = "400" ]; then echo "ok    ruta fuera del workspace -> 400"; else echo "FALLA ruta fuera del workspace -> $got (esperaba 400)"; fallos=$((fallos+1)); fi
+got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$H" -H 'Content-Type: application/json' -d '{"sql":"DROP TABLE agent.job_runs"}' "$B/api/settings/query")
+if [ "$got" = "400" ]; then echo "ok    consulta de escritura -> 400"; else echo "FALLA consulta de escritura -> $got (esperaba 400)"; fallos=$((fallos+1)); fi
 # MLflow ya no se publica en el host
 if curl -s -o /dev/null -m 3 "http://localhost:5050/health"; then echo "FALLA MLflow responde en :5050"; fallos=$((fallos+1)); else echo "ok    MLflow no se publica en el host"; fi
 # el token de Memo nunca llega al navegador

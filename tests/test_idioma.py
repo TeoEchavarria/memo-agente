@@ -14,7 +14,9 @@ def test_sin_espanol_en_ui():
         for n, linea in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"^\s*(//|/\*|\*)", linea):                       # los comentarios internos pueden ir en espanol
                 continue
+            if re.match(r"\s*const SCHEMAS =", linea):                       # nombres de tablas del API de Memo (identificadores)
+                continue
             linea_sin = re.sub(r"/\*.*?\*/|\s//\s.*$", "", linea)
-            limpio = re.sub(r"\.\w+|\b\w+\s*:|/api/memo/\S+|memo\.(tareas|corridas|decisiones|memoria)|\"memo\.[a-z]+\"|jobs-estado|conexiones\.json", "", linea_sin)
+            limpio = re.sub(r"memo\.(tareas|corridas|decisiones|memoria)|/api/(memo|claude)/\S+|jobs-estado|conexiones\.json|\.\w+|\b\w+\s*:", "", linea_sin)
             m = re.search(PALABRAS, limpio, re.I)
             assert not m, f"{f.name}:{n}: texto en espanol {m.group(0)!r}: {linea.strip()[:100]}"

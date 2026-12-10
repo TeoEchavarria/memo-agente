@@ -5,29 +5,41 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>memo-agente workspace</title>
   <meta name="description" content="Jobs, skills, MCP servers, usage and catalog for the memo-agente worker.">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230b2026'/%3E%3Cpath d='M6 8l6-3 6 3-6 3zM6 12l6 3 6-3M6 16l6 3 6-3' fill='none' stroke='%23ff3621' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%231b252f'/%3E%3Cpath d='M6 8l6-3 6 3-6 3zM6 12l6 3 6-3M6 16l6 3 6-3' fill='none' stroke='%23ff5f46' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<header class="top">
+  <button class="btn icon ghost menu-btn" id="menu" aria-label="Open menu" aria-expanded="false">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg>
+  </button>
+  <a class="brand" href="#/jobs" style="color:inherit;text-decoration:none">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5l9-4.5 9 4.5-9 4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5" fill="none" stroke="#ff5f46" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    memo-agente <small>workspace</small>
+  </a>
+  <div class="gsearch">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+    <input id="gsearch" type="search" placeholder="Search jobs, skills, MCP servers and tables…" autocomplete="off" aria-label="Search the workspace">
+    <div class="gresults" id="gresults" hidden></div>
+  </div>
+  <div class="who"><span>local workspace</span><div class="avatar" aria-hidden="true">M</div></div>
+</header>
 <div class="app">
   <nav class="nav" id="nav" aria-label="Main">
-    <div class="brand">
-      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5l9-4.5 9 4.5-9 4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5" fill="none" stroke="#ff3621" stroke-width="1.8" stroke-linejoin="round"/></svg>
-      memo-agente
-    </div>
-
+    <button class="new-btn" id="new-btn" type="button" aria-haspopup="menu">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>New
+    </button>
     <div class="nav-group">
-      <div class="nav-title">Jobs &amp; Pipelines</div>
-      <a class="item" href="#/jobs" data-route="jobs">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="4" rx="1"/><rect x="2.5" y="9.5" width="11" height="4" rx="1"/><path d="M8 6.5v3"/></svg>
-        Jobs
+      <a class="item" href="#/catalog" data-route="catalog">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.8l5.5 3.2v6L8 14.2 2.5 11V5z"/><path d="M2.7 5.1L8 8.2l5.3-3.1M8 8.2v6"/></svg>
+        Catalog
       </a>
-      <a class="item" href="#/runs" data-route="runs">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M6.6 5.6l3.4 2.4-3.4 2.4z"/></svg>
-        Job runs
+      <a class="item" href="#/jobs" data-route="jobs">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="4" r="1.7"/><circle cx="12" cy="4" r="1.7"/><circle cx="8" cy="12" r="1.7"/><path d="M5.5 5l1.8 5.4M10.5 5L8.7 10.4"/></svg>
+        Jobs &amp; Pipelines
       </a>
     </div>
-
     <div class="nav-group">
       <div class="nav-title">Agent</div>
       <a class="item" href="#/skills" data-route="skills">
@@ -39,48 +51,28 @@
         MCP servers
       </a>
     </div>
-
     <div class="nav-group">
-      <div class="nav-title">Catalog</div>
-      <a class="item" href="#/catalog/tables" data-route="tables">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 6.5h12M6 6.5V13"/></svg>
-        Tables
-      </a>
-      <a class="item" href="#/catalog/volumes" data-route="volumes">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 013.5 3h2.6l1.4 1.6h5A1.5 1.5 0 0114 6.1v5.4a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5z"/></svg>
-        Volumes
-      </a>
-      <a class="item" href="#/catalog/connections" data-route="connections">
+      <div class="nav-title">Settings</div>
+      <a class="item" href="#/connections" data-route="connections">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 9.5a2.5 2.5 0 003.5 0l2-2a2.5 2.5 0 00-3.5-3.5l-.6.6M9.5 6.5a2.5 2.5 0 00-3.5 0l-2 2A2.5 2.5 0 007.5 12l.6-.6"/></svg>
         Connections
       </a>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-title">Account</div>
       <a class="item" href="#/usage" data-route="usage">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M4.5 11V8M8 11V3.5M11.5 11V6"/></svg>
         Usage
       </a>
     </div>
-
     <div class="nav-foot">
-      Jobs, skills and tools of the worker.<br>
       <a href="https://github.com/TeoEchavarria/memo-agente" target="_blank" rel="noopener">Source</a> · Not affiliated with Databricks.
     </div>
   </nav>
-
   <main class="main" id="main" tabindex="-1">
-    <div class="topbar">
-      <div class="crumbs" id="crumbs"></div>
-      <button class="btn icon menu-btn" id="menu" aria-label="Open menu" aria-expanded="false">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg>
-      </button>
-    </div>
+    <div class="crumbs" id="crumbs"></div>
     <div id="view" aria-live="polite"></div>
   </main>
 </div>
 <script src="core.js"></script>
+<script src="widgets.js"></script>
 <script src="runs.js"></script>
 <script src="usage.js"></script>
 <script src="jobs.js"></script>

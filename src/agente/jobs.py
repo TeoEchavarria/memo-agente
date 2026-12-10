@@ -502,6 +502,22 @@ def poner_etiquetas(texto: str, clave: str, tags: dict) -> str:
     return poner_campo(texto, clave, "tags", {str(k): str(v) for k, v in tags.items()} or None)
 
 
+def clonar(texto: str, clave: str, nueva: str, nombre: str) -> str:
+    """Un archivo nuevo con SOLO ese job, bajo la clave `nueva` (conserva comentarios y claves desconocidas)."""
+    import copy
+    from ruamel.yaml.comments import CommentedMap
+    y = _ruamel()
+    nodo = copy.deepcopy(_nodo_job(y.load(texto), clave))
+    nodo["name"] = nombre
+    if isinstance(nodo.get("schedule"), dict):
+        nodo["schedule"]["pause_status"] = "PAUSED"                      # una copia no debe empezar a correr sola
+    doc = CommentedMap()
+    doc["resources"] = CommentedMap()
+    doc["resources"]["jobs"] = CommentedMap()
+    doc["resources"]["jobs"][nueva] = nodo
+    return _volcar(y, doc)
+
+
 def plantilla(clave: str, nombre: str) -> str:
     return (f"resources:\n  jobs:\n    {clave}:\n      name: {nombre}\n      description: \"\"\n      max_concurrent_runs: 1\n"
             f"      tasks:\n        - task_key: main\n          notebook_task:\n            notebook_path: /Workspace/memo-agente/{clave}/main.md\n            source: WORKSPACE\n")

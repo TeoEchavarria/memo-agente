@@ -1,7 +1,7 @@
 /* Skills: reusable instructions (SKILL.md, the open Agent Skills format) that tasks can load. */
 "use strict";
 
-async function pageSkills() {
+async function pageSkills(query) {
   crumbs.innerHTML = "Agent / Skills";
   view.innerHTML = `<h1>Skills</h1><p class="sub">A skill is a short set of instructions written once and reused by any agent task. Pick skills for a task in its editor on the <a href="#/jobs">Jobs</a> page.</p>
     <div class="toolbar">${canWrite() ? `<button class="btn primary" id="create">${ICON.plus} Create skill</button>` : ""}</div>
@@ -15,7 +15,7 @@ async function pageSkills() {
     $("#grid").onclick = (ev) => { const tr = ev.target.closest("tr[data-href]"); if (tr && !ev.target.closest("a")) location.hash = tr.dataset.href; };
   } catch (e) { $("#grid").innerHTML = errorBox(e, "the workspace service"); }
   const c = $("#create");
-  if (c) c.onclick = () => openForm({
+  const openCreate = () => openForm({
     title: "Create skill", submit: "Create",
     html: `<label class="field">Name<input name="skill" required maxlength="63" pattern="[a-z0-9][a-z0-9\\-]*" placeholder="concise-summary" autocomplete="off"><span class="hint">Lowercase letters, digits and <code>-</code>.</span></label>
       <label class="field">When should the agent use it?<input name="desc" required maxlength="300" placeholder="Write short summaries. Use it for any digest or recap." autocomplete="off"></label>`,
@@ -27,6 +27,8 @@ async function pageSkills() {
       close(); toast("Skill created"); location.hash = "#/skills/" + name;
     },
   });
+  if (c) c.onclick = openCreate;
+  if (query === "new" && canWrite()) openCreate();
 }
 
 async function pageSkill(name) {

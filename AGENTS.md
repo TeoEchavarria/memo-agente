@@ -28,6 +28,7 @@ make logs
 - `src/agente/jobs.py`: jobs declarativos en el formato de los Databricks Asset Bundles (parseo, validación, DAG, cron Quartz, edición que conserva comentarios).
 - `src/agente/runner.py`: ejecuta un job (tasks en orden, `run_if`, `run_job_task`, `condition_task`, tareas-agente) y escribe `/work/jobs-estado.json`.
 - `src/agente/declaracion.py` y `secretos.py`: lo editable desde la interfaz (jobs, prompts, skills, MCP, credenciales) en el volumen `/ajustes`.
+- `src/agente/guiones.py`: ejecuta scripts `.py` de una task (entorno limpio, timeout; no es un sandbox). `src/agente/consulta.py`: motor SQL de solo lectura (SQLite en memoria, autorizador, tope de filas y tiempo) para *Sample Data*.
 - `src/agente/ajustes.py`: servicio interno (stdlib) que escribe ese volumen y reenvía Memo en solo lectura. Sin puertos publicados.
 - `src/agente/programador.py`: `bucle_jobs` decide qué job toca (cron del `schedule`, horarios de Memo, *Run now*).
 - `src/agente/estado.py`: escribe `/work/conexiones.json` (solo booleanos) para el panel Connections.
@@ -41,6 +42,7 @@ make logs
 - La interfaz solo escribe por `/api/settings` (servicio `ajustes`), con cabecera de confirmación y `Host` local. No añadas otras rutas de escritura; ante cualquier cambio corre `make smoke`.
 - Ningún endpoint de `ajustes` devuelve valores de credenciales, `env` o `headers` de MCP: solo claves y booleanos.
 - Los jobs deben seguir siendo YAML válido de Databricks: no inventes claves fuera de `base_parameters`; lo que no se ejecuta se conserva y se marca.
+- Las rutas de archivos de tasks son `/Workspace/...` y nunca salen de `workspace/` (`declaracion.ruta_ws`). Las consultas SQL solo aceptan una sentencia SELECT.
 - Todo texto visible de `ui/` va en inglés (`tests/test_idioma.py`).
 - Nunca guardes valores de credenciales en `conexiones.json`: solo booleanos.
 - Nada que lance observabilidad puede romper una corrida: si MLflow no está, se omite.

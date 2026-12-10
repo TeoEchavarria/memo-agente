@@ -267,6 +267,7 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
             fila.update(estado=r["estado"], fin=ahora_iso(), usd=round(r.get("usd", 0.0), 4), tokens=r.get("tokens", 0), error=r.get("error"))
             estados[t.key] = r["estado"]
             valores[t.key] = r.get("valores") or {}
+            fila["salida"] = str(valores[t.key].get("output", ""))[:2000]
             usd, tokens, reintentar = usd + r.get("usd", 0.0), tokens + r.get("tokens", 0), reintentar or bool(r.get("reintentar"))
             ctx.estado.guardar()
     except Exception as e:  # noqa: BLE001

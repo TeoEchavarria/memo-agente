@@ -15,8 +15,8 @@ function flattenRuns(state) {
 }
 
 async function pageRuns() {
-  crumbs.innerHTML = "Jobs &amp; Pipelines / Job runs";
-  view.innerHTML = `<h1>Job runs</h1><p class="sub">Every run of every job, newest first.</p>
+  crumbs.innerHTML = "";
+  view.innerHTML = `<h1 style="margin-bottom:14px">Jobs &amp; Pipelines</h1>${pageTabs("runs")}
     <div class="toolbar">
       <select id="f-job" aria-label="Job"></select>
       <div class="seg" id="seg-status" role="group" aria-label="Status"></div>
@@ -57,7 +57,7 @@ async function pageRuns() {
 }
 
 async function pageRun(key, id) {
-  crumbs.innerHTML = `<a href="#/runs">Job runs</a> / ${esc(key)} / ${esc(id)}`;
+  crumbs.innerHTML = crumb([`<a href="#/jobs">Jobs &amp; Pipelines</a>`, `<a href="#/jobs/${esc(key)}">${esc(key)}</a>`, "Run " + esc(id)]);
   view.innerHTML = loading;
   const draw = async () => {
     const state = await loadJobState();
@@ -65,7 +65,7 @@ async function pageRun(key, id) {
     const r = j && (j.runs || []).find((x) => x.id === id);
     if (!r) { view.innerHTML = empty("Run not found", `It may be older than the history the worker keeps (50 runs per job). <a href="#/runs">Back to Job runs</a>`); return; }
     const dur = runDuration(r);
-    view.innerHTML = `<h1>${esc(j.nombre || key)} <span class="muted mono" style="font-size:14px">run ${esc(r.id)}</span></h1>
+    view.innerHTML = `<div class="page-head"><span class="icon-box">${ICON.jobs}</span><h1>${esc(j.nombre || key)}</h1><span class="muted mono">run ${esc(r.id)}</span></div>
       <p class="sub">${runStatus(r.estado)} &nbsp; ${esc(fmtTime(Date.parse(r.inicio)))} &nbsp;·&nbsp; ${esc(triggerLabel(r.disparador))}</p>
       <div class="detail"><div class="panel"><div class="kv">
         <div class="k">Job</div><div><a href="#/jobs/${esc(key)}">${esc(j.nombre || key)}</a></div>
@@ -77,7 +77,7 @@ async function pageRun(key, id) {
       <div class="panel"><div class="table-wrap"><table><thead><tr><th>Task</th><th>Type</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th><th>Details</th></tr></thead><tbody>
       ${(r.tareas || []).map((t) => `<tr><td><b>${esc(t.key)}</b></td><td class="muted">${esc(t.tipo || "–")}</td><td>${runStatus(t.estado)}</td>
         <td class="r num">${fmtDur(t.inicio && t.fin ? (Date.parse(t.fin) - Date.parse(t.inicio)) / 1000 : null)}</td><td class="r num">${fmtInt(t.tokens)}</td><td class="r num">${fmtUsd(t.usd)}</td>
-        <td style="white-space:normal;color:var(--bad)">${esc(t.error || "")}</td></tr>`).join("") || `<tr><td colspan="7">${empty("No tasks recorded", "")}</td></tr>`}</tbody></table></div></div>
+        <td style="white-space:normal;color:var(--bad)">${esc(t.error || "")}</td></tr>${t.salida ? `<tr><td colspan="7" style="white-space:normal"><div class="hint">Output of ${esc(t.key)}</div><pre class="preview" style="padding:8px 0;max-height:200px">${esc(t.salida)}</pre></td></tr>` : ""}`).join("") || `<tr><td colspan="7">${empty("No tasks recorded", "")}</td></tr>`}</tbody></table></div></div>
       <h2 style="margin-top:22px">Model calls</h2><div class="panel" id="calls">${loading}</div>`;
     try {
       const calls = (await loadRuns()).filter((c) => c.jobRun === id).sort((a, b) => a.start - b.start);
