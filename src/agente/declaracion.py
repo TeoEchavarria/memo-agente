@@ -51,7 +51,7 @@ def dentro(base: Path, relativa: str) -> Path:
 def marca(d: Path) -> float:
     """Cambia cuando se toca cualquier archivo declarativo (para que el agente relea)."""
     mayor = 0.0
-    for sub in ("jobs", "skills", "prompts"):
+    for sub in ("jobs", "skills", "prompts", "pedidos"):
         for r, _, fs in os.walk(d / sub):
             for f in fs:
                 try:

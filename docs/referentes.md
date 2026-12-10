@@ -15,8 +15,16 @@ columna "Archivos adaptados" con su atribución en el encabezado.
 
 La interfaz de MLflow es un bundle de React ya compilado: no permite renombrar ni ocultar su menú, y solo el AI Gateway se apaga con
 una variable (`MLFLOW_ENABLE_AI_GATEWAY`). El Assistant no tiene variable para ocultarlo. Por eso MLflow queda como almacén interno
-(sin puertos publicados) y `ui/` es una página propia, de solo lectura, que usa su API REST por una lista blanca de endpoints.
+(sin puertos publicados) y `ui/` es una página propia que lee su API REST por una lista blanca de endpoints.
 Su organización y nombres se inspiran en el workspace de Databricks (conceptos y términos genéricos), sin copiar código, logo ni recursos.
+
+## Formatos que se implementan (sin copiar código)
+- **Databricks Asset Bundles** (jobs): esquema público de `resources.jobs` (`tasks`, `task_key`, `depends_on`, `run_if`, `schedule`,
+  `run_job_task`, `condition_task`…), documentado en https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources y
+  https://learn.microsoft.com/azure/databricks/dev-tools/bundles/job-task-types. Se implementó el **formato**, no la CLI (Databricks License).
+- **Agent Skills** (`SKILL.md` con frontmatter `name` y `description`): formato abierto de skills para agentes.
+- **MCP** (`mcp.json` con `mcpServers`): el formato estándar de Claude Code.
+- Edición de YAML sin perder comentarios: `ruamel.yaml` (MIT).
 
 ## Lo que se leyó y se descartó
 

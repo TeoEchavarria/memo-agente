@@ -78,6 +78,7 @@ def _resumen_job(j: J.Job) -> dict:
                        "max_usd": p.get("max_usd", ""), "level": nivel.get(t.key, 0),
                        "target_job": J.objetivo_run_job(t) if t.tipo == "run_job" else "",
                        "notebook_path": str(t.cfg.get("notebook_path", "")) if t.tipo == "agent" else "",
+                       "condition": {k: str(t.cfg.get(k, "")) for k in ("op", "left", "right")} if t.tipo == "condition" else None,
                        "timeout_seconds": t.timeout, "max_retries": t.reintentos})
     return {"key": j.clave, "name": j.nombre, "file": j.archivo, "description": j.descripcion, "paused": j.pausado,
             "schedule": {"cron": j.cron.texto if j.cron else "", "timezone": j.zona,
@@ -166,7 +167,7 @@ def tarea_guardar(d: Path, semillas: Path, clave: str, key: str, cuerpo: dict) -
     tarea = cuerpo.get("task")
     if not isinstance(tarea, dict):
         raise ValueError("Send the task as an object.")
-    tarea = {**tarea, "task_key": key}
+    tarea = {"task_key": key, **tarea}
     ruta, texto = _texto_archivo(d, semillas, j)
     nuevo = J.poner_tarea(texto, clave, tarea)
     _validar_resultado(d, semillas, ruta, clave, nuevo)

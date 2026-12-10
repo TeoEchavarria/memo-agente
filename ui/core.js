@@ -1,0 +1,187 @@
+/* memo-agente workspace — shared helpers: formatting, network, dialogs and data loaders.
+   Plain scripts, no build step. Reads go through nginx (MLflow allow-list, Memo read-only, worker files);
+   writes only go to /api/settings and always carry the confirmation header. */
+"use strict";
+
+const EXPERIMENT = "memo-agente";
+const $ = (sel, el = document) => el.querySelector(sel);
+const view = $("#view");
+const crumbs = $("#crumbs");
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/* ---------- formatting ---------- */
+const nf = new Intl.NumberFormat("en-US");
+const fmtInt = (n) => nf.format(Math.round(n || 0));
+const fmtUsd = (n) => "$" + (n || 0).toFixed((n || 0) < 10 ? 3 : 2);
+const fmtDur = (s) => {
+  if (s === null || s === undefined || Number.isNaN(s)) return "–";
+  if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + "s";
+  const m = Math.floor(s / 60);
+  return m + "m " + String(Math.round(s % 60)).padStart(2, "0") + "s";
+};
+const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "–");
+const fmtAgo = (ms) => {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 90) return "just now";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  if (s < 129600) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " d ago";
+};
+const fmtIn = (ms) => {
+  const s = (ms - Date.now()) / 1000;
+  if (s < 90) return "in a moment";
+  if (s < 5400) return "in " + Math.round(s / 60) + " min";
+  if (s < 129600) return "in " + Math.round(s / 3600) + " h";
+  return "in " + Math.round(s / 86400) + " d";
+};
+const fmtBytes = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB");
+const sum = (xs, k) => xs.reduce((a, x) => a + (x[k] || 0), 0);
+const slug = (s) => String(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+
+/* ---------- icons ---------- */
+const ICON = {
+  ok: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M5.2 8.2l2 2 3.6-4"/></svg>',
+  bad: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></svg>',
+  warn: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l6.2 11H1.8z"/><path d="M8 6.5v3M8 11.6v.1"/></svg>',
+  idle: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6.2"/></svg>',
+  run: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 1.8a6.2 6.2 0 106.2 6.2"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 013.5 3h2.6l1.4 1.6h5A1.5 1.5 0 0114 6.1v5.4a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5z"/></svg>',
+  file: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4 2.5h5l3 3v8H4z"/><path d="M9 2.5v3h3"/></svg>',
+  table: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 6.5h12M6 6.5V13"/></svg>',
+  db: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/></svg>',
+  refresh: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 11-1.6-3.9M13.5 2.5v3h-3"/></svg>',
+  plus: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>',
+  agent: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="3" y="5" width="10" height="7.5" rx="2"/><path d="M8 5V2.8M6 8.6v.1M10 8.6v.1"/></svg>',
+  job: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="4" rx="1"/><rect x="2.5" y="9.5" width="11" height="4" rx="1"/><path d="M8 6.5v3"/></svg>',
+  cond: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 2l5 6-5 6-5-6z"/></svg>',
+  gear: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3 4h10M3 8h10M3 12h10"/></svg>',
+};
+const STATUS_KIND = { Succeeded: "ok", Failed: "bad", "Upstream failed": "bad", Running: "run", Pending: "idle", Skipped: "idle", Excluded: "idle", Canceled: "idle" };
+const status = (kind, label) => `<span class="status ${kind}">${ICON[kind]}${esc(label)}</span>`;
+const runStatus = (st) => status(STATUS_KIND[st] || "idle", st || "–");
+
+/* ---------- network ---------- */
+class HttpError extends Error { constructor(code, detail) { super(detail || "HTTP " + code); this.code = code; this.detail = detail || ""; } }
+async function getJson(url, opts) {
+  const r = await fetch(url, { cache: "no-store", ...opts });
+  if (!r.ok) throw new HttpError(r.status);
+  return r.json();
+}
+async function send(method, path, body) {
+  const r = await fetch("/api/settings" + path, {
+    method, cache: "no-store",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "memo-agente" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await r.json(); } catch { /* sin cuerpo */ }
+  if (!r.ok) throw new HttpError(r.status, (data && data.detail) || "The request failed (" + r.status + ").");
+  return data;
+}
+const S = {
+  get: (p) => getJson("/api/settings" + p),
+  put: (p, b) => send("PUT", p, b),
+  post: (p, b) => send("POST", p, b || {}),
+  del: (p) => send("DELETE", p),
+};
+let readOnly = false;
+const canWrite = () => !readOnly;
+S.get("/connections").then((c) => { readOnly = !!c.read_only; }).catch(() => {});
+
+/* ---------- empty states and errors ---------- */
+function empty(title, body) { return `<div class="empty"><strong>${esc(title)}</strong>${body || ""}</div>`; }
+function errorBox(e, what) {
+  if (e instanceof HttpError && (e.code === 401 || e.code === 403)) return empty(`${what} rejected the request`, "Check the token in <a href=\"#/catalog/connections\">Connections</a>.");
+  if (e instanceof HttpError && e.code >= 500) return empty(`Can't reach ${what}`, "Check its address and that the service is up. See <a href=\"#/catalog/connections\">Connections</a>.");
+  return empty(`Couldn't load ${what}`, esc(e.message || e));
+}
+const loading = '<div style="padding:16px"><div class="skeleton" style="width:60%"></div></div>';
+
+/* ---------- toasts and dialogs ---------- */
+function toast(msg, kind = "ok") {
+  let box = $("#toasts");
+  if (!box) { box = document.createElement("div"); box.id = "toasts"; box.setAttribute("aria-live", "polite"); document.body.appendChild(box); }
+  const t = document.createElement("div");
+  t.className = "toast " + kind;
+  t.textContent = msg;
+  box.appendChild(t);
+  setTimeout(() => t.remove(), 4200);
+}
+
+/* openForm({title, html, submit, danger, wide, onSubmit(formEl) -> promise, extra:[{label, danger, onClick}]})
+   The dialog stays open and shows the server's message when onSubmit throws. */
+function openForm({ title, html, submit = "Save", wide = false, onSubmit, extra = [] }) {
+  const dlg = document.createElement("dialog");
+  dlg.className = "modal" + (wide ? " wide" : "");
+  dlg.innerHTML = `<form method="dialog" novalidate><header><h2>${esc(title)}</h2><button type="button" class="btn icon" data-close aria-label="Close">×</button></header>
+    <div class="body">${html}</div><div class="form-error" role="alert" hidden></div>
+    <footer>${extra.map((x, i) => `<button type="button" class="btn ${x.danger ? "danger" : ""}" data-extra="${i}">${esc(x.label)}</button>`).join("")}<span class="grow"></span>
+    <button type="button" class="btn" data-close>Cancel</button>${onSubmit ? `<button type="submit" class="btn primary">${esc(submit)}</button>` : ""}</footer></form>`;
+  document.body.appendChild(dlg);
+  const form = $("form", dlg), err = $(".form-error", dlg);
+  const close = () => { dlg.close(); dlg.remove(); };
+  const fail = (e) => { err.textContent = e.message || String(e); err.hidden = false; };
+  dlg.addEventListener("cancel", (ev) => { ev.preventDefault(); close(); });
+  dlg.addEventListener("click", (ev) => { if (ev.target === dlg) close(); });
+  dlg.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", close));
+  extra.forEach((x, i) => $(`[data-extra="${i}"]`, dlg).addEventListener("click", async () => { err.hidden = true; try { await x.onClick(form, close); } catch (e) { fail(e); } }));
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = $("button[type=submit]", dlg);
+    btn.disabled = true; err.hidden = true;
+    try { await onSubmit(form, close); } catch (e) { fail(e); } finally { btn.disabled = false; }
+  });
+  dlg.showModal();
+  const first = $("input:not([type=hidden]):not([disabled]), textarea, select", dlg);
+  if (first) first.focus();
+  return { close, dlg };
+}
+const confirmBox = (title, text, label, onYes) => openForm({ title, html: `<p>${text}</p>`, submit: label, onSubmit: async (f, close) => { await onYes(); close(); } });
+
+/* ---------- MLflow (every call the worker makes to Claude) ---------- */
+let runsCache = null;
+async function loadRuns(force = false) {
+  if (runsCache && !force && Date.now() - runsCache.at < 8000) return runsCache.runs;
+  let exp;
+  try {
+    exp = await getJson("/api/mlflow/experiments/get-by-name?experiment_name=" + encodeURIComponent(EXPERIMENT));
+  } catch (e) {
+    if (e.code === 404) { runsCache = { at: Date.now(), runs: [] }; return []; }
+    throw e;
+  }
+  const out = [];
+  let token;
+  for (let i = 0; i < 5; i++) {
+    const body = { experiment_ids: [exp.experiment.experiment_id], max_results: 500, order_by: ["attributes.start_time DESC"] };
+    if (token) body.page_token = token;
+    const page = await getJson("/api/mlflow/runs/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    out.push(...(page.runs || []).map(normRun));
+    token = page.next_page_token;
+    if (!token) break;
+  }
+  runsCache = { at: Date.now(), runs: out };
+  return out;
+}
+function normRun(r) {
+  const m = Object.fromEntries((r.data.metrics || []).map((x) => [x.key, x.value]));
+  const t = Object.fromEntries((r.data.tags || []).map((x) => [x.key, x.value]));
+  return {
+    id: r.info.run_id, name: r.info.run_name || r.info.run_id.slice(0, 8), start: Number(r.info.start_time),
+    job: t.job || "memo_agent", jobRun: t.job_run || "", taskKey: t.task_key || "", mode: t.modo || "–", task: t.tarea_id || "",
+    ok: t.resultado !== "error", error: t.error || "", session: t.sesion || "",
+    tokens: m.tokens || 0, cache: m.tokens_cache_lectura || 0, usd: m.usd || 0, dur: m.duracion_s ?? null, turns: m.turnos || 0,
+  };
+}
+
+/* ---------- worker state: job definitions' runs, written by the worker ---------- */
+async function loadJobState() {
+  try { return await getJson("/files/jobs-estado.json"); } catch { return { jobs: {} }; }
+}
+const TRIGGER = { programada: "Scheduled", manual: "Manual" };
+const triggerLabel = (t) => TRIGGER[t] || (String(t).startsWith("job:") ? "Job" : t || "–");
+const runDuration = (r) => (r.inicio && r.fin ? (Date.parse(r.fin) - Date.parse(r.inicio)) / 1000 : null);
+
+/* ---------- auto refresh ---------- */
+let timer = null;
+function schedule(fn) { clearInterval(timer); timer = setInterval(() => { if (!document.hidden && !document.querySelector("dialog[open]")) fn(); }, 15000); }
+const stamp = () => "Updated " + new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", second: "2-digit" });

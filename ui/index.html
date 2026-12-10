@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>memo-agente workspace</title>
-  <meta name="description" content="Job runs, usage and catalog for the memo-agente worker.">
+  <meta name="description" content="Jobs, skills, MCP servers, usage and catalog for the memo-agente worker.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230b2026'/%3E%3Cpath d='M6 8l6-3 6 3-6 3zM6 12l6 3 6-3M6 16l6 3 6-3' fill='none' stroke='%23ff3621' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -18,9 +18,25 @@
 
     <div class="nav-group">
       <div class="nav-title">Jobs &amp; Pipelines</div>
+      <a class="item" href="#/jobs" data-route="jobs">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="4" rx="1"/><rect x="2.5" y="9.5" width="11" height="4" rx="1"/><path d="M8 6.5v3"/></svg>
+        Jobs
+      </a>
       <a class="item" href="#/runs" data-route="runs">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M6.6 5.6l3.4 2.4-3.4 2.4z"/></svg>
         Job runs
+      </a>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-title">Agent</div>
+      <a class="item" href="#/skills" data-route="skills">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.8l1.7 3.7 4 .5-3 2.7.8 4L8 10.7 4.5 12.7l.8-4-3-2.7 4-.5z"/></svg>
+        Skills
+      </a>
+      <a class="item" href="#/mcp" data-route="mcp">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.5a3.5 3.5 0 01-7 0zM8 11.5v2"/></svg>
+        MCP servers
       </a>
     </div>
 
@@ -49,7 +65,7 @@
     </div>
 
     <div class="nav-foot">
-      Read-only view of the worker.<br>
+      Jobs, skills and tools of the worker.<br>
       <a href="https://github.com/TeoEchavarria/memo-agente" target="_blank" rel="noopener">Source</a> · Not affiliated with Databricks.
     </div>
   </nav>
@@ -64,6 +80,14 @@
     <div id="view" aria-live="polite"></div>
   </main>
 </div>
+<script src="core.js"></script>
+<script src="runs.js"></script>
+<script src="usage.js"></script>
+<script src="jobs.js"></script>
+<script src="skills.js"></script>
+<script src="mcp.js"></script>
+<script src="connections.js"></script>
+<script src="catalog.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -20,7 +20,14 @@ Se tomaron IDEAS, reescritas aqui (sin copiar archivos):
   - mlflow/mlflow, carpeta docker-compose/ (Apache-2.0)
     Idea del healthcheck del servidor.
 
-La interfaz (ui/) toma como inspiracion la organizacion y los nombres generales del workspace de Databricks
-(Job runs, Catalog, Volumes, Connections, Usage). No usa su logo, marca, codigo ni recursos; no esta afiliada a Databricks.
+  - ruamel.yaml (MIT)  https://sourceforge.net/projects/ruamel-yaml/   Edicion de YAML conservando comentarios.
+  - PyYAML (MIT)  https://github.com/yaml/pyyaml   Lectura de YAML.
+
+Se IMPLEMENTAN formatos publicos (sin copiar codigo): el esquema de jobs de los Databricks Asset Bundles
+(https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources), el formato Agent Skills (SKILL.md) y el mcp.json
+de Claude Code.
+
+La interfaz (ui/) toma como referencia la organizacion y los nombres del workspace de Databricks (Jobs, Job runs, Catalog,
+Volumes, Connections, Usage). No usa su logo, marca, codigo ni recursos; no esta afiliada a Databricks.
 
 NO se uso codigo de databricks/cli (Databricks License, solo para uso con servicios de Databricks).

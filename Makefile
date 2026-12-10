@@ -30,7 +30,7 @@ ui:  ## abre la interfaz (http://localhost:8080)
 demo:  ## carga corridas de ejemplo para ver la interfaz (necesita make obs)
 	docker compose --profile obs run --rm --no-deps -e MLFLOW_TRACKING_URI=http://mlflow:5000 agente python -m agente.demo
 
-smoke:  ## prueba de seguridad de la interfaz (solo lectura, lista blanca, sin filtrar el token)
+smoke:  ## prueba de seguridad de la interfaz (lista blanca, escrituras solo con cabecera, sin filtrar secretos)
 	./scripts/smoke_ui.sh
 
 logs:  ## logs del agente

@@ -25,15 +25,23 @@ make logs
 - `src/agente/observabilidad.py`: registra cada llamada como corrida de MLflow. **Opcional y a prueba de fallos**.
 - `src/agente/config.py`: `Config` (entorno) y `Politica` (declaración en `config/agente.yml`).
 - `config/agente.yml`: **la declaración**: herramientas, servidores MCP de solo lectura, comandos `bash`, topes locales.
+- `src/agente/jobs.py`: jobs declarativos en el formato de los Databricks Asset Bundles (parseo, validación, DAG, cron Quartz, edición que conserva comentarios).
+- `src/agente/runner.py`: ejecuta un job (tasks en orden, `run_if`, `run_job_task`, `condition_task`, tareas-agente) y escribe `/work/jobs-estado.json`.
+- `src/agente/declaracion.py` y `secretos.py`: lo editable desde la interfaz (jobs, prompts, skills, MCP, credenciales) en el volumen `/ajustes`.
+- `src/agente/ajustes.py`: servicio interno (stdlib) que escribe ese volumen y reenvía Memo en solo lectura. Sin puertos publicados.
+- `src/agente/programador.py`: `bucle_jobs` decide qué job toca (cron del `schedule`, horarios de Memo, *Run now*).
 - `src/agente/estado.py`: escribe `/work/conexiones.json` (solo booleanos) para el panel Connections.
 - `compose/mlflow.yml`: fragmento del perfil `obs`, incluido desde `docker-compose.yml`. **MLflow no publica puertos**.
-- `ui/`: interfaz de solo lectura (HTML + JS puro, sin build). `nginx/`: lista blanca de rutas; pone el token de Memo del lado del servidor.
+- `ui/`: interfaz en inglés (HTML + JS puro en scripts por página, sin build). `nginx/`: lista blanca de rutas; el token de Memo lo pone `ajustes`, nunca el navegador.
 - Horarios y tope de consumo viven en Memo (pantalla Claude → Ajustes), no aquí.
 
 ## Reglas
 - `claude -p` siempre con `--strict-mcp-config --setting-sources ""`: sin ellos carga ~111 herramientas MCP y una tarea trivial cuesta ~60× más.
 - Contar tokens con `modelUsage`, no con `usage` (subcuenta).
-- La interfaz es de SOLO LECTURA: no añadas rutas de escritura en `nginx/`; ante cualquier cambio corre `make smoke`.
+- La interfaz solo escribe por `/api/settings` (servicio `ajustes`), con cabecera de confirmación y `Host` local. No añadas otras rutas de escritura; ante cualquier cambio corre `make smoke`.
+- Ningún endpoint de `ajustes` devuelve valores de credenciales, `env` o `headers` de MCP: solo claves y booleanos.
+- Los jobs deben seguir siendo YAML válido de Databricks: no inventes claves fuera de `base_parameters`; lo que no se ejecuta se conserva y se marca.
+- Todo texto visible de `ui/` va en inglés (`tests/test_idioma.py`).
 - Nunca guardes valores de credenciales en `conexiones.json`: solo booleanos.
 - Nada que lance observabilidad puede romper una corrida: si MLflow no está, se omite.
 - Cambios de permisos: solo en `config/agente.yml`; no ampliar `bash` ni MCP sin que el dueño lo pida.

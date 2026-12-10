@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prueba de seguridad de la interfaz: solo lectura, lista blanca y sin filtrar el token. Uso: make smoke
+# Prueba de seguridad de la interfaz: lista blanca, escrituras solo en /api/settings con cabecera, y sin filtrar secretos. Uso: make smoke
 B="${1:-http://localhost:${UI_PUERTO:-8080}}"
 fallos=0
 espera() {  # metodo ruta codigo_esperado
@@ -18,6 +18,22 @@ espera DELETE /api/memo/memoria/x               403
 espera GET  /files/repos/x                      404   # solo memoria, espacio, latido y conexiones
 espera GET  /files/                             404
 espera GET  /api/otra                           404
+# lo unico que escribe es /api/settings y exige la cabecera de confirmacion y un Host local
+espera GET  /api/settings/connections           200
+espera GET  /api/settings/jobs                  200
+espera GET  /api/settings/skills                200
+espera GET  /api/settings/mcp                   200
+espera PUT  /api/settings/connections/github    403   # sin la cabecera X-Requested-With
+espera DELETE /api/settings/jobs/memo_agent     403
+espera POST /api/settings/jobs/memo_agent/run   403
+espera GET  /api/settings/otra                  404
+got=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$B/api/settings/connections")
+if [ "$got" = "403" ]; then echo "ok    Host ajeno -> 403"; else echo "FALLA Host ajeno -> $got (esperaba 403)"; fallos=$((fallos+1)); fi
+got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'X-Requested-With: memo-agente' -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{"token":"x"}' "$B/api/settings/connections/github")
+if [ "$got" = "403" ]; then echo "ok    Origin ajeno -> 403"; else echo "FALLA Origin ajeno -> $got (esperaba 403)"; fallos=$((fallos+1)); fi
+for ruta in connections mcp; do
+  if curl -s "$B/api/settings/$ruta" | grep -Eqi '"(token|password|secret|api_key)": *"[^"]{4,}'; then echo "FALLA /api/settings/$ruta devuelve un valor secreto"; fallos=$((fallos+1)); else echo "ok    /api/settings/$ruta no devuelve valores secretos"; fi
+done
 # MLflow ya no se publica en el host
 if curl -s -o /dev/null -m 3 "http://localhost:5050/health"; then echo "FALLA MLflow responde en :5050"; fallos=$((fallos+1)); else echo "ok    MLflow no se publica en el host"; fi
 # el token de Memo nunca llega al navegador
