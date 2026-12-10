@@ -15,7 +15,7 @@ H = {"X-Requested-With": "memo-agente"}
 @pytest.fixture
 def srv(tmp_path):
     def arrancar(env=None):
-        s = ajustes.servir(0, tmp_path, {**(env or {})}, CONFIG)
+        s = ajustes.servir(0, tmp_path, {"VOLUMES_DIR": str(tmp_path / "vol"), "WORKDIR": str(tmp_path / "work"), **(env or {})}, CONFIG)
         threading.Thread(target=s.serve_forever, daemon=True).start()
         arrancar.cerrar.append(s)
         return httpx.Client(base_url=f"http://127.0.0.1:{s.server_address[1]}", timeout=5), tmp_path
@@ -172,15 +172,45 @@ def test_workspace_archivos_y_task_suelta(srv):
     assert "/Workspace/memo-agente/nuevo/main.md" in {f["path"] for f in c.get("/workspace/files").json()["files"]}
 
 
-def test_query_sql_solo_lectura(srv):
-    c, d = srv({"WORKDIR": "/nonexistent"})
-    r = c.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}, headers=H)
-    assert r.status_code == 200 and r.json()["rows"] == [] and r.json()["tables"] == ["agent.job_runs"]
-    assert c.post("/query", json={"sql": "DROP TABLE agent.job_runs"}, headers=H).status_code == 400
+def test_catalogo_crud_archivos_y_query(srv):
+    c, d = srv()
+    tree = c.get("/catalog/tree").json()["catalogs"]
+    assert [x["name"] for x in tree] == ["memo_agente"] and {s["name"] for s in tree[0]["schemas"]} == {"default", "agent"}
+    mk = lambda kind, parent, name, **k: c.post("/catalog/objects", json={"kind": kind, "parent": parent, "name": name, **k}, headers=H)
+    assert mk("catalog", "", "demo").status_code == 201 and mk("schema", "demo", "analytics").status_code == 201
+    assert mk("volume", "demo.analytics", "raw", comment="Raw files").status_code == 201
+    assert mk("volume", "demo.analytics", "Raw").status_code == 400                                     # nombre invalido
+    assert mk("catalog", "", "demo").status_code == 400                                                  # duplicado
+    # subida binaria, listado, vista previa y descarga
+    up = c.put("/catalog/file?volume=demo.analytics.raw&path=costs.csv", content=b"dia,usd\n1,2.5\n2,4\n", headers={**H, "Content-Type": "text/csv"})
+    assert up.status_code == 200
+    assert c.put("/catalog/file?volume=demo.analytics.raw&path=../x", content=b"x", headers=H).status_code == 400
+    assert c.put("/catalog/file?volume=demo.analytics.raw&path=a.csv", content=b"x").status_code == 403    # sin cabecera
+    assert c.post("/catalog/mkdir", json={"volume": "demo.analytics.raw", "path": "sub"}, headers=H).status_code == 201
+    listing = c.get("/catalog/file?volume=demo.analytics.raw").json()
+    assert [(i["name"], i["type"]) for i in listing["items"]] == [("sub", "directory"), ("costs.csv", "file")]
+    assert c.get("/catalog/file?volume=demo.analytics.raw&path=costs.csv").json()["content"].startswith("dia,usd")
+    dl = c.get("/catalog/file?volume=demo.analytics.raw&path=costs.csv&mode=download")
+    assert dl.headers["content-disposition"].startswith("attachment") and "sandbox" in dl.headers["content-security-policy"] and dl.content.startswith(b"dia")
+    # tabla + SQL con nombre completo
+    assert mk("table", "demo.analytics", "costs", source="/Volumes/demo/analytics/raw/costs.csv").status_code == 201
+    r = c.post("/query", json={"sql": "SELECT SUM(usd) AS total FROM demo.analytics.costs"}, headers=H)
+    assert r.status_code == 200 and r.json()["rows"] == [[6.5]]
+    assert c.post("/query", json={"sql": "DROP TABLE demo.analytics.costs"}, headers=H).status_code == 400
     assert c.post("/query", json={"sql": "SELECT 1; SELECT 2"}, headers=H).status_code == 400
-    assert c.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}).status_code == 403             # sin cabecera
-    ro, _ = srv({"UI_SOLO_LECTURA": "1", "WORKDIR": "/nonexistent"})
-    assert ro.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}, headers=H).status_code == 200  # una lectura sigue permitida
+    assert c.post("/query", json={"sql": "SELECT * FROM demo.analytics.costs"}).status_code == 403
+    # renombrar, descripcion y borrado con confirmacion
+    r = c.patch("/catalog/objects/volume/demo.analytics.raw", json={"name": "datos", "comment": "Renamed"}, headers=H)
+    assert r.status_code == 200 and r.json()["name"] == "demo.analytics.datos" and r.json()["comment"] == "Renamed"
+    assert c.post("/query", json={"sql": "SELECT count(*) FROM demo.analytics.costs"}, headers=H).json()["rows"] == [[2]]   # la tabla siguio al archivo
+    assert c.delete("/catalog/objects/catalog/demo", headers=H).status_code == 400
+    assert c.delete("/catalog/objects/catalog/demo?confirm=demo", headers=H).status_code == 200
+    assert c.delete("/catalog/objects/schema/memo_agente.agent", headers=H).status_code == 400          # sistema
+    assert c.patch("/catalog/objects/catalog/memo_agente", json={"name": "otro"}, headers=H).status_code == 400
+    assert c.get("/catalog/objects/table/demo.analytics.costs").status_code == 404
+    ro, _ = srv({"UI_SOLO_LECTURA": "1"})
+    assert ro.post("/catalog/objects", json={"kind": "catalog", "parent": "", "name": "x"}, headers=H).status_code == 403
+    assert ro.get("/catalog/tree").status_code == 200
 
 
 def test_clonar_job_conserva_todo_y_queda_pausado(srv):

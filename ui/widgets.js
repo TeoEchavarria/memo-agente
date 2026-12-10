@@ -7,7 +7,7 @@ function openMenu(anchor, items) {
   const m = document.createElement("div");
   m.className = "menu";
   m.setAttribute("role", "menu");
-  m.innerHTML = items.map((it, i) => it === "-" ? "<hr>" : `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? "danger" : ""}">${it.icon || ""}${esc(it.label)}</button>`).join("");
+  m.innerHTML = items.map((it, i) => it === "-" ? "<hr>" : `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? "danger" : ""}" ${it.disabled ? `disabled title="${esc(it.disabled)}"` : ""}>${it.icon || ""}${esc(it.label)}</button>`).join("");
   document.body.appendChild(m);
   const r = anchor.getBoundingClientRect();
   const left = Math.min(Math.max(8, r.left), window.innerWidth - m.offsetWidth - 8);
@@ -63,17 +63,17 @@ function kvEditor(box, rows, { keyLabel = "Key", valueLabel = "Value", plain = t
 }
 
 /* ---------- global search ---------- */
-const TABLE_LIST = ["agent.job_runs", "mlflow.runs", "memo.tareas", "memo.corridas", "memo.decisiones", "memo.memoria"];
 (function globalSearch() {
   const input = $("#gsearch"), box = $("#gresults");
   let index = null;
   const build = async () => {
-    const [jobs, skills, mcp] = await Promise.all([S.get("/jobs").then((r) => r.jobs).catch(() => []), S.get("/skills").then((r) => r.skills).catch(() => []), S.get("/mcp").then((r) => r.servers).catch(() => [])]);
+    const [jobs, skills, mcp, tree] = await Promise.all([S.get("/jobs").then((r) => r.jobs).catch(() => []), S.get("/skills").then((r) => r.skills).catch(() => []), S.get("/mcp").then((r) => r.servers).catch(() => []), S.get("/catalog/tree").then((r) => r.catalogs).catch(() => [])]);
+    const objs = tree.flatMap((c) => c.schemas.flatMap((s) => [...s.volumes.map((v) => ({ label: `${c.name}.${s.name}.${v.name}`, kind: "Volume", icon: ICON.volume, href: `#/catalog/volume/${c.name}.${s.name}.${v.name}` })), ...s.tables.map((t) => ({ label: `${c.name}.${s.name}.${t.name}`, kind: "Table", icon: ICON.table, href: `#/catalog/table/${c.name}.${s.name}.${t.name}` }))]));
     index = [
       ...jobs.map((j) => ({ label: j.name, kind: "Job", icon: ICON.jobs, href: "#/jobs/" + j.key })),
       ...skills.map((s) => ({ label: s.name, kind: "Skill", icon: ICON.agent, href: "#/skills/" + s.name })),
       ...mcp.map((m) => ({ label: m.name, kind: "MCP server", icon: ICON.bolt, href: "#/mcp" })),
-      ...TABLE_LIST.map((t) => ({ label: t, kind: "Table", icon: ICON.table, href: "#/catalog/table/" + t.replace(".", "/") })),
+      ...objs,
     ];
   };
   const show = () => {

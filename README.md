@@ -76,7 +76,12 @@ No definas `CLAUDE_CODE_OAUTH_TOKEN` ni `ANTHROPIC_API_KEY`: tendrian prioridad 
 ## Repos de GitHub y PRs
 Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metadata R) el agente clona en `/work/repos`, trabaja en ramas `claude/*` y abre PRs; `agente.yml` -> `bash` limita los comandos (no `main`, no `--force`). Activa *branch protection* en `main` de cada repo para que sea imposible empujar ahi aunque el agente lo intentara. Sin token no toca repos.
 
-## Workspace: jobs, skills, MCP y conexiones (interfaz web)
+## Workspace: jobs, skills, MCP, catálogo y conexiones (interfaz web)
+![Jobs](docs/img/01-jobs.png)
+![Tasks de un job](docs/img/02-job-tasks.png)
+![Runs](docs/img/03-job-runs.png)
+![Catalog con SQL](docs/img/04-catalog-sql.png)
+
 Una interfaz **oscura, en inglés, con la estructura del workspace de Azure Databricks**, para ver y editar todo lo del agente:
 
 - **Jobs**: cada job es un archivo YAML **en el formato de los Databricks Asset Bundles** (`resources.jobs.<clave>`, `tasks`, `task_key`,
@@ -88,18 +93,20 @@ Una interfaz **oscura, en inglés, con la estructura del workspace de Azure Data
   borrar, y un formulario con *Path*) y un panel derecho (*Job details*, *Schedules & Triggers*, *Job parameters*, *Tags*).
   Cada task apunta a un **archivo del workspace** (`/Workspace/memo-agente/<job>/…`): un `.md` es el prompt de una tarea-agente
   (`notebook_task`) y un `.py` es un script (`spark_python_task`). Se editan desde la propia interfaz.
-- **Runs**: cada run con el estado de cada task, su salida, duración, tokens, costo y las llamadas a Claude detrás.
+- **Runs**: cada run con el estado de cada task, su salida, duración, tokens y costo.
 - **Skills** (`SKILL.md`, el formato abierto *Agent Skills*) y **MCP servers**: se crean y editan ahí; cada task carga solo los que pide.
-- **Catalog**: árbol + página de cada tabla con *Overview*, *Sample Data* (**editor SQL de solo lectura**, dialecto SQLite, sobre
-  `agent.job_runs`, `mlflow.runs` y las tablas de Memo), *Details* y *Permissions*; y *Volumes* (`memoria`, `espacio`).
+- **Catalog** (como Unity Catalog, con CRUD completo): catálogos → esquemas → **volúmenes** (carpetas con archivos: subir, crear
+  carpetas y archivos, editar, renombrar, descargar, borrar) y **tablas** que creas sobre un CSV/JSON/JSONL de un volumen. Cada tabla
+  tiene *Overview*, *Sample Data* (**editor SQL de solo lectura**, dialecto SQLite), *Details* y *Permissions*. Los volúmenes son
+  `/Volumes/<catálogo>/<esquema>/<volumen>`: los scripts de los jobs los leen y escriben con esa ruta. El esquema `agent`
+  (`memoria`, `espacio`) es de sistema y de solo lectura.
 - **Connections**: Memo, sesión de Claude y GitHub se agregan desde la propia interfaz.
 - **Usage**: costo y tokens por día y por job, y los topes que impone Memo.
 
-1. En `.env`: `OBS=1` y `MLFLOW_TRACKING_URI=http://mlflow:5000`.
-2. `make obs` y abre http://localhost:8080. `make demo` carga datos de ejemplo; `make smoke` prueba la seguridad.
+1. `make ui` y abre http://localhost:8080 (`make open`). `make demo` carga datos de ejemplo; `make smoke` prueba la seguridad.
 
-Si no defines `MLFLOW_TRACKING_URI`, o MLflow está caído, el agente trabaja igual. **MLflow no se publica**: su interfaz (con su Assistant y
-su AI Gateway) no es alcanzable; solo el servicio de la interfaz le habla, por una lista blanca (`nginx/`).
+Los runs, el costo y los tokens salen del estado interno del worker (`/work/jobs-estado.json`); no hace falta ningún servicio extra.
+Todo job ejecuta un **archivo** del workspace; el trigger (`schedule`, o los horarios de Memo) va aparte.
 
 **Seguridad de la interfaz.** No tiene login y escucha solo en `127.0.0.1`. Ahora **escribe**: guarda credenciales, jobs, skills y
 servidores MCP en el volumen `ajustes`. Editar un job, una skill o un servidor MCP de tipo comando equivale a dirigir lo que el agente
@@ -109,4 +116,4 @@ igual al `Host`, cabecera propia en toda escritura, los valores secretos **nunca
 > Proyecto independiente: no está afiliado a Databricks ni usa su logo, marca ni código. Implementa el formato público de sus bundles.
 
 ## Créditos y licencia
-Apache-2.0 (ver `LICENSE`). Usa MLflow y nginx, implementa el formato de los Databricks Asset Bundles y el de Agent Skills, y se inspira en Atlas y Kestra; ver `NOTICE` y `docs/referentes.md`.
+Apache-2.0 (ver `LICENSE`). Usa nginx, implementa el formato de los Databricks Asset Bundles y el de Agent Skills, y se inspira en Atlas y Kestra; ver `NOTICE` y `docs/referentes.md`.

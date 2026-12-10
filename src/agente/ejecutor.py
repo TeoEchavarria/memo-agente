@@ -18,7 +18,7 @@ class Salida:
     tokens_cache_lectura: int = 0
     usd: float = 0.0
     error: str | None = None
-    duracion_ms: int = 0            # solo informativo (observabilidad)
+    duracion_ms: int = 0            # solo informativo
     turnos: int = 0
     sesion: str = ""
 

@@ -1,9 +1,8 @@
 /* memo-agente workspace — shared helpers: formatting, network, dialogs and data loaders.
-   Plain scripts, no build step. Reads go through nginx (MLflow allow-list, Memo read-only, worker files);
+   Plain scripts, no build step. Reads go through nginx (Memo read-only, worker state files);
    writes only go to /api/settings and always carry the confirmation header. */
 "use strict";
 
-const EXPERIMENT = "memo-agente";
 const $ = (sel, el = document) => el.querySelector(sel);
 const view = $("#view");
 const crumbs = $("#crumbs");
@@ -102,7 +101,16 @@ async function send(method, path, body) {
   if (!r.ok) throw new HttpError(r.status, (data && data.detail) || "The request failed (" + r.status + ").");
   return data;
 }
+async function sendRaw(method, path, body, type) {
+  const r = await fetch("/api/settings" + path, { method, cache: "no-store", headers: { "Content-Type": type || "application/octet-stream", "X-Requested-With": "memo-agente" }, body });
+  let data = null;
+  try { data = await r.json(); } catch { /* sin cuerpo */ }
+  if (!r.ok) throw new HttpError(r.status, (data && data.detail) || "The request failed (" + r.status + ").");
+  return data;
+}
 const S = {
+  putRaw: (p, blob, type) => sendRaw("PUT", p, blob, type),
+  patch: (p, b) => send("PATCH", p, b),
   get: (p) => getJson("/api/settings" + p),
   put: (p, b) => send("PUT", p, b),
   post: (p, b) => send("POST", p, b || {}),
@@ -161,41 +169,6 @@ function openForm({ title, html, submit = "Save", wide = false, xl = false, onSu
   return { close, dlg };
 }
 const confirmBox = (title, text, label, onYes) => openForm({ title, html: `<p>${text}</p>`, submit: label, onSubmit: async (f, close) => { await onYes(); close(); } });
-
-/* ---------- MLflow (every call the worker makes to Claude) ---------- */
-let runsCache = null;
-async function loadRuns(force = false) {
-  if (runsCache && !force && Date.now() - runsCache.at < 8000) return runsCache.runs;
-  let exp;
-  try {
-    exp = await getJson("/api/mlflow/experiments/get-by-name?experiment_name=" + encodeURIComponent(EXPERIMENT));
-  } catch (e) {
-    if (e.code === 404) { runsCache = { at: Date.now(), runs: [] }; return []; }
-    throw e;
-  }
-  const out = [];
-  let token;
-  for (let i = 0; i < 5; i++) {
-    const body = { experiment_ids: [exp.experiment.experiment_id], max_results: 500, order_by: ["attributes.start_time DESC"] };
-    if (token) body.page_token = token;
-    const page = await getJson("/api/mlflow/runs/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    out.push(...(page.runs || []).map(normRun));
-    token = page.next_page_token;
-    if (!token) break;
-  }
-  runsCache = { at: Date.now(), runs: out };
-  return out;
-}
-function normRun(r) {
-  const m = Object.fromEntries((r.data.metrics || []).map((x) => [x.key, x.value]));
-  const t = Object.fromEntries((r.data.tags || []).map((x) => [x.key, x.value]));
-  return {
-    id: r.info.run_id, name: r.info.run_name || r.info.run_id.slice(0, 8), start: Number(r.info.start_time),
-    job: t.job || "memo_agent", jobRun: t.job_run || "", taskKey: t.task_key || "", mode: t.modo || "–", task: t.tarea_id || "",
-    ok: t.resultado !== "error", error: t.error || "", session: t.sesion || "",
-    tokens: m.tokens || 0, cache: m.tokens_cache_lectura || 0, usd: m.usd || 0, dur: m.duracion_s ?? null, turns: m.turnos || 0,
-  };
-}
 
 /* ---------- worker state: job definitions' runs, written by the worker ---------- */
 async function loadJobState() {

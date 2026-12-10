@@ -10,7 +10,7 @@ async function pageConnections() {
     <div class="panel"><div class="table-wrap" id="conn">${loading}</div></div>`;
   const probe = async (url) => { try { const r = await fetch(url, { cache: "no-store" }); return { ok: r.ok, code: r.status, r }; } catch { return { ok: false, code: 0 }; } };
   const load = async () => {
-    const [memo, ml, beat, flags, set, mcp] = await Promise.all([probe("/api/memo/config"), probe("/api/mlflow/health"), probe("/files/latido"), probe("/files/conexiones.json"),
+    const [memo, beat, flags, set, mcp] = await Promise.all([probe("/api/memo/config"), probe("/files/latido"), probe("/files/conexiones.json"),
       S.get("/connections").catch(() => null), S.get("/mcp").then((r) => r.servers).catch(() => null)]);
     const w = canWrite() && set;
     const btn = (id, has) => (w ? `<button class="btn small" data-conn="${id}">${has ? "Edit" : "Add"}</button>` : "");
@@ -29,7 +29,6 @@ async function pageConnections() {
       ["Claude session", "Subscription token", claudeOn ? status("ok", "Signed in") : status("warn", "Not signed in"), claudeOn ? (set && set.claude.token ? "A token is set here." : "Signed in from the terminal.") : "Add the token from <code>claude setup-token</code>, or sign in once from a terminal.", btn("claude", set && set.claude.token)],
       ["GitHub", "Access token", githubOn ? status("ok", "Configured") : status("warn", "Missing"), githubOn ? (set && set.github.token ? "A token is set here." : "Set in .env.") : "Optional. Lets the worker open pull requests.", btn("github", set && set.github.token)],
       ["MCP servers", "Tool servers", mcp === null ? status("idle", "Unknown") : mcp.length ? status("ok", mcp.length + " configured") : status("warn", "None"), "Gmail, Drive or your own tools for agent tasks.", `<a class="btn small" href="#/mcp">Manage</a>`],
-      ["MLflow", "Tracking server", ml.ok ? status("ok", "Connected") : status("bad", "Unreachable"), ml.ok ? "Stores every model call." : "Start it with <code>make obs</code>.", ""],
       ["Worker", "Docker container", fresh ? status("ok", "Running") : beat.ok ? status("warn", "No heartbeat") : status("idle", "Not started"), beat.ok ? "Last heartbeat " + esc(fmtAgo(beatMs)) + "." : "Start it with <code>make up</code>.", ""],
     ];
     $("#conn").innerHTML = `<table><thead><tr><th>Name</th><th>Type</th><th>Status</th><th>Details</th><th></th></tr></thead><tbody>${rows.map((r) => `<tr><td><b>${r[0]}</b></td><td class="muted">${r[1]}</td><td>${r[2]}</td><td style="white-space:normal">${r[3]}</td><td class="r">${r[4]}</td></tr>`).join("")}</tbody></table>`;

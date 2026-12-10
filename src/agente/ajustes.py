@@ -14,12 +14,11 @@ import os
 import re
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import consulta, declaracion, secretos
+from . import catalogo as CT, consulta, declaracion, secretos
 from . import jobs as J
 
 log = logging.getLogger("ajustes")
@@ -291,65 +290,11 @@ def lectura_base(semillas: Path) -> dict:
         return {}
 
 
-# ------------------------------------------------------------------ fuentes de las tablas del Catalog
-def _memo_json(d: Path, env: dict, ruta: str) -> list[dict]:
-    url, token = memo_efectivo(d, env)
-    if not url:
-        raise ValueError("Memo is not connected")
-    req = urllib.request.Request(f"{url}/api/claude/{ruta}", headers={"Accept": "application/json"})
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=15) as r:                      # noqa: S310 - la URL la puso el propio usuario
-        return json.loads(r.read(5_000_000)).get("items", [])
-
-
-def _mlflow_runs(env: dict) -> list[dict]:
-    base = env.get("MLFLOW_TRACKING_URI", "").rstrip("/")
-    if not base:
-        raise ValueError("MLflow is not configured")
-    nombre = env.get("MLFLOW_EXPERIMENT_NAME", "memo-agente")
-    with urllib.request.urlopen(f"{base}/ajax-api/2.0/mlflow/experiments/get-by-name?experiment_name={nombre}", timeout=10) as r:     # noqa: S310
-        eid = json.loads(r.read())["experiment"]["experiment_id"]
-    req = urllib.request.Request(f"{base}/ajax-api/2.0/mlflow/runs/search", data=json.dumps({"experiment_ids": [eid], "max_results": 1000, "order_by": ["attributes.start_time DESC"]}).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as r:                      # noqa: S310
-        runs = json.loads(r.read()).get("runs", [])
-    out = []
-    for x in runs:
-        m = {k["key"]: k["value"] for k in x["data"].get("metrics", [])}
-        t = {k["key"]: k["value"] for k in x["data"].get("tags", [])}
-        out.append({"run_id": x["info"]["run_id"], "run_name": x["info"].get("run_name"), "job": t.get("job", "memo_agent"), "job_run": t.get("job_run"),
-                    "task_key": t.get("task_key"), "mode": t.get("modo"), "status": "Failed" if t.get("resultado") == "error" else "Succeeded",
-                    "start_time": datetime.fromtimestamp(int(x["info"]["start_time"]) / 1000, timezone.utc).isoformat(), "duration_s": m.get("duracion_s"),
-                    "tokens": m.get("tokens"), "cost_usd": m.get("usd"), "turns": m.get("turnos")})
-    return out
-
-
-def _job_runs(env: dict) -> list[dict]:
-    try:
-        estado = json.loads((Path(env.get("WORKDIR", "/work")) / "jobs-estado.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    filas = []
-    for clave, j in (estado.get("jobs") or {}).items():
-        for r in j.get("runs", []):
-            ini, fin = r.get("inicio"), r.get("fin")
-            dur = (datetime.fromisoformat(fin) - datetime.fromisoformat(ini)).total_seconds() if ini and fin else None
-            filas.append({"run_id": r.get("id"), "job": clave, "trigger": r.get("disparador"), "status": r.get("estado"), "start_time": ini,
-                          "duration_s": dur, "tokens": r.get("tokens"), "cost_usd": r.get("usd")})
-    return filas
-
-
-def fuentes_tablas(d: Path, env: dict) -> dict:
-    return {"agent.job_runs": lambda: _job_runs(env), "mlflow.runs": lambda: _mlflow_runs(env),
-            "memo.tareas": lambda: _memo_json(d, env, "tareas?sincronizar=false&cerradas=50"), "memo.corridas": lambda: _memo_json(d, env, "corridas?limite=100"),
-            "memo.decisiones": lambda: _memo_json(d, env, "decisiones?limite=200"), "memo.memoria": lambda: _memo_json(d, env, "memoria")}
-
-
 # ------------------------------------------------------------------ servidor
 def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
     permitidos = hosts_permitidos(env)
     base_lectura = lectura_base(semillas)
+    cat = CT.Catalogo(Path(env.get("VOLUMES_DIR", "/Volumes")), d / "catalog.json", Path(env.get("WORKDIR", "/work")))
 
     class H(BaseHTTPRequestHandler):
         server_version = "ajustes"
@@ -394,6 +339,19 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 raise ValueError("The body must be a JSON object.")
             return datos
 
+        def _raw(self, maximo: int) -> bytes:
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                n = 0
+            if not 0 <= n <= maximo:
+                raise CT.CatalogoError("Files can be up to 10 MB.")
+            return self.rfile.read(n) if n else b""
+
+        def _qs(self, *claves: str) -> list[str]:
+            q = parse_qs(urlsplit(self.path).query)
+            return [q.get(k, [""])[0] for k in claves]
+
         def _atender(self, metodo: str) -> None:
             if not self._origen_ok():
                 return self._json(403, {"detail": "Host not allowed."})
@@ -406,6 +364,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             try:
                 codigo, cuerpo = self._despachar(metodo, ruta)
             except Falta as e:
+                codigo, cuerpo = 404, {"detail": str(e)}
+            except CT.NoExiste as e:
                 codigo, cuerpo = 404, {"detail": str(e)}
             except ValueError as e:
                 codigo, cuerpo = 400, {"detail": str(e)}
@@ -494,7 +454,11 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 sql = self._cuerpo().get("sql")
                 if not isinstance(sql, str):
                     raise ValueError("Send the query as 'sql'.")
-                return 200, consulta.consultar(sql, fuentes_tablas(d, env))
+                return 200, consulta.consultar(sql, cat.tablas())
+            if ruta.startswith("/catalog/"):
+                r = self._catalogo(metodo, ruta, cat)
+                if r is not None:
+                    return r
             if ruta == "/skills" and metodo == "GET":
                 return 200, skills(d, semillas)
             m = re.fullmatch(r"/skills/([^/]{1,80})", ruta)
@@ -530,6 +494,64 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, mcp(d, semillas, base_lectura)
             return (405 if metodo not in ("GET",) else 404), {"detail": "Not found."}
 
+        def _catalogo(self, metodo: str, ruta: str, cat):
+            if ruta == "/catalog/tree" and metodo == "GET":
+                return 200, {"catalogs": cat.arbol()}
+            if ruta == "/catalog/objects" and metodo == "POST":
+                c = self._cuerpo()
+                log.info("catalog: create %s", c.get("kind"))
+                return 201, cat.crear(str(c.get("kind", "")), str(c.get("parent", "")), str(c.get("name", "")), str(c.get("comment", "")), str(c.get("source", "")))
+            m = re.fullmatch(r"/catalog/objects/(catalog|schema|volume|table)/([a-z0-9_.]{1,200})", ruta)
+            if m:
+                kind, full = m.groups()
+                if metodo == "GET":
+                    return 200, cat.detalle(kind, full)
+                if metodo == "PATCH":
+                    c = self._cuerpo()
+                    nuevo = full
+                    if "name" in c:
+                        nuevo = cat.renombrar(kind, full, str(c["name"]))
+                    if "comment" in c:
+                        cat.comentario(kind, nuevo, str(c["comment"]))
+                    log.info("catalog: update %s", kind)
+                    return 200, cat.detalle(kind, nuevo)
+                if metodo == "DELETE":
+                    cat.borrar(kind, full, self._qs("confirm")[0])
+                    log.info("catalog: delete %s", kind)
+                    return 200, {"deleted": full}
+            if ruta == "/catalog/file":
+                vol, sub, modo = self._qs("volume", "path", "mode")
+                if metodo == "GET":
+                    if modo == "download":
+                        datos = cat.leer(vol, sub)
+                        nombre = re.sub(r"[^A-Za-z0-9._-]", "_", sub.rsplit("/", 1)[-1] or "file")
+                        self.send_response(200)
+                        for k, v in (("Content-Type", "application/octet-stream"), ("Content-Length", str(len(datos))), ("Content-Disposition", f'attachment; filename="{nombre}"'),
+                                     ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "default-src 'none'; sandbox"), ("Cache-Control", "no-store")):
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.wfile.write(datos)
+                        return None, None
+                    if cat.es_directorio(vol, sub):
+                        return 200, {"type": "directory", "items": cat.listar(vol, sub)}
+                    return 200, {"type": "file", **cat.vista_previa(vol, sub)}
+                if metodo == "PUT":
+                    cat.escribir(vol, sub, self._raw(CT.MAX_ARCHIVO))
+                    log.info("catalog: file saved")
+                    return 200, {"saved": sub}
+                if metodo == "PATCH":
+                    cat.renombrar_archivo(vol, sub, str(self._cuerpo().get("name", "")))
+                    return 200, {"renamed": sub}
+                if metodo == "DELETE":
+                    cat.borrar_archivo(vol, sub)
+                    log.info("catalog: file deleted")
+                    return 200, {"deleted": sub}
+            if ruta == "/catalog/mkdir" and metodo == "POST":
+                c = self._cuerpo()
+                cat.mkdir(str(c.get("volume", "")), str(c.get("path", "")))
+                return 201, {"created": c.get("path")}
+            return None
+
         def _memo(self, resto: str):
             ruta, _, consulta = resto.partition("?")
             if not RUTA_MEMO.fullmatch(ruta) or ".." in ruta:
@@ -560,6 +582,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
         def do_PUT(self): self._atender("PUT")
         def do_POST(self): self._atender("POST")
         def do_DELETE(self): self._atender("DELETE")
+        def do_PATCH(self): self._atender("PATCH")
 
     return H
 
@@ -569,6 +592,7 @@ def servir(puerto: int = 8000, d: Path | None = None, env: dict | None = None, s
     d = d or secretos.directorio(env)
     try:
         declaracion.sembrar(d, semillas)
+        CT.Catalogo(Path(env.get("VOLUMES_DIR", "/Volumes")), d / "catalog.json", Path(env.get("WORKDIR", "/work"))).sembrar()
     except OSError as e:
         log.warning("no pude sembrar los ejemplos: %s", e)
     return ThreadingHTTPServer(("0.0.0.0", puerto), crear_manejador(d, env, semillas))

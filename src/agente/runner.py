@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import corrida, declaracion, entrada, guiones, jobs as J, observabilidad
+from . import corrida, declaracion, entrada, guiones, jobs as J
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import ejecutar
@@ -168,7 +168,6 @@ def _tarea_agente(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
                                tokens_cache_lectura=s.tokens_cache_lectura, usd=round(s.usd, 4), resumen=f"{job.clave}/{t.key}")
     except Exception as e:  # noqa: BLE001
         log.error("no pude cerrar la corrida %s: %s", corrida_memo.get("corrida_id"), e)
-    observabilidad.registrar(cfg, {"id": "", "titulo": f"{job.clave}/{t.key}", "estado": ""}, "prompt", s)
     if not s.datos:
         return {"estado": "Failed", "error": s.error or "No result", "usd": s.usd, "tokens": s.tokens}
     return {"estado": "Succeeded", "usd": s.usd, "tokens": s.tokens, "valores": {"output": str(s.datos.get("result", ""))}}
@@ -268,8 +267,7 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
             r: dict = {"estado": "Failed"}
             for intento in range(t.reintentos + 1):
                 try:
-                    with observabilidad.contexto(job=job.clave, job_run=run["id"], task_key=t.key):
-                        r = _ejecutar_tarea(ctx, job, t, disparador, params, valores, pila)
+                    r = _ejecutar_tarea(ctx, job, t, disparador, params, valores, pila)
                 except Exception as e:  # noqa: BLE001 - un fallo de una task no tumba al agente
                     log.exception("task %s/%s fallo", job.clave, t.key)
                     r = {"estado": "Failed", "error": str(e)[:300]}

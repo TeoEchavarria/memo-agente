@@ -77,14 +77,7 @@ async function pageRun(key, id) {
       <div class="panel"><div class="table-wrap"><table><thead><tr><th>Task</th><th>Type</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th><th>Details</th></tr></thead><tbody>
       ${(r.tareas || []).map((t) => `<tr><td><b>${esc(t.key)}</b></td><td class="muted">${esc(t.tipo || "–")}</td><td>${runStatus(t.estado)}</td>
         <td class="r num">${fmtDur(t.inicio && t.fin ? (Date.parse(t.fin) - Date.parse(t.inicio)) / 1000 : null)}</td><td class="r num">${fmtInt(t.tokens)}</td><td class="r num">${fmtUsd(t.usd)}</td>
-        <td style="white-space:normal;color:var(--bad)">${esc(t.error || "")}</td></tr>${t.salida ? `<tr><td colspan="7" style="white-space:normal"><div class="hint">Output of ${esc(t.key)}</div><pre class="preview" style="padding:8px 0;max-height:200px">${esc(t.salida)}</pre></td></tr>` : ""}`).join("") || `<tr><td colspan="7">${empty("No tasks recorded", "")}</td></tr>`}</tbody></table></div></div>
-      <h2 style="margin-top:22px">Model calls</h2><div class="panel" id="calls">${loading}</div>`;
-    try {
-      const calls = (await loadRuns()).filter((c) => c.jobRun === id).sort((a, b) => a.start - b.start);
-      $("#calls").innerHTML = calls.length ? `<div class="table-wrap"><table><thead><tr><th>Start time</th><th>Call</th><th>Task</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th></tr></thead><tbody>${calls.map((c) =>
-        `<tr><td class="num">${fmtTime(c.start)}</td><td class="trunc">${esc(c.name)}</td><td>${esc(c.taskKey || "–")}</td><td>${c.ok ? status("ok", "Succeeded") : status("bad", "Failed")}</td><td class="r num">${fmtDur(c.dur)}</td><td class="r num">${fmtInt(c.tokens)}</td><td class="r num">${fmtUsd(c.usd)}</td></tr>`).join("")}</tbody></table></div>`
-        : empty("No model calls recorded", "Calls appear here when tracking is on (<code>MLFLOW_TRACKING_URI</code>) and the run used Claude.");
-    } catch (e) { $("#calls").innerHTML = errorBox(e, "MLflow"); }
+        <td style="white-space:normal;color:var(--bad)">${esc(t.error || "")}</td></tr>${t.salida ? `<tr><td colspan="7" style="white-space:normal"><div class="hint">Output of ${esc(t.key)}</div><pre class="preview" style="padding:8px 0;max-height:200px">${esc(t.salida)}</pre></td></tr>` : ""}`).join("") || `<tr><td colspan="7">${empty("No tasks recorded", "")}</td></tr>`}</tbody></table></div></div>`;
   };
   try { await draw(); } catch (e) { view.innerHTML = errorBox(e, "the worker state"); }
   schedule(() => draw().catch(() => {}));

@@ -7,15 +7,12 @@ espera() {  # metodo ruta codigo_esperado
   if [ "$got" = "$3" ]; then echo "ok    $1 $2 -> $got"; else echo "FALLA $1 $2 -> $got (esperaba $3)"; fallos=$((fallos+1)); fi
 }
 espera GET  /                                   200
-espera GET  /api/mlflow/health                  200
-espera GET  /api/mlflow/assistant/config        404   # el Assistant no existe para la interfaz
-espera GET  /api/mlflow/gateway/endpoints/list  404   # ni el AI Gateway
-espera POST /api/mlflow/runs/delete             404   # nada que borre
-espera GET  /api/mlflow/runs/search             403   # solo POST
+espera GET  /api/mlflow/health                  404   # MLflow ya no forma parte del proyecto
 espera POST /api/memo/tareas                    403   # Memo: solo lectura
 espera PUT  /api/memo/config                    403
 espera DELETE /api/memo/memoria/x               403
-espera GET  /files/repos/x                      404   # solo memoria, espacio, latido y conexiones
+espera GET  /files/repos/x                      404   # solo latido, conexiones y estado de jobs
+espera GET  /files/memoria/                     404   # los volumenes pasan por /api/settings/catalog
 espera GET  /files/                             404
 espera GET  /api/otra                           404
 # lo unico que escribe es /api/settings y exige la cabecera de confirmacion y un Host local
@@ -43,8 +40,14 @@ got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$H" -H 'Content-Type: ap
 if [ "$got" = "400" ]; then echo "ok    ruta fuera del workspace -> 400"; else echo "FALLA ruta fuera del workspace -> $got (esperaba 400)"; fallos=$((fallos+1)); fi
 got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$H" -H 'Content-Type: application/json' -d '{"sql":"DROP TABLE agent.job_runs"}' "$B/api/settings/query")
 if [ "$got" = "400" ]; then echo "ok    consulta de escritura -> 400"; else echo "FALLA consulta de escritura -> $got (esperaba 400)"; fallos=$((fallos+1)); fi
-# MLflow ya no se publica en el host
-if curl -s -o /dev/null -m 3 "http://localhost:5050/health"; then echo "FALLA MLflow responde en :5050"; fallos=$((fallos+1)); else echo "ok    MLflow no se publica en el host"; fi
+# catalogo: sin cabecera 403; con ella, nombres invalidos y rutas fuera del volumen 400
+espera GET  /api/settings/catalog/tree          200
+espera POST /api/settings/catalog/objects       403
+espera PUT  "/api/settings/catalog/file?volume=a.b.c&path=x.txt" 403
+got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$H" -H 'Content-Type: application/json' -d '{"kind":"catalog","parent":"","name":"../x"}' "$B/api/settings/catalog/objects")
+if [ "$got" = "400" ]; then echo "ok    nombre de catalogo invalido -> 400"; else echo "FALLA nombre de catalogo invalido -> $got (esperaba 400)"; fallos=$((fallos+1)); fi
+got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$H" -d x "$B/api/settings/catalog/file?volume=memo_agente.default.nada&path=../../x")
+if [ "$got" = "400" ] || [ "$got" = "404" ]; then echo "ok    ruta fuera del volumen -> $got"; else echo "FALLA ruta fuera del volumen -> $got"; fallos=$((fallos+1)); fi
 # el token de Memo nunca llega al navegador
 tok=$(grep '^MEMO_TOKEN=' .env 2>/dev/null | cut -d= -f2-)
 if [ -n "$tok" ] && [ "$tok" != "pega-aqui-el-token-de-memo" ]; then

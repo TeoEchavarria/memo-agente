@@ -5,10 +5,6 @@ Este proyecto usa o se inspira en software de terceros. Detalle, versiones y que
 en docs/referentes.md.
 
 Se USA (como dependencia o imagen, sin copiar su codigo):
-  - MLflow (Apache-2.0)  https://github.com/mlflow/mlflow
-    Servidor (imagen ghcr.io/mlflow/mlflow) y cliente de tracking (mlflow-skinny).
-    Copyright (c) MLflow contributors / Databricks, Inc.
-
   - nginx (BSD-2-Clause)  https://nginx.org
     Imagen oficial nginx:1.27-alpine, sirve la interfaz y hace de lista blanca.
 
@@ -17,8 +13,6 @@ Se tomaron IDEAS, reescritas aqui (sin copiar archivos):
     Compose raiz que agrega fragmentos con `include:`; estructura de AGENTS.md.
   - kestra-io/kestra (Apache-2.0)  https://github.com/kestra-io/kestra
     Forma de la declaracion YAML (secciones con nombre y listas explicitas).
-  - mlflow/mlflow, carpeta docker-compose/ (Apache-2.0)
-    Idea del healthcheck del servidor.
 
   - ruamel.yaml (MIT)  https://sourceforge.net/projects/ruamel-yaml/   Edicion de YAML conservando comentarios.
   - PyYAML (MIT)  https://github.com/yaml/pyyaml   Lectura de YAML.

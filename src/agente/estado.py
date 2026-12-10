@@ -23,7 +23,6 @@ def conexiones(cfg: Config, pol: Politica, env: dict | None = None) -> dict:
         "claude_sesion": _credenciales_claude(env).exists() or bool(env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()),
         "github_token": bool(env.get("GITHUB_TOKEN", "").strip()),
         "mcp_config": pol.mcp_config(cfg) is not None,
-        "mlflow": bool(cfg.mlflow_uri),
         "actualizado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 

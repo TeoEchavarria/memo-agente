@@ -5,7 +5,7 @@ const usageState = { days: 30 };
 const PALETTE = ["var(--bar-1)", "var(--bar-2)", "var(--bar-3)", "var(--bar-4)", "var(--bar-5)", "var(--bar-6)"];
 
 async function pageUsage() {
-  crumbs.innerHTML = "Account / Usage";
+  crumbs.innerHTML = "Settings / Usage";
   view.innerHTML = `<h1>Usage</h1><p class="sub">What the worker spends on Claude, by day and by job.</p>
     <div class="toolbar"><div class="seg" id="seg-days" role="group" aria-label="Period"></div></div>
     <div class="panel" id="usage">${loading}</div><div id="budget"></div>`;
@@ -13,11 +13,9 @@ async function pageUsage() {
   const draw = async () => {
     seg.innerHTML = [7, 30, 90].map((d) => `<button type="button" data-d="${d}" aria-pressed="${usageState.days === d}">Last ${d} days</button>`).join("");
     seg.onclick = (ev) => { const b = ev.target.closest("button"); if (b) { usageState.days = Number(b.dataset.d); draw(); } };
-    let runs;
-    try { runs = await loadRuns(); } catch (e) { $("#usage").innerHTML = errorBox(e, "MLflow"); return; }
     const since = Date.now() - usageState.days * 86400000;
-    const rs = runs.filter((r) => r.start >= since);
-    if (!rs.length) { $("#usage").innerHTML = empty("No usage in this period", "Costs appear after a job's first run with tracking on."); return; }
+    const rs = flattenRuns(await loadJobState()).filter((r) => r.start >= since);
+    if (!rs.length) { $("#usage").innerHTML = empty("No usage in this period", "Costs appear after a job runs and uses Claude."); return; }
     const tot = { usd: sum(rs, "usd"), tok: sum(rs, "tokens"), dur: sum(rs, "dur") };
     const jobs = [...new Set(rs.map((r) => r.job))].sort();
     const color = (j) => PALETTE[jobs.indexOf(j) % PALETTE.length];
@@ -25,11 +23,11 @@ async function pageUsage() {
     $("#usage").innerHTML = `<div class="totals">
         <div class="t"><b class="num">${fmtUsd(tot.usd)}</b><span>Cost</span></div>
         <div class="t"><b class="num">${fmtInt(tot.tok)}</b><span>Tokens</span></div>
-        <div class="t"><b class="num">${fmtInt(rs.length)}</b><span>Model calls</span></div>
+        <div class="t"><b class="num">${fmtInt(rs.length)}</b><span>Job runs</span></div>
         <div class="t"><b class="num">${fmtDur(tot.dur / rs.length)}</b><span>Average duration</span></div></div>
       <div class="chart">${chart(rs, jobs, usageState.days, color)}</div>
       <div class="legend">${jobs.map((j) => `<span><i style="background:${color(j)}"></i>${esc(j)}</span>`).join("")}</div>
-      <div class="table-wrap" style="border-top:1px solid var(--line-soft)"><table><thead><tr><th>Job</th><th class="r">Calls</th><th class="r">Tokens</th><th class="r">Cost</th><th class="r">Avg duration</th></tr></thead><tbody>
+      <div class="table-wrap" style="border-top:1px solid var(--line-soft)"><table><thead><tr><th>Job</th><th class="r">Runs</th><th class="r">Tokens</th><th class="r">Cost</th><th class="r">Avg duration</th></tr></thead><tbody>
         ${byJob.map((x) => `<tr><td>${esc(x.j)}</td><td class="r num">${fmtInt(x.n)}</td><td class="r num">${fmtInt(x.tok)}</td><td class="r num">${fmtUsd(x.usd)}</td><td class="r num">${fmtDur(x.dur)}</td></tr>`).join("")}
       </tbody></table></div>`;
   };
@@ -41,7 +39,7 @@ async function pageUsage() {
       ${meter("Last hour", c.ultima_hora?.tokens || 0, c.config?.tokens_hora)}${meter("Last 24 hours", c.ultimas_24h?.tokens || 0, c.config?.tokens_dia)}
       <p class="hint" style="margin:10px 0 0">${c.permitido ? "The worker is allowed to run." : "The worker is blocked: " + esc(c.motivo || "limit reached")}. Limits are set in Memo (Claude → Settings).</p></div>`;
   } catch (e) {
-    $("#budget").innerHTML = `<p class="hint" style="margin-top:18px">Token limits are not shown: Memo isn't connected. See <a href="#/catalog/connections">Connections</a>.</p>`;
+    $("#budget").innerHTML = `<p class="hint" style="margin-top:18px">Token limits are not shown: Memo isn't connected. See <a href="#/connections">Connections</a>.</p>`;
   }
 }
 

@@ -13,8 +13,8 @@ make test        # pytest
 make una         # una corrida ahora (necesita .env y la sesión de Claude)
 make politica    # muestra la política efectiva que sale de config/agente.yml
 make up / down   # agente en Docker
-make obs         # agente + MLflow (interno) + interfaz en http://localhost:8080
-make demo        # corridas de ejemplo para ver la interfaz
+make ui          # agente + workspace web en http://localhost:8080 (make open lo abre)
+make demo        # catálogo, tablas, jobs y runs de ejemplo para ver el workspace
 make smoke       # prueba de seguridad de la interfaz
 make logs
 ```
@@ -22,7 +22,6 @@ make logs
 ## Arquitectura
 - `src/agente/corrida.py`: una corrida (tareas pendientes → triaje → trabajo → reporte).
 - `src/agente/ejecutor.py`: arma y lanza `claude -p`, lee su JSON (`modelUsage`, `total_cost_usd`, `duration_ms`).
-- `src/agente/observabilidad.py`: registra cada llamada como corrida de MLflow. **Opcional y a prueba de fallos**.
 - `src/agente/config.py`: `Config` (entorno) y `Politica` (declaración en `config/agente.yml`).
 - `config/agente.yml`: **la declaración**: herramientas, servidores MCP de solo lectura, comandos `bash`, topes locales.
 - `src/agente/jobs.py`: jobs declarativos en el formato de los Databricks Asset Bundles (parseo, validación, DAG, cron Quartz, edición que conserva comentarios).
@@ -32,7 +31,8 @@ make logs
 - `src/agente/ajustes.py`: servicio interno (stdlib) que escribe ese volumen y reenvía Memo en solo lectura. Sin puertos publicados.
 - `src/agente/programador.py`: `bucle_jobs` decide qué job toca (cron del `schedule`, horarios de Memo, *Run now*).
 - `src/agente/estado.py`: escribe `/work/conexiones.json` (solo booleanos) para el panel Connections.
-- `compose/mlflow.yml`: fragmento del perfil `obs`, incluido desde `docker-compose.yml`. **MLflow no publica puertos**.
+- `src/agente/catalogo.py`: Catalog (catálogo → esquema → volúmenes con archivos y tablas sobre un CSV/JSON). Los volúmenes son `/Volumes/<c>/<s>/<v>`, compartidos con el agente; el esquema `agent` (memoria, espacio) es de sistema y de solo lectura.
+- `src/agente/entrada.py`: entrada del job de Google Tasks; su script vive en `/Workspace/memo-agente/system/` y corre con las credenciales del worker (los demás scripts, con entorno limpio).
 - `ui/`: interfaz en inglés (HTML + JS puro en scripts por página, sin build). `nginx/`: lista blanca de rutas; el token de Memo lo pone `ajustes`, nunca el navegador.
 - Horarios y tope de consumo viven en Memo (pantalla Claude → Ajustes), no aquí.
 
@@ -45,10 +45,10 @@ make logs
 - Las rutas de archivos de tasks son `/Workspace/...` y nunca salen de `workspace/` (`declaracion.ruta_ws`). Las consultas SQL solo aceptan una sentencia SELECT.
 - Todo texto visible de `ui/` va en inglés (`tests/test_idioma.py`).
 - Nunca guardes valores de credenciales en `conexiones.json`: solo booleanos.
-- Nada que lance observabilidad puede romper una corrida: si MLflow no está, se omite.
+- Todo job ejecuta un archivo del workspace (`.md` prompt o `.py` script); el trigger (`schedule`) va aparte.
 - Cambios de permisos: solo en `config/agente.yml`; no ampliar `bash` ni MCP sin que el dueño lo pida.
 - Repo público: nunca commitear `.env`, `config/mcp.json`, tokens ni datos personales. Revisar antes de cada push.
 - Si copias o adaptas código de otro proyecto: comprueba su licencia, pon atribución en el archivo y añádelo a `NOTICE` y `docs/referentes.md`.
 
 ## Verificar un cambio
-`make test` en verde → `docker compose config -q` → si tocaste `compose/`, `nginx/` o `ui/`: `make obs` y `make smoke`.
+`make test` en verde → `docker compose config -q` → si tocaste `nginx/`, `ui/` o `docker-compose.yml`: `make ui` y `make smoke`.

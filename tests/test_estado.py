@@ -14,11 +14,11 @@ def test_solo_booleanos_y_nunca_valores(tmp_path):
     env = {"GITHUB_TOKEN": "ghp_SECRETO123", "CLAUDE_CONFIG_DIR": str(tmp_path / "cl")}
     (tmp_path / "cl").mkdir()
     (tmp_path / "cl" / ".credentials.json").write_text('{"token": "OTRO_SECRETO"}')
-    c = cfg(tmp_path, mlflow_uri="http://mlflow:5000")
+    c = cfg(tmp_path)
     assert estado.escribir(c, POL, env) is True
     texto = (c.workdir / "conexiones.json").read_text()
     d = json.loads(texto)
-    assert d["claude_sesion"] is True and d["github_token"] is True and d["mlflow"] is True and d["mcp_config"] is False
+    assert d["claude_sesion"] is True and d["github_token"] is True and d["mcp_config"] is False
     assert "SECRETO" not in texto and "ghp_" not in texto             # ningun valor se filtra
     assert all(isinstance(v, bool) for k, v in d.items() if k != "actualizado")
 
@@ -27,7 +27,7 @@ def test_sin_credenciales_ni_token_todo_falso(tmp_path):
     c = cfg(tmp_path)
     estado.escribir(c, POL, {"CLAUDE_CONFIG_DIR": str(tmp_path / "no-existe")})
     d = json.loads((c.workdir / "conexiones.json").read_text())
-    assert (d["claude_sesion"], d["github_token"], d["mlflow"]) == (False, False, False)
+    assert (d["claude_sesion"], d["github_token"]) == (False, False)
 
 
 def test_detecta_mcp_json(tmp_path):

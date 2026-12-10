@@ -21,8 +21,6 @@ class Config:
     zona: str = "America/Bogota"
     poll_segundos: int = 180
     triaje_previo: bool = True
-    mlflow_uri: str = ""                 # vacio = sin observabilidad (ver observabilidad.py)
-    mlflow_experimento: str = "memo-agente"
     ajustes_dir: Path = Path("/ajustes")  # volumen editable desde la interfaz: credenciales, jobs, skills, MCP
 
     @classmethod
@@ -42,8 +40,6 @@ class Config:
             zona=env.get("ZONA", "America/Bogota"),
             poll_segundos=max(30, int(env.get("POLL_SEGUNDOS", "180"))),
             triaje_previo=env.get("TRIAJE_PREVIO", "1") not in ("0", "false", "no"),
-            mlflow_uri=env.get("MLFLOW_TRACKING_URI", "").strip(),
-            mlflow_experimento=env.get("MLFLOW_EXPERIMENT_NAME", "memo-agente").strip() or "memo-agente",
             ajustes_dir=Path(env.get("AJUSTES_DIR", "/ajustes")),
         )
 

@@ -1,4 +1,4 @@
-"""Motor de consultas SQL de solo lectura para la pestaña Sample Data del Catalog.
+"""Motor de consultas SQL de solo lectura para la pestana Sample Data del Catalog.
 
 Es un subconjunto de SQLite (no de Spark SQL). Por cada consulta se crea una base EN MEMORIA, se cargan SOLO las
 tablas que la consulta menciona y se ejecuta con un autorizador que permite unicamente SELECT. Nada persiste."""
@@ -10,8 +10,6 @@ import sqlite3
 import time
 from typing import Callable
 
-CATALOGO = "memo_agente"
-TABLAS = ("agent.job_runs", "mlflow.runs", "memo.tareas", "memo.corridas", "memo.decisiones", "memo.memoria")
 MAX_FILAS_CARGA = 5000
 MAX_FILAS = 1000
 MAX_SEGUNDOS = 5.0
@@ -26,8 +24,8 @@ def _nombre_interno(t: str) -> str:
     return t.replace(".", "__")
 
 
-def normalizar(sql: str) -> str:
-    """Valida que sea UNA sentencia de lectura y traduce `catalogo.esquema.tabla` a la tabla interna."""
+def normalizar(sql: str, tablas: list[str]) -> str:
+    """Valida que sea UNA sentencia de lectura y traduce `catalogo.esquema.tabla` (o `esquema.tabla` si no es ambiguo) a la tabla interna."""
     s = sql.strip().rstrip(";").strip()
     if not s:
         raise ConsultaError("Write a query first.")
@@ -37,14 +35,19 @@ def normalizar(sql: str) -> str:
         raise ConsultaError("Run one statement at a time.")
     if not re.match(r"(?is)^(select|with)\b", s):
         raise ConsultaError("Only SELECT queries are allowed here.")
-    s = re.sub(rf"(?i)\b{CATALOGO}\.", "", s)
-    for t in TABLAS:
-        s = re.sub(rf"(?i)\b{re.escape(t)}\b", _nombre_interno(t), s)
+    for t in tablas:                                                       # tres partes: catalogo.esquema.tabla
+        s = re.sub(rf"(?<![\w.]){re.escape(t)}(?![\w.])", _nombre_interno(t), s)
+    cortos: dict[str, list[str]] = {}
+    for t in tablas:
+        cortos.setdefault(t.split(".", 1)[1], []).append(t)                # dos partes: esquema.tabla, solo si es unico
+    for corto, lista in cortos.items():
+        if len(lista) == 1:
+            s = re.sub(rf"(?<![\w.]){re.escape(corto)}(?![\w.])", _nombre_interno(lista[0]), s)
     return s
 
 
-def tablas_usadas(sql_norm: str) -> list[str]:
-    return [t for t in TABLAS if re.search(rf"\b{_nombre_interno(t)}\b", sql_norm)]
+def tablas_usadas(sql_norm: str, tablas: list[str]) -> list[str]:
+    return [t for t in tablas if re.search(rf"\b{_nombre_interno(t)}\b", sql_norm)]
 
 
 def _tipo(valores: list) -> str:
@@ -63,11 +66,12 @@ def _celda(v):
 
 
 def cargar(con: sqlite3.Connection, nombre: str, filas: list[dict]) -> None:
+    cols_previas = list(getattr(filas, "columnas", []) or [])
     filas = [f for f in filas[:MAX_FILAS_CARGA] if isinstance(f, dict)]
-    cols: list[str] = []
+    cols: list[str] = cols_previas
     for f in filas:
         for k in f:
-            if k not in cols:
+            if str(k) not in cols:
                 cols.append(str(k))
     if not cols:
         cols = ["_empty"]
@@ -81,10 +85,12 @@ def cargar(con: sqlite3.Connection, nombre: str, filas: list[dict]) -> None:
 def consultar(sql: str, fuentes: dict[str, Callable[[], list[dict]]]) -> dict:
     """{columns, rows, truncated, ms, tables}. Lanza ConsultaError con un mensaje para mostrar tal cual."""
     t0 = time.monotonic()
-    norm = normalizar(sql)
-    usadas = tablas_usadas(norm)
+    nombres = sorted(fuentes)
+    norm = normalizar(sql, nombres)
+    usadas = tablas_usadas(norm, nombres)
     if not usadas:
-        raise ConsultaError("Query one of the tables: " + ", ".join(f"{CATALOGO}.{t}" for t in TABLAS) + ".")
+        raise ConsultaError("Query a table by its full name, for example: " + (nombres[0] if nombres else "catalog.schema.table") + "."
+                            + ("" if nombres else " Create a table first (Catalog → schema → Create → Table)."))
     con = sqlite3.connect(":memory:")
     try:
         for t in usadas:
