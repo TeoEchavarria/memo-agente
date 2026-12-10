@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "ejemplo": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-everything"]}
+  }
+}

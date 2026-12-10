@@ -1,0 +1,7 @@
+.env
+config/mcp.json
+datos/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

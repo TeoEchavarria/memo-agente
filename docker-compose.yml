@@ -1,0 +1,29 @@
+services:
+  agente:
+    build: .
+    image: memo-agente:local
+    container_name: memo-agente
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - sesion:/home/node/.claude-cfg   # inicio de sesion de Claude (se hace una sola vez)
+      - datos:/work                     # memoria bajada, espacio de trabajo y estado
+      - ./config:/app/config:ro         # politica.json y mcp.json se editan sin reconstruir
+    # --- el agente no necesita nada del equipo anfitrion ---
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/work/latido')<900 else 1)"]
+      interval: 2m
+      timeout: 10s
+      start_period: 2m
+      retries: 2
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+
+volumes:
+  datos:
+  sesion:
