@@ -1,0 +1,27 @@
+# Ejemplo de job con dos tareas-agente encadenadas (collect -> write). Viene en pausa: no gasta nada hasta que lo actives.
+# Las skills y los servidores MCP de cada tarea se declaran en base_parameters (Databricks ignora esas claves).
+resources:
+  jobs:
+    digest:
+      name: weekly-digest
+      description: Collects what changed in the Memo notes and writes a short weekly summary.
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 0 7 ? * MON"
+        timezone_id: America/Bogota
+        pause_status: PAUSED
+      tasks:
+        - task_key: collect
+          notebook_task:
+            notebook_path: ./prompts/digest/collect.md
+            base_parameters:
+              skills: concise-summary
+              max_usd: "0.30"
+        - task_key: write
+          depends_on:
+            - task_key: collect
+          notebook_task:
+            notebook_path: ./prompts/digest/write.md
+            base_parameters:
+              skills: concise-summary
+              max_usd: "0.30"

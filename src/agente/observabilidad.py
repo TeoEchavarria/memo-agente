@@ -6,6 +6,8 @@ y no su plugin de Claude Code: el agente corre `claude -p` con `--setting-source
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 from typing import Any
 
@@ -13,6 +15,19 @@ from .config import Config
 from .ejecutor import Salida
 
 log = logging.getLogger("agente.observabilidad")
+
+
+_ETIQUETAS: contextvars.ContextVar[dict] = contextvars.ContextVar("etiquetas_job", default={})
+
+
+@contextlib.contextmanager
+def contexto(**etiquetas: str):
+    """Todo lo que se registre dentro lleva estas etiquetas (job, job_run, task_key)."""
+    token = _ETIQUETAS.set({**_ETIQUETAS.get(), **etiquetas})
+    try:
+        yield
+    finally:
+        _ETIQUETAS.reset(token)
 
 
 def _cliente_mlflow(uri: str, experimento: str) -> Any:
@@ -29,6 +44,7 @@ def registrar(cfg: Config, tarea: dict, modo: str, s: Salida, *, cliente: Any = 
     try:
         m = cliente if cliente is not None else _cliente_mlflow(cfg.mlflow_uri, cfg.mlflow_experimento)
         with m.start_run(run_name=f"{modo}: {str(tarea.get('titulo', ''))[:50]}"):
+            m.set_tags({"job": "memo_agent", **_ETIQUETAS.get()})
             m.set_tags({"tarea_id": str(tarea.get("id", "")), "modo": modo,
                         "estado_tarea": str(tarea.get("estado", "")), "sesion": s.sesion,
                         "resultado": "error" if s.error else "ok"})

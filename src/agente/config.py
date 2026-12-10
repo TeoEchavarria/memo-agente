@@ -23,6 +23,7 @@ class Config:
     triaje_previo: bool = True
     mlflow_uri: str = ""                 # vacio = sin observabilidad (ver observabilidad.py)
     mlflow_experimento: str = "memo-agente"
+    ajustes_dir: Path = Path("/ajustes")  # volumen editable desde la interfaz: credenciales, jobs, skills, MCP
 
     @classmethod
     def desde_entorno(cls, env: dict | None = None) -> "Config":
@@ -43,6 +44,7 @@ class Config:
             triaje_previo=env.get("TRIAJE_PREVIO", "1") not in ("0", "false", "no"),
             mlflow_uri=env.get("MLFLOW_TRACKING_URI", "").strip(),
             mlflow_experimento=env.get("MLFLOW_EXPERIMENT_NAME", "memo-agente").strip() or "memo-agente",
+            ajustes_dir=Path(env.get("AJUSTES_DIR", "/ajustes")),
         )
 
     @property
@@ -80,14 +82,20 @@ class Politica:
     @classmethod
     def cargar(cls, cfg: Config) -> "Politica":
         d = leer_declaracion(cfg.config_dir)
+        from .declaracion import leer_lectura
+        lectura = leer_lectura(cfg.ajustes_dir) or {}                # lo editado en la interfaz manda sobre agente.yml
+        servidores = {k: tuple(v.get("lectura", [])) for k, v in d.get("servidores_mcp", {}).items()}
+        servidores.update({k: tuple(v) for k, v in lectura.items()})
         return cls(
             herramientas=tuple(d.get("herramientas", ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch"])),
-            servidores_mcp={k: tuple(v.get("lectura", [])) for k, v in d.get("servidores_mcp", {}).items()},
+            servidores_mcp=servidores,
             usd_triaje=float(d.get("usd_triaje", 0.25)),
             segundos_por_tarea=int(d.get("segundos_por_tarea", 900)),
             bash=tuple(d.get("bash", ())),
         )
 
     def mcp_config(self, cfg: Config) -> Path | None:
-        p = cfg.config_dir / "mcp.json"
-        return p if p.exists() else None
+        for p in (cfg.ajustes_dir / "mcp.json", cfg.config_dir / "mcp.json"):
+            if p.is_file():
+                return p
+        return None

@@ -19,7 +19,7 @@ COPY config ./config
 ENV PATH=/opt/venv/bin:$PATH PYTHONPATH=/app/src PYTHONUNBUFFERED=1 WORKDIR=/work CLAUDE_CONFIG_DIR=/home/node/.claude-cfg CLAUDE_CODE_DISABLE_AUTOUPDATE=1 DISABLE_TELEMETRY=1
 
 # usuario sin privilegios (la imagen base ya trae 'node' con uid 1000)
-RUN mkdir -p /work /home/node/.claude-cfg && chown node:node /work /home/node/.claude-cfg
+RUN mkdir -p /work /ajustes /home/node/.claude-cfg && chown node:node /work /ajustes /home/node/.claude-cfg
 USER node
 # git/gh usan GITHUB_TOKEN del entorno (nunca queda escrito en disco)
 RUN git config --global credential.helper '!f() { echo username=x-access-token; echo password=$GITHUB_TOKEN; }; f' \

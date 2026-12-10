@@ -1,0 +1,18 @@
+# Job de Google Tasks, en el formato de los Databricks Asset Bundles (Azure Databricks):
+# https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources
+#
+# Sin `schedule`, este job usa los horarios y el boton "Ejecutar ahora" de Memo (Claude > Ajustes).
+# Para tener horario propio agrega, por ejemplo:
+#   schedule: {quartz_cron_expression: "0 0 8,18 * * ?", timezone_id: America/Bogota, pause_status: UNPAUSED}
+resources:
+  jobs:
+    memo_agent:
+      name: memo-agent
+      description: Works the Google Tasks list "CLAUDE"; triages each task, prepares a draft and runs what you approve.
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: process_google_tasks
+          description: Triage, prepare or execute every pending task of the CLAUDE list.
+          python_wheel_task:
+            package_name: memo-agente
+            entry_point: process_google_tasks

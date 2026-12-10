@@ -20,7 +20,7 @@ def _credenciales_claude(env: dict) -> Path:
 def conexiones(cfg: Config, pol: Politica, env: dict | None = None) -> dict:
     env = os.environ if env is None else env
     return {
-        "claude_sesion": _credenciales_claude(env).exists(),
+        "claude_sesion": _credenciales_claude(env).exists() or bool(env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()),
         "github_token": bool(env.get("GITHUB_TOKEN", "").strip()),
         "mcp_config": pol.mcp_config(cfg) is not None,
         "mlflow": bool(cfg.mlflow_uri),

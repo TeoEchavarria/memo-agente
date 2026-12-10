@@ -23,31 +23,35 @@ class Salida:
     sesion: str = ""
 
 
-def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str) -> list[str]:
+def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str, servidores: dict | None = None) -> list[str]:
     """Lista BLANCA de herramientas. En `preparar` los servidores MCP solo exponen sus herramientas de
     lectura (y borradores); en `ejecutar` (accion ya aprobada por ti) se abre el servidor completo."""
     permitidas = list(pol.herramientas) + [f"Bash({b})" for b in pol.bash]
     if mcp is None:
         return permitidas
+    servidores = pol.servidores_mcp if servidores is None else servidores
     if modo == "ejecutar":
-        permitidas += [f"mcp__{srv}" for srv in pol.servidores_mcp]
+        permitidas += [f"mcp__{srv}" for srv in servidores]
     else:
-        permitidas += [f"mcp__{srv}__{t}" for srv, ts in pol.servidores_mcp.items() for t in ts]
+        permitidas += [f"mcp__{srv}__{t}" for srv, ts in servidores.items() for t in ts]
     return permitidas
 
 
 def construir_comando(cfg: Config, pol: Politica, *, esquema: dict, usd_max: float, modo: str,
-                      con_herramientas: bool, sistema: str) -> list[str]:
+                      con_herramientas: bool, sistema: str, skills_texto: str = "",
+                      mcp_tarea: tuple[Path | None, dict] | None = None) -> list[str]:
+    """`mcp_tarea` = (mcp.json solo con los servidores de esa task, {servidor: herramientas de lectura}) para las
+    tareas de un job; sin el, se usa el mcp.json completo (el comportamiento de la corrida de Google Tasks)."""
     cmd = [cfg.claude_bin, "-p", "--output-format", "json", "--no-session-persistence",
            "--json-schema", json.dumps(esquema), "--max-budget-usd", f"{usd_max:.2f}",
            "--permission-mode", "dontAsk", "--setting-sources", "", "--strict-mcp-config",   # sesion aislada: sin MCP/hooks/plugins del equipo
-           "--append-system-prompt", sistema]
+           "--append-system-prompt", sistema + skills_texto]
     if cfg.modelo:
         cmd += ["--model", cfg.modelo]
     if not con_herramientas:
         return cmd + ["--tools", ""]
-    mcp = pol.mcp_config(cfg)
-    cmd += ["--tools", ",".join(pol.herramientas + (("Bash",) if pol.bash else ())), "--allowedTools", *herramientas_permitidas(pol, mcp, modo)]
+    mcp, servidores = (mcp_tarea if mcp_tarea is not None else (pol.mcp_config(cfg), None))
+    cmd += ["--tools", ",".join(pol.herramientas + (("Bash",) if pol.bash else ())), "--allowedTools", *herramientas_permitidas(pol, mcp, modo, servidores)]
     if mcp:
         cmd += ["--mcp-config", str(mcp)]
     cmd += ["--add-dir", str(cfg.memoria_dir)]
@@ -103,10 +107,11 @@ def correr_en_grupo(cmd, *, input=None, capture_output=True, text=True, cwd=None
 
 def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema: str, modo: str,
              con_herramientas: bool, cwd: Path, usd_max: float, timeout: int,
-             correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo) -> Salida:
+             correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo,
+             skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None) -> Salida:
     cwd.mkdir(parents=True, exist_ok=True)
-    cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo,
-                            con_herramientas=con_herramientas, sistema=sistema)
+    cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo, con_herramientas=con_herramientas,
+                            sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea)
     env = {**os.environ, "CLAUDE_CODE_DISABLE_AUTOUPDATE": "1"}
     try:
         p = correr(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)

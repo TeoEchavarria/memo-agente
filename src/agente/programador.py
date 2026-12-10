@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from .api import MemoAPI
 from .config import Config, Politica
 from . import corrida
+from . import jobs as _jobs_mod
 
 log = logging.getLogger("agente.programador")
 
@@ -93,3 +94,105 @@ def bucle(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahora_fn=
             log.warning("vuelta fallida: %s", e)
         _latido(cfg)
         dormir(cfg.poll_segundos)
+
+
+# ------------------------------------------------------------------ jobs declarativos
+def proximo_horario(horarios: list[str], ahora: datetime) -> datetime | None:
+    cand = []
+    for h in horarios:
+        try:
+            hh, mm = h.split(":")
+            t = hora(int(hh), int(mm))
+        except ValueError:
+            continue
+        for dia in (0, 1):
+            c = datetime.combine((ahora + timedelta(days=dia)).date(), t, tzinfo=ahora.tzinfo)
+            if c > ahora:
+                cand.append(c)
+    return min(cand) if cand else None
+
+
+def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahora_fn=None, vueltas: int | None = None, parar=None) -> None:
+    """Vive para siempre: cada `poll_segundos` revisa que job toca (cron de su `schedule`, horarios de Memo o 'Run now')."""
+    from . import declaracion, runner
+    tz = ZoneInfo(cfg.zona)
+    ahora_fn = ahora_fn or (lambda: datetime.now(tz))
+    estado = runner.Estado(cfg)
+    n = 0
+    while vueltas is None or n < vueltas:
+        n += 1
+        try:
+            ahora = ahora_fn()
+            todos, rotos = declaracion.cargar_jobs(cfg.ajustes_dir, cfg.config_dir)
+            validos = {j.clave: j for j in todos if not j.errores}
+            ctx = runner.Ctx(cfg, api, pol, estado, validos)
+            horarios = None
+            for j in todos:
+                reg = estado.job(j.clave)
+                reg.update(nombre=j.nombre, pausado=j.pausado, errores=j.errores, avisos=j.avisos, proximo=None)
+                if j.clave not in validos:
+                    continue
+                if _jobs_mod.es_de_memo(j):
+                    horarios = api.config()["config"].get("horarios", []) if horarios is None else horarios
+                    pr = proximo_horario(horarios, ahora)
+                else:
+                    pr = _proximo_cron(j, ahora, tz)
+                reg["proximo"] = None if (pr is None or j.pausado) else pr.isoformat()
+            for pid, clave in declaracion.pedidos(cfg.ajustes_dir):                 # Run now (aunque este en pausa)
+                if pid in estado.datos["atendidos"]:
+                    continue
+                estado.datos["atendidos"].append(pid)
+                estado.guardar()
+                if clave in validos:
+                    log.info("Run now: %s", clave)
+                    runner.correr_job(ctx, validos[clave], "manual")
+            for j in validos.values():
+                if j.pausado:
+                    continue
+                _atender(ctx, j, ahora, tz, api, horarios, estado)
+            estado.guardar()
+        except Exception as e:  # noqa: BLE001 - el bucle no debe morir por un fallo de red
+            log.warning("vuelta fallida: %s", e)
+        _latido(cfg)
+        if parar is None:
+            dormir(cfg.poll_segundos)
+        else:
+            for _ in range(max(1, cfg.poll_segundos // 5)):                        # asi un cambio en la interfaz se nota en segundos
+                dormir(5)
+                if parar():
+                    return
+
+
+def _proximo_cron(j, ahora: datetime, tz: ZoneInfo):
+    from . import jobs as J
+    return J.proximo_disparo(j.cron, ZoneInfo(j.zona), ahora) if j.cron else None
+
+
+def _atender(ctx, j, ahora: datetime, tz: ZoneInfo, api: MemoAPI, horarios, estado) -> None:
+    from . import jobs as J, runner
+    ultimo = estado.ultimo_disparo(j.clave)
+    if _jobs_mod.es_de_memo(j):
+        if ultimo is None:
+            estado.job(j.clave)["ultimo_disparo"] = ahora.isoformat()               # primer arranque: no dispara por horarios del pasado
+            return
+        slot = toca_correr(horarios or [], ahora, ultimo)
+        if slot:
+            log.info("toca el horario %s de %s", slot.strftime("%H:%M"), j.clave)
+            r = runner.correr_job(ctx, j, "programada")
+            if not r["reintentar"]:
+                estado.job(j.clave)["ultimo_disparo"] = ahora.isoformat()
+        elif api.pedido():
+            log.info("pedido manual (Ejecutar ahora)")
+            runner.correr_job(ctx, j, "manual")
+        return
+    if j.cron is None:
+        return                                                                    # sin schedule: solo corre con Run now o desde otro job
+    if ultimo is None:
+        estado.job(j.clave)["ultimo_disparo"] = ahora.isoformat()
+        return
+    ult = J.ultimo_disparo(j.cron, ZoneInfo(j.zona), ahora)
+    if ult and ult > ultimo:
+        log.info("toca el cron de %s", j.clave)
+        r = runner.correr_job(ctx, j, "programada")
+        if not r["reintentar"]:
+            estado.job(j.clave)["ultimo_disparo"] = ahora.isoformat()

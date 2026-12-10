@@ -1,6 +1,5 @@
-# Plantilla de nginx (la imagen oficial sustituye ${MEMO_URL} y ${MEMO_TOKEN} al arrancar).
-# La interfaz es de SOLO LECTURA: lista blanca de rutas, sin metodos de escritura, y el token de Memo
-# lo agrega nginx; el navegador nunca lo ve.
+# Plantilla de nginx. Lista blanca de rutas: MLflow (solo lectura), Memo (solo lectura, el token lo pone el servicio
+# `ajustes`; el navegador nunca lo ve) y /api/settings (lo unico que escribe, protegido por el servicio).
 resolver 127.0.0.11 valid=30s ipv6=off;       # DNS de Docker: evita que nginx caiga al arrancar si Memo no resuelve
 
 server {
@@ -32,23 +31,32 @@ server {
         proxy_set_header Host mlflow:5000;
     }
 
-    # --- Memo (solo lectura, con el token puesto por nginx)
+    # --- el servicio `ajustes`: conexiones, jobs, skills y MCP (escrituras con cabecera propia) y Memo en solo lectura
+    set $aj http://ajustes:8000;
+    location /api/settings/ {
+        client_max_body_size 100k;
+        limit_except GET PUT POST DELETE { deny all; }
+        rewrite ^/api/settings/(.*)$ /$1 break;
+        proxy_pass $aj;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 25s;
+    }
     location /api/memo/ {
         limit_except GET { deny all; }
-        set $memo "${MEMO_URL}";
-        rewrite ^/api/memo/(.*)$ /api/claude/$1 break;
-        proxy_pass $memo;
-        proxy_ssl_server_name on;
-        proxy_set_header Host $proxy_host;
-        proxy_set_header Authorization "Bearer ${MEMO_TOKEN}";
+        rewrite ^/api/memo/(.*)$ /memo/$1 break;
+        proxy_pass $aj;
+        proxy_set_header Host $http_host;
         proxy_connect_timeout 5s;
-        proxy_read_timeout 20s;
+        proxy_read_timeout 25s;
     }
 
     # --- archivos del agente, solo lectura: memoria y espacio de trabajo (NO /work/repos ni nada mas)
     location /files/memoria/ { alias /work/memoria/; autoindex on; autoindex_format json; default_type text/plain; charset utf-8; limit_except GET { deny all; } }
     location /files/espacio/ { alias /work/espacio/; autoindex on; autoindex_format json; default_type text/plain; charset utf-8; limit_except GET { deny all; } }
     location = /files/latido            { alias /work/latido;           default_type text/plain; add_header Cache-Control "no-store" always; }
+    location = /files/jobs-estado.json  { alias /work/jobs-estado.json; default_type application/json; add_header Cache-Control "no-store" always; }
     location = /files/conexiones.json   { alias /work/conexiones.json;  default_type application/json; add_header Cache-Control "no-store" always; }
 
     # --- todo lo demas de /api y /files no existe
