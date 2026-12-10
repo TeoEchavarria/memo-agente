@@ -231,6 +231,8 @@ def _tarea(spec: dict, job: Job) -> Tarea | None:
     t.nombre_tipo = tipos[0]
     t.cfg = spec[tipos[0]] if isinstance(spec[tipos[0]], dict) else {}
     t.tipo = SOPORTADAS.get(t.nombre_tipo, "unsupported")
+    if t.tipo == "wheel":
+        job.avisos.append(f"Task '{t.key}' uses python_wheel_task, which isn't tied to a file. Point it to a script in the workspace instead.")
     if t.tipo == "unsupported":
         job.avisos.append(f"Task '{t.key}' uses {t.nombre_tipo}, which memo-agente cannot run. It is kept and will be skipped.")
     return t
@@ -324,7 +326,21 @@ def lista(valor: str) -> list[str]:
 
 def es_de_memo(j: Job) -> bool:
     """El job de Google Tasks sin cron propio sigue usando los horarios y el 'Ejecutar ahora' de Memo."""
-    return j.cron is None and any(t.tipo == "wheel" and t.cfg.get("entry_point", "process_google_tasks") == "process_google_tasks" for t in j.tareas)
+    return j.cron is None and any(es_pipeline_google(t) for t in j.tareas)
+
+
+SISTEMA = "/Workspace/memo-agente/system/"
+
+
+def es_pipeline_google(t: Tarea) -> bool:
+    if t.tipo == "wheel":
+        return t.cfg.get("entry_point", "process_google_tasks") == "process_google_tasks"
+    return t.tipo == "script" and str(t.cfg.get("python_file", "")).endswith("process_google_tasks.py")
+
+
+def es_de_confianza(t: Tarea) -> bool:
+    """Los scripts de /Workspace/memo-agente/system/ corren con las credenciales del worker."""
+    return t.tipo == "script" and str(t.cfg.get("python_file", "")).startswith(SISTEMA)
 
 
 def objetivo_run_job(t: Tarea) -> str:

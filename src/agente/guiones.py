@@ -24,12 +24,15 @@ def entorno_limpio(extra: dict | None = None) -> dict:
 
 
 def ejecutar(script: Path, args: list[str], cwd: Path, timeout: int, extra_env: dict | None = None,
-             correr=correr_en_grupo) -> dict:
-    """{estado: Succeeded|Failed, output, error}. Nunca lanza."""
+             correr=correr_en_grupo, confianza: bool = False) -> dict:
+    """{estado: Succeeded|Failed, output, error}. Nunca lanza.
+
+    `confianza=True` (solo los scripts de `/Workspace/memo-agente/system/`): entorno completo del worker y `import agente`."""
     cwd.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-I", str(script), *args]          # -I: ignora PYTHONPATH y el directorio del script en sys.path
+    cmd = [sys.executable, *([] if confianza else ["-I"]), str(script), *args]   # -I: ignora PYTHONPATH y el directorio del script en sys.path
+    env = {**os.environ, **(extra_env or {})} if confianza else entorno_limpio(extra_env)
     try:
-        p = correr(cmd, capture_output=True, text=True, cwd=str(cwd), timeout=timeout or 600, env=entorno_limpio(extra_env))
+        p = correr(cmd, capture_output=True, text=True, cwd=str(cwd), timeout=timeout or 600, env=env)
     except subprocess.TimeoutExpired:
         return {"estado": "Failed", "output": "", "error": f"The script exceeded {timeout or 600}s."}
     except OSError as e:

@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import corrida, declaracion, guiones, jobs as J, observabilidad
+from . import corrida, declaracion, entrada, guiones, jobs as J, observabilidad
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import ejecutar
@@ -121,6 +121,7 @@ def decidir(t: J.Tarea, estados: dict, valores: dict) -> str | None:
 class Ctx:
     def __init__(self, cfg: Config, api: MemoAPI, pol: Politica, estado: Estado, todos: dict[str, J.Job], dormir=time.sleep):
         self.cfg, self.api, self.pol, self.estado, self.todos = cfg, api, pol, estado, todos
+        self.disparador = "manual"
 
 
 def _tarea_wheel(ctx: Ctx, t: J.Tarea, disparador: str) -> dict:
@@ -185,8 +186,17 @@ def _tarea_script(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
     if not script.is_file():
         return {"estado": "Failed", "error": f"Script not found: {ruta}"}
     args = [interpolar(str(a), params, valores) for a in (t.cfg.get("parameters") or [])]
-    r = guiones.ejecutar(script, args, cfg.espacio_dir / "jobs" / job.clave / t.key, t.timeout or 600)
-    return {"estado": r["estado"], "error": r["error"], "valores": {"output": r["output"]}}
+    confianza = J.es_de_confianza(t)
+    extra = {"AGENTE_JOB": job.clave, "AGENTE_TASK_KEY": t.key, "AGENTE_DISPARADOR": ctx.disparador} if confianza else None
+    r = guiones.ejecutar(script, args, cfg.espacio_dir / "jobs" / job.clave / t.key, t.timeout or (3600 if confianza else 600), extra, confianza=confianza)
+    salida = {"estado": r["estado"], "error": r["error"], "valores": {"output": r["output"]}}
+    res = entrada.leer_resultado(r["output"]) if confianza else None
+    if res:                                                     # el pipeline de Google Tasks informa su costo y su estado
+        salida["usd"], salida["tokens"] = float(res.get("usd") or 0), int(res.get("tokens") or 0)
+        salida["valores"]["output"] = f"{len(res.get('tareas') or [])} task(s) worked"
+        if res.get("estado") == "omitida":
+            salida.update(estado="Skipped", error=res.get("motivo"), reintentar=True)
+    return salida
 
 
 def _tarea_condicion(t: J.Tarea, params: dict, valores: dict) -> dict:
@@ -223,6 +233,7 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
     if job.clave in pila:
         return {"id": "", "estado": "Failed", "usd": 0.0, "tokens": 0, "reintentar": False}
     pila = pila + (job.clave,)
+    ctx.disparador = disparador
     params = {**job.parametros, **(parametros or {})}
     run = {"id": uuid.uuid4().hex[:10], "inicio": ahora_iso(), "fin": None, "estado": "Running", "disparador": disparador, "tareas": [], "parametros": dict(params)}
     reg = ctx.estado.job(job.clave)
