@@ -8,8 +8,10 @@ RUN apt-get update \
  && npm cache clean --force
 
 WORKDIR /app
-COPY requirements.txt .
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-obs.txt ./
+ARG OBS=0
+RUN python3 -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir -r $([ "$OBS" = "1" ] && echo requirements-obs.txt || echo requirements.txt)
 COPY src ./src
 COPY prompts ./prompts
 COPY config ./config

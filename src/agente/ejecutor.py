@@ -18,6 +18,9 @@ class Salida:
     tokens_cache_lectura: int = 0
     usd: float = 0.0
     error: str | None = None
+    duracion_ms: int = 0            # solo informativo (observabilidad)
+    turnos: int = 0
+    sesion: str = ""
 
 
 def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str) -> list[str]:
@@ -65,7 +68,9 @@ def interpretar(stdout: str) -> Salida:
         u = d.get("usage") or {}
         tokens = int(u.get("input_tokens", 0)) + int(u.get("output_tokens", 0)) + int(u.get("cache_creation_input_tokens", 0))
         cache = int(u.get("cache_read_input_tokens", 0))
-    s = Salida(tokens=tokens, tokens_cache_lectura=cache, usd=float(d.get("total_cost_usd", 0) or 0))
+    s = Salida(tokens=tokens, tokens_cache_lectura=cache, usd=float(d.get("total_cost_usd", 0) or 0),
+               duracion_ms=int(d.get("duration_ms", 0) or 0), turnos=int(d.get("num_turns", 0) or 0),
+               sesion=str(d.get("session_id", "") or ""))
     if d.get("is_error") or d.get("subtype") not in (None, "success"):
         s.error = f"claude termino con {d.get('subtype') or 'error'}: {str(d.get('result', ''))[:300]}"
     elif not isinstance(d.get("structured_output"), dict):

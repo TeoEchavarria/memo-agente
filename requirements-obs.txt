@@ -1,0 +1,3 @@
+# Opcional: registro de corridas en MLflow (ver docs/referentes.md). No entra en la imagen base.
+-r requirements.txt
+mlflow-skinny==3.18.1

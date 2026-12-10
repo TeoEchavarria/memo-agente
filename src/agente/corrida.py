@@ -5,7 +5,7 @@ import json
 import os
 import logging
 
-from . import memoria
+from . import memoria, observabilidad
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import Salida, ejecutar
@@ -114,6 +114,7 @@ def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, c
     cuestionario = None
     if cfg.triaje_previo:
         s = ejecutor_triaje(cfg, pol, sistema, t, min(pol.usd_triaje, usd_max))
+        observabilidad.registrar(cfg, t, "triaje", s)
         out["tokens"], out["cache"], out["usd"] = s.tokens, s.tokens_cache_lectura, s.usd
         if s.datos:
             cuestionario = s.datos
@@ -121,6 +122,7 @@ def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, c
             log.warning("triaje sin datos para %s: %s", t["id"], s.error)
     modo = "ejecutar" if t["estado"] == "aprobada" else "preparar"
     s = ejecutor_trabajo(cfg, pol, sistema, t, cuestionario, modo, max(0.05, usd_max - out["usd"]))
+    observabilidad.registrar(cfg, t, modo, s)
     out["tokens"] += s.tokens
     out["cache"] += s.tokens_cache_lectura
     out["usd"] += s.usd

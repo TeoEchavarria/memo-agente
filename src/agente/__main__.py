@@ -13,11 +13,16 @@ from . import corrida, programador
 def main() -> None:
     ap = argparse.ArgumentParser(prog="agente")
     ap.add_argument("--una", action="store_true", help="una sola corrida ahora")
+    ap.add_argument("--politica", action="store_true", help="muestra la politica efectiva (agente.yml) y sale")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = Config.desde_entorno()
     pol = Politica.cargar(cfg)
     api = MemoAPI(cfg.memo_url, cfg.memo_token)
+    if args.politica:
+        import dataclasses, json
+        print(json.dumps(dataclasses.asdict(pol), indent=2, ensure_ascii=False, default=list))
+        return
     if args.una:
         print(corrida.correr(cfg, api, pol, "manual"))
         return

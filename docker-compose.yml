@@ -1,6 +1,13 @@
+# Fragmentos con `include:` (Compose >= 2.20). `--profile obs` agrega MLflow; sin perfil solo corre el agente.
+include:
+  - compose/mlflow.yml
+
 services:
   agente:
-    build: .
+    build:
+      context: .
+      args:
+        OBS: ${OBS:-0}          # 1 = instala el cliente de MLflow en la imagen (para MLFLOW_TRACKING_URI)
     image: memo-agente:local
     container_name: memo-agente
     env_file: .env

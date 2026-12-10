@@ -25,9 +25,9 @@ Google Tasks (lista CLAUDE) ⇄ API de Memo (Vercel + Mongo) ⇄ agente (Docker,
 
 ## Seguridad
 - Sesión de `claude` aislada: `--strict-mcp-config`, `--setting-sources ""`, `--permission-mode dontAsk`, solo las herramientas de
-  `config/politica.json`. **Probado:** sin ese aislamiento una tarea trivial costó $1.22 y 300 mil tokens (cargaba 111 herramientas MCP).
+  `config/agente.yml`. **Probado:** sin ese aislamiento una tarea trivial costó $1.22 y 300 mil tokens (cargaba 111 herramientas MCP).
 - Servidores MCP (Gmail, Drive, Zernio…) van en `config/mcp.json` (ver `mcp.ejemplo.json`). Mientras una tarea se prepara solo
-  se exponen las herramientas de **lectura** listadas en `politica.json`; el servidor completo se abre únicamente para una tarea
+  se exponen las herramientas de **lectura** listadas en `agente.yml`; el servidor completo se abre únicamente para una tarea
   que **tú aprobaste**. Límite honesto: una vez aprobada, el agente puede usar cualquier herramienta de ese servidor, no solo la acción descrita.
 - No se pudo comprobar aquí si los conectores de claude.ai (Gmail/Drive) están disponibles con un token de `setup-token`;
   si no, hay que declarar servidores MCP propios en `mcp.json`. Pruébalo con `--una` en el PC.
@@ -74,4 +74,14 @@ En la pantalla de login elige *Claude account with subscription*, abre el enlace
 No definas `CLAUDE_CODE_OAUTH_TOKEN` ni `ANTHROPIC_API_KEY`: tendrian prioridad sobre la sesion guardada.
 
 ## Repos de GitHub y PRs
-Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metadata R) el agente clona en `/work/repos`, trabaja en ramas `claude/*` y abre PRs; `politica.json` -> `bash` limita los comandos (no `main`, no `--force`). Activa *branch protection* en `main` de cada repo para que sea imposible empujar ahi aunque el agente lo intentara. Sin token no toca repos.
+Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metadata R) el agente clona en `/work/repos`, trabaja en ramas `claude/*` y abre PRs; `agente.yml` -> `bash` limita los comandos (no `main`, no `--force`). Activa *branch protection* en `main` de cada repo para que sea imposible empujar ahi aunque el agente lo intentara. Sin token no toca repos.
+
+## Observabilidad opcional (MLflow)
+Cada llamada a `claude -p` (triaje, preparar, ejecutar) puede quedar como una corrida de MLflow, con tokens, USD, duración y resultado.
+1. En `.env`: `OBS=1` y `MLFLOW_TRACKING_URI=http://mlflow:5000`.
+2. `make obs` (o `docker compose --profile obs up -d --build`). UI en http://localhost:5050.
+Si no defines `MLFLOW_TRACKING_URI`, o el servidor está caído, el agente trabaja igual. MLflow escucha solo en `127.0.0.1`
+(ver `MLFLOW_BIND` en `ejemplo.env`). Medido: ~370 MB de RAM con la configuración incluida.
+
+## Créditos y licencia
+Apache-2.0 (ver `LICENSE`). Usa MLflow y se inspira en Atlas y Kestra; ver `NOTICE` y `docs/referentes.md`.

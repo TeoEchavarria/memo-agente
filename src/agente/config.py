@@ -21,6 +21,8 @@ class Config:
     zona: str = "America/Bogota"
     poll_segundos: int = 180
     triaje_previo: bool = True
+    mlflow_uri: str = ""                 # vacio = sin observabilidad (ver observabilidad.py)
+    mlflow_experimento: str = "memo-agente"
 
     @classmethod
     def desde_entorno(cls, env: dict | None = None) -> "Config":
@@ -39,6 +41,8 @@ class Config:
             zona=env.get("ZONA", "America/Bogota"),
             poll_segundos=max(30, int(env.get("POLL_SEGUNDOS", "180"))),
             triaje_previo=env.get("TRIAJE_PREVIO", "1") not in ("0", "false", "no"),
+            mlflow_uri=env.get("MLFLOW_TRACKING_URI", "").strip(),
+            mlflow_experimento=env.get("MLFLOW_EXPERIMENT_NAME", "memo-agente").strip() or "memo-agente",
         )
 
     @property
@@ -54,9 +58,19 @@ class Config:
         return self.workdir / "estado.json"
 
 
+def leer_declaracion(config_dir: Path) -> dict:
+    """Lee la declaracion del agente: `agente.yml` (preferido) o el antiguo `politica.json`."""
+    y = config_dir / "agente.yml"
+    if y.exists():
+        import yaml
+        return yaml.safe_load(y.read_text(encoding="utf-8")) or {}
+    j = config_dir / "politica.json"
+    return json.loads(j.read_text(encoding="utf-8")) if j.exists() else {}
+
+
 @dataclass(frozen=True)
 class Politica:
-    """Que puede tocar el agente. Se lee de config/politica.json."""
+    """Que puede tocar el agente. Se lee de config/agente.yml (o, si no existe, de config/politica.json)."""
     herramientas: tuple[str, ...]
     servidores_mcp: dict[str, tuple[str, ...]]      # servidor -> herramientas de SOLO LECTURA
     usd_triaje: float = 0.25
@@ -65,8 +79,7 @@ class Politica:
 
     @classmethod
     def cargar(cls, cfg: Config) -> "Politica":
-        p = cfg.config_dir / "politica.json"
-        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        d = leer_declaracion(cfg.config_dir)
         return cls(
             herramientas=tuple(d.get("herramientas", ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch"])),
             servidores_mcp={k: tuple(v.get("lectura", [])) for k, v in d.get("servidores_mcp", {}).items()},
