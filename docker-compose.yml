@@ -49,8 +49,11 @@ services:
       MEMO_TOKEN: ${MEMO_TOKEN:-}
       UI_HOSTS: ${UI_HOSTS:-}
       UI_SOLO_LECTURA: ${UI_SOLO_LECTURA:-}
+      MLFLOW_TRACKING_URI: http://mlflow:5000   # para las consultas SQL del Catalog (Sample Data)
+      WORKDIR: /work
     volumes:
       - ajustes:/ajustes
+      - datos:/work:ro                          # jobs-estado.json para la tabla agent.job_runs
       - ./config:/app/config:ro
     read_only: true
     tmpfs: ["/tmp"]

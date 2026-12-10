@@ -2,6 +2,7 @@
 
 Tipos de task que ejecuta:
   python_wheel_task (entry_point process_google_tasks) -> la corrida de siempre sobre la lista CLAUDE de Google Tasks
+  spark_python_task    -> un script .py del workspace (ver guiones.py)
   notebook_task        -> una tarea-agente: un `claude -p` con el prompt del archivo, las skills y los MCP elegidos
   run_job_task         -> dispara otro job y espera su resultado (asi se encadenan los jobs)
   condition_task       -> compara dos valores; las tasks dependientes usan `outcome: "true"|"false"`
@@ -17,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import corrida, declaracion, jobs as J, observabilidad
+from . import corrida, declaracion, guiones, jobs as J, observabilidad
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import ejecutar
@@ -172,6 +173,22 @@ def _tarea_agente(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
     return {"estado": "Succeeded", "usd": s.usd, "tokens": s.tokens, "valores": {"output": str(s.datos.get("result", ""))}}
 
 
+def _tarea_script(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict) -> dict:
+    cfg = ctx.cfg
+    ruta = str(t.cfg.get("python_file", ""))
+    try:
+        script = declaracion.ruta_ws(cfg.ajustes_dir, ruta) if ruta.startswith(declaracion.WS) else declaracion.dentro(cfg.ajustes_dir, ruta)
+        if not script.is_file():
+            script = declaracion.ruta_ws(cfg.config_dir, ruta) if ruta.startswith(declaracion.WS) else declaracion.dentro(cfg.config_dir, ruta)
+    except ValueError:
+        return {"estado": "Failed", "error": f"Invalid script path: {ruta}"}
+    if not script.is_file():
+        return {"estado": "Failed", "error": f"Script not found: {ruta}"}
+    args = [interpolar(str(a), params, valores) for a in (t.cfg.get("parameters") or [])]
+    r = guiones.ejecutar(script, args, cfg.espacio_dir / "jobs" / job.clave / t.key, t.timeout or 600)
+    return {"estado": r["estado"], "error": r["error"], "valores": {"output": r["output"]}}
+
+
 def _tarea_condicion(t: J.Tarea, params: dict, valores: dict) -> dict:
     izq = interpolar(str(t.cfg.get("left", "")), params, valores)
     der = interpolar(str(t.cfg.get("right", "")), params, valores)
@@ -184,6 +201,8 @@ def _ejecutar_tarea(ctx: Ctx, job: J.Job, t: J.Tarea, disparador: str, params: d
         return _tarea_wheel(ctx, t, disparador)
     if t.tipo == "agent":
         return _tarea_agente(ctx, job, t, params, valores)
+    if t.tipo == "script":
+        return _tarea_script(ctx, job, t, params, valores)
     if t.tipo == "condition":
         return _tarea_condicion(t, params, valores)
     if t.tipo == "run_job":
@@ -198,13 +217,14 @@ def _ejecutar_tarea(ctx: Ctx, job: J.Job, t: J.Tarea, disparador: str, params: d
     return {"estado": "Skipped", "error": f"{t.nombre_tipo} is not supported by memo-agente."}
 
 
-def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = None, pila: tuple = ()) -> dict:
-    """Ejecuta el job completo y registra el run en el estado que lee la interfaz. Nunca lanza."""
+def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = None, pila: tuple = (), solo: str | None = None) -> dict:
+    """Ejecuta el job completo (o solo la task `solo`, sin mirar sus dependencias) y registra el run en el estado que
+    lee la interfaz. Nunca lanza."""
     if job.clave in pila:
         return {"id": "", "estado": "Failed", "usd": 0.0, "tokens": 0, "reintentar": False}
     pila = pila + (job.clave,)
     params = {**job.parametros, **(parametros or {})}
-    run = {"id": uuid.uuid4().hex[:10], "inicio": ahora_iso(), "fin": None, "estado": "Running", "disparador": disparador, "tareas": []}
+    run = {"id": uuid.uuid4().hex[:10], "inicio": ahora_iso(), "fin": None, "estado": "Running", "disparador": disparador, "tareas": [], "parametros": dict(params)}
     reg = ctx.estado.job(job.clave)
     reg["runs"] = ([run] + reg.get("runs", []))[:HISTORIAL]
     ctx.estado.guardar()
@@ -213,15 +233,22 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
     usd, tokens, reintentar = 0.0, 0, False
     t0 = time.monotonic()
     try:
-        for t in J.orden(job):
+        orden_t = [t for t in J.orden(job) if solo is None or t.key == solo]
+        if solo is not None and not orden_t:
+            raise ValueError(f"Task '{solo}' does not exist.")
+        for t in orden_t:
             fila = {"key": t.key, "tipo": t.nombre_tipo, "estado": "Pending", "inicio": None, "fin": None, "usd": 0.0, "tokens": 0, "error": None}
             run["tareas"].append(fila)
-        for t, fila in zip(J.orden(job), run["tareas"]):
+        for t, fila in zip(orden_t, run["tareas"]):
             if job.timeout and time.monotonic() - t0 > job.timeout:
                 fila["estado"] = estados[t.key] = "Canceled"
                 fila["error"] = "The job timeout was reached."
                 continue
-            saltar = decidir(t, estados, valores)
+            if t.desactivada and solo is None:
+                fila["estado"] = estados[t.key] = "Skipped"
+                fila["error"] = "The task is disabled."
+                continue
+            saltar = None if solo is not None else decidir(t, estados, valores)
             if saltar:
                 fila["estado"] = estados[t.key] = saltar
                 continue

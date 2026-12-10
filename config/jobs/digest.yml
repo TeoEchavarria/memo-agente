@@ -13,7 +13,8 @@ resources:
       tasks:
         - task_key: collect
           notebook_task:
-            notebook_path: ./prompts/digest/collect.md
+            notebook_path: /Workspace/memo-agente/digest/collect.md
+            source: WORKSPACE
             base_parameters:
               skills: concise-summary
               max_usd: "0.30"
@@ -21,7 +22,8 @@ resources:
           depends_on:
             - task_key: collect
           notebook_task:
-            notebook_path: ./prompts/digest/write.md
+            notebook_path: /Workspace/memo-agente/digest/write.md
+            source: WORKSPACE
             base_parameters:
               skills: concise-summary
               max_usd: "0.30"

@@ -114,7 +114,7 @@ def proximo_disparo(c: Cron, tz: ZoneInfo, desde: datetime, dias: int = 400) -> 
 # ---------------------------------------------------------------- modelo
 ESTADOS = ("Pending", "Running", "Succeeded", "Failed", "Skipped", "Upstream failed", "Excluded", "Canceled")
 RUN_IF = ("ALL_SUCCESS", "ALL_DONE", "AT_LEAST_ONE_SUCCESS", "NONE_FAILED", "AT_LEAST_ONE_FAILED", "ALL_FAILED")
-SOPORTADAS = {"notebook_task": "agent", "python_wheel_task": "wheel", "run_job_task": "run_job", "condition_task": "condition"}
+SOPORTADAS = {"notebook_task": "agent", "spark_python_task": "script", "python_wheel_task": "wheel", "run_job_task": "run_job", "condition_task": "condition"}
 OPERADORES = ("EQUAL_TO", "NOT_EQUAL", "GREATER_THAN", "GREATER_THAN_OR_EQUAL", "LESS_THAN", "LESS_THAN_OR_EQUAL")
 PROFUNDIDAD_MAX = 3
 _CLAVE = re.compile(r"[A-Za-z0-9_\-.]{1,100}")
@@ -131,6 +131,8 @@ class Tarea:
     timeout: int = 0
     reintentos: int = 0
     descripcion: str = ""
+    desactivada: bool = False
+    raw: dict = field(default_factory=dict)       # la definicion tal cual esta en el YAML (la interfaz la reusa al clonar)
 
 
 @dataclass
@@ -145,6 +147,7 @@ class Job:
     max_concurrentes: int = 1
     timeout: int = 0
     parametros: dict = field(default_factory=dict)
+    etiquetas: dict = field(default_factory=dict)
     tareas: list[Tarea] = field(default_factory=list)
     errores: list[str] = field(default_factory=list)
     avisos: list[str] = field(default_factory=list)
@@ -210,7 +213,7 @@ def _tarea(spec: dict, job: Job) -> Tarea | None:
         return None
     t = Tarea(key=spec["task_key"], run_if=str(spec.get("run_if", "ALL_SUCCESS")).upper(),
               timeout=_a_int(spec.get("timeout_seconds")), reintentos=_a_int(spec.get("max_retries")),
-              descripcion=str(spec.get("description", "")))
+              descripcion=str(spec.get("description", "")), desactivada=bool(spec.get("disabled", False)), raw=spec)
     if t.run_if not in RUN_IF:
         job.errores.append(f"Task '{t.key}': run_if must be one of {', '.join(RUN_IF)}.")
         t.run_if = "ALL_SUCCESS"
@@ -240,6 +243,8 @@ def _job(clave: str, spec: dict, archivo: str, variables: dict, ids: set) -> Job
     for p in spec.get("parameters") or []:
         if isinstance(p, dict) and "name" in p:
             j.parametros[str(p["name"])] = str(p.get("default", ""))
+    if isinstance(spec.get("tags"), dict):
+        j.etiquetas = {str(k): str(v) for k, v in spec["tags"].items()}
     sch = spec.get("schedule")
     if isinstance(sch, dict):
         j.zona = str(sch.get("timezone_id") or "UTC")
@@ -454,6 +459,49 @@ def poner_pausa(texto: str, clave: str, pausado: bool) -> str:
     return editar(texto, clave, f)
 
 
+def poner_campo(texto: str, clave: str, campo: str, valor) -> str:
+    """Pone (o quita, si `valor` es None) un campo del job; no toca nada mas del archivo."""
+    def f(job):
+        if valor is None:
+            job.pop(campo, None)
+        else:
+            job[campo] = valor
+    return editar(texto, clave, f)
+
+
+def poner_schedule(texto: str, clave: str, cron: str, zona: str, pausado: bool) -> str:
+    """Escribe `schedule` en el formato de Databricks; un cron vacio lo quita."""
+    if cron.strip():
+        parse_cron(cron)
+        ZoneInfo(zona)
+    def f(job):
+        if not cron.strip():
+            job.pop("schedule", None)
+            return
+        sch = job.setdefault("schedule", {})
+        sch["quartz_cron_expression"] = cron.strip()
+        sch["timezone_id"] = zona
+        sch["pause_status"] = "PAUSED" if pausado else "UNPAUSED"
+    return editar(texto, clave, f)
+
+
+def poner_parametros(texto: str, clave: str, params: dict) -> str:
+    """`parameters: [{name, default}]` como en la Jobs API."""
+    for k in params:
+        if not re.fullmatch(r"[A-Za-z0-9_\-.]{1,60}", str(k)):
+            raise ValueError("Parameter names may only use letters, digits, '_', '-' and '.'.")
+    def f(job):
+        if not params:
+            job.pop("parameters", None)
+        else:
+            job["parameters"] = [{"name": str(k), "default": str(v)} for k, v in params.items()]
+    return editar(texto, clave, f)
+
+
+def poner_etiquetas(texto: str, clave: str, tags: dict) -> str:
+    return poner_campo(texto, clave, "tags", {str(k): str(v) for k, v in tags.items()} or None)
+
+
 def plantilla(clave: str, nombre: str) -> str:
     return (f"resources:\n  jobs:\n    {clave}:\n      name: {nombre}\n      description: \"\"\n      max_concurrent_runs: 1\n"
-            f"      tasks:\n        - task_key: main\n          notebook_task:\n            notebook_path: ./prompts/{clave}/main.md\n")
+            f"      tasks:\n        - task_key: main\n          notebook_task:\n            notebook_path: /Workspace/memo-agente/{clave}/main.md\n            source: WORKSPACE\n")

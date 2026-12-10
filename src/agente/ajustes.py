@@ -14,11 +14,12 @@ import os
 import re
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from . import declaracion, secretos
+from . import consulta, declaracion, secretos
 from . import jobs as J
 
 log = logging.getLogger("ajustes")
@@ -78,9 +79,13 @@ def _resumen_job(j: J.Job) -> dict:
                        "max_usd": p.get("max_usd", ""), "level": nivel.get(t.key, 0),
                        "target_job": J.objetivo_run_job(t) if t.tipo == "run_job" else "",
                        "notebook_path": str(t.cfg.get("notebook_path", "")) if t.tipo == "agent" else "",
+                       "python_file": str(t.cfg.get("python_file", "")) if t.tipo == "script" else "",
+                       "arguments": [str(a) for a in (t.cfg.get("parameters") or [])] if t.tipo == "script" else [],
+                       "disabled": t.desactivada, "spec": t.raw,
                        "condition": {k: str(t.cfg.get(k, "")) for k in ("op", "left", "right")} if t.tipo == "condition" else None,
                        "timeout_seconds": t.timeout, "max_retries": t.reintentos})
     return {"key": j.clave, "name": j.nombre, "file": j.archivo, "description": j.descripcion, "paused": j.pausado,
+            "tags": j.etiquetas, "parameters": j.parametros, "timeout_seconds": j.timeout, "max_concurrent_runs": j.max_concurrentes,
             "schedule": {"cron": j.cron.texto if j.cron else "", "timezone": j.zona,
                          "source": "memo" if J.es_de_memo(j) else ("cron" if j.cron else "none")},
             "tasks": tareas, "errors": j.errores, "warnings": j.avisos}
@@ -143,6 +148,12 @@ def job_guardar(d: Path, semillas: Path, clave: str, cuerpo: dict) -> dict:
         raise ValueError("Invalid YAML text.")
     stem = actual.archivo[:-4] if actual else clave
     nuevos = declaracion.guardar_archivo_job(d, stem, texto, semillas)
+    if actual is None and cuerpo.get("yaml") is None:                       # job nuevo desde la plantilla: crea el archivo de su primera task
+        destino = f"{declaracion.WS}memo-agente/{clave}/main.md"
+        try:
+            declaracion.leer_ws(d, semillas, destino)
+        except FileNotFoundError:
+            declaracion.guardar_ws(d, destino, "Describe here what Claude should do in this task.\n")
     if actual is None and clave not in {j.clave for j in nuevos}:
         raise ValueError(f"The YAML must define the job '{clave}' under resources.jobs.")
     return job_detalle(d, semillas, clave if actual or clave in {j.clave for j in nuevos} else nuevos[0].clave)
@@ -197,11 +208,38 @@ def job_pausar(d: Path, semillas: Path, clave: str, pausado: bool) -> dict:
     return job_detalle(d, semillas, clave)
 
 
-def job_correr(d: Path, semillas: Path, clave: str) -> dict:
+def job_correr(d: Path, semillas: Path, clave: str, tarea: str | None = None, parametros: dict | None = None) -> dict:
     j = _job(d, semillas, clave)
     if j.errores:
         raise ValueError("Fix the job's errors before running it.")
-    return {"requested": declaracion.pedir_corrida(d, clave)}
+    if tarea and not j.tarea(tarea):
+        raise Falta("This task does not exist.")
+    if not isinstance(parametros or {}, dict):
+        raise ValueError("Parameters must be an object.")
+    return {"requested": declaracion.pedir_corrida(d, clave, tarea, parametros)}
+
+
+def job_ajustes(d: Path, semillas: Path, clave: str, cuerpo: dict) -> dict:
+    """Description, schedule, parameters y tags del job, escritos con las claves de Databricks."""
+    j = _job(d, semillas, clave)
+    ruta, texto = _texto_archivo(d, semillas, j)
+    nuevo = texto
+    if "description" in cuerpo:
+        nuevo = J.poner_campo(nuevo, clave, "description", str(cuerpo["description"])[:500] or None)
+    if "schedule" in cuerpo:
+        sch = cuerpo["schedule"] or {}
+        nuevo = J.poner_schedule(nuevo, clave, str(sch.get("cron", "")), str(sch.get("timezone") or "UTC"), bool(sch.get("paused", False)))
+    if "parameters" in cuerpo:
+        if not isinstance(cuerpo["parameters"], dict):
+            raise ValueError("Parameters must be an object.")
+        nuevo = J.poner_parametros(nuevo, clave, cuerpo["parameters"])
+    if "tags" in cuerpo:
+        if not isinstance(cuerpo["tags"], dict):
+            raise ValueError("Tags must be an object.")
+        nuevo = J.poner_etiquetas(nuevo, clave, cuerpo["tags"])
+    _validar_resultado(d, semillas, ruta, clave, nuevo)
+    declaracion.escribir(ruta, nuevo)
+    return job_detalle(d, semillas, clave)
 
 
 # ------------------------------------------------------------------ skills y MCP
@@ -240,6 +278,61 @@ def lectura_base(semillas: Path) -> dict:
         return {}
 
 
+# ------------------------------------------------------------------ fuentes de las tablas del Catalog
+def _memo_json(d: Path, env: dict, ruta: str) -> list[dict]:
+    url, token = memo_efectivo(d, env)
+    if not url:
+        raise ValueError("Memo is not connected")
+    req = urllib.request.Request(f"{url}/api/claude/{ruta}", headers={"Accept": "application/json"})
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=15) as r:                      # noqa: S310 - la URL la puso el propio usuario
+        return json.loads(r.read(5_000_000)).get("items", [])
+
+
+def _mlflow_runs(env: dict) -> list[dict]:
+    base = env.get("MLFLOW_TRACKING_URI", "").rstrip("/")
+    if not base:
+        raise ValueError("MLflow is not configured")
+    nombre = env.get("MLFLOW_EXPERIMENT_NAME", "memo-agente")
+    with urllib.request.urlopen(f"{base}/ajax-api/2.0/mlflow/experiments/get-by-name?experiment_name={nombre}", timeout=10) as r:     # noqa: S310
+        eid = json.loads(r.read())["experiment"]["experiment_id"]
+    req = urllib.request.Request(f"{base}/ajax-api/2.0/mlflow/runs/search", data=json.dumps({"experiment_ids": [eid], "max_results": 1000, "order_by": ["attributes.start_time DESC"]}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:                      # noqa: S310
+        runs = json.loads(r.read()).get("runs", [])
+    out = []
+    for x in runs:
+        m = {k["key"]: k["value"] for k in x["data"].get("metrics", [])}
+        t = {k["key"]: k["value"] for k in x["data"].get("tags", [])}
+        out.append({"run_id": x["info"]["run_id"], "run_name": x["info"].get("run_name"), "job": t.get("job", "memo_agent"), "job_run": t.get("job_run"),
+                    "task_key": t.get("task_key"), "mode": t.get("modo"), "status": "Failed" if t.get("resultado") == "error" else "Succeeded",
+                    "start_time": datetime.fromtimestamp(int(x["info"]["start_time"]) / 1000, timezone.utc).isoformat(), "duration_s": m.get("duracion_s"),
+                    "tokens": m.get("tokens"), "cost_usd": m.get("usd"), "turns": m.get("turnos")})
+    return out
+
+
+def _job_runs(env: dict) -> list[dict]:
+    try:
+        estado = json.loads((Path(env.get("WORKDIR", "/work")) / "jobs-estado.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    filas = []
+    for clave, j in (estado.get("jobs") or {}).items():
+        for r in j.get("runs", []):
+            ini, fin = r.get("inicio"), r.get("fin")
+            dur = (datetime.fromisoformat(fin) - datetime.fromisoformat(ini)).total_seconds() if ini and fin else None
+            filas.append({"run_id": r.get("id"), "job": clave, "trigger": r.get("disparador"), "status": r.get("estado"), "start_time": ini,
+                          "duration_s": dur, "tokens": r.get("tokens"), "cost_usd": r.get("usd")})
+    return filas
+
+
+def fuentes_tablas(d: Path, env: dict) -> dict:
+    return {"agent.job_runs": lambda: _job_runs(env), "mlflow.runs": lambda: _mlflow_runs(env),
+            "memo.tareas": lambda: _memo_json(d, env, "tareas?sincronizar=false&cerradas=50"), "memo.corridas": lambda: _memo_json(d, env, "corridas?limite=100"),
+            "memo.decisiones": lambda: _memo_json(d, env, "decisiones?limite=200"), "memo.memoria": lambda: _memo_json(d, env, "memoria")}
+
+
 # ------------------------------------------------------------------ servidor
 def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
     permitidos = hosts_permitidos(env)
@@ -269,7 +362,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             origen = self.headers.get("Origin")
             return origen is None or urlsplit(origen).netloc.lower() == h
 
-        def _cuerpo(self) -> dict:
+        def _cuerpo(self, opcional: bool = False) -> dict:
+            if opcional and not int(self.headers.get("Content-Length", "0") or 0):
+                return {}
             if "application/json" not in self.headers.get("Content-Type", ""):
                 raise ValueError("Send the body as JSON.")
             try:
@@ -291,7 +386,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return self._json(403, {"detail": "Host not allowed."})
             ruta = self.path.split("?")[0]
             if metodo != "GET":
-                if solo_lectura(env):
+                if solo_lectura(env) and ruta != "/query":                   # una consulta SELECT no escribe nada
                     return self._json(403, {"detail": "The workspace is in read-only mode."})
                 if self.headers.get(CABECERA[0]) != CABECERA[1]:
                     return self._json(403, {"detail": "Missing confirmation header."})
@@ -330,9 +425,17 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}
-            m = re.fullmatch(r"/jobs/([A-Za-z0-9_\-]{1,60})(?:/(run|pause|resume)|/tasks/([A-Za-z0-9_\-.]{1,100}))?", ruta)
+            m = re.fullmatch(r"/jobs/([A-Za-z0-9_\-]{1,60})(?:/(run|pause|resume|settings)|/tasks/([A-Za-z0-9_\-.]{1,100})(?:/(run))?)?", ruta)
             if m:
-                clave, accion, tk = m.groups()
+                clave, accion, tk, rest = m.groups()
+                if accion == "settings":
+                    accion, rest = None, "settings"
+                if tk and rest == "run" and metodo == "POST":
+                    log.info("job %s task %s: run", clave, tk)
+                    return 202, job_correr(d, semillas, clave, tk, self._cuerpo(opcional=True).get("parameters"))
+                if not tk and rest == "settings" and metodo == "PUT":
+                    log.info("job %s settings saved", clave)
+                    return 200, job_ajustes(d, semillas, clave, self._cuerpo())
                 if tk:
                     if metodo == "PUT":
                         return 200, tarea_guardar(d, semillas, clave, tk, self._cuerpo())
@@ -341,7 +444,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 elif accion and metodo == "POST":
                     log.info("job %s: %s", clave, accion)
                     if accion == "run":
-                        return 202, job_correr(d, semillas, clave)
+                        cuerpo = self._cuerpo(opcional=True)
+                        return 202, job_correr(d, semillas, clave, None, cuerpo.get("parameters"))
                     return 200, job_pausar(d, semillas, clave, accion == "pause")
                 elif not accion:
                     if metodo == "GET":
@@ -352,6 +456,29 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     if metodo == "DELETE":
                         log.info("job %s deleted", clave)
                         return 200, job_borrar(d, semillas, clave)
+            if ruta == "/workspace/files" and metodo == "GET":
+                return 200, {"files": declaracion.listar_ws(d, semillas)}
+            m = re.fullmatch(r"/workspace/file", ruta)
+            if m:
+                q = parse_qs(urlsplit(self.path).query).get("path", [""])[0]
+                if metodo == "GET":
+                    return 200, {"path": q, "content": declaracion.leer_ws(d, semillas, q)}
+                if metodo == "PUT":
+                    c = self._cuerpo().get("content")
+                    if not isinstance(c, str):
+                        raise ValueError("Send the file text as 'content'.")
+                    declaracion.guardar_ws(d, q, c)
+                    log.info("workspace file saved: %s", q)
+                    return 200, {"path": q, "bytes": len(c.encode())}
+                if metodo == "DELETE":
+                    declaracion.borrar_ws(d, q)
+                    log.info("workspace file deleted: %s", q)
+                    return 200, {"deleted": q}
+            if ruta == "/query" and metodo == "POST":
+                sql = self._cuerpo().get("sql")
+                if not isinstance(sql, str):
+                    raise ValueError("Send the query as 'sql'.")
+                return 200, consulta.consultar(sql, fuentes_tablas(d, env))
             if ruta == "/skills" and metodo == "GET":
                 return 200, skills(d, semillas)
             m = re.fullmatch(r"/skills/([^/]{1,80})", ruta)

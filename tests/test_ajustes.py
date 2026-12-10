@@ -134,3 +134,50 @@ def test_mcp_enmascara_valores(srv):
     assert c.put("/mcp/x", json={"server": {"type": "http", "url": "no-es-url"}}, headers=H).status_code == 400
     assert c.put("/mcp/web", json={"server": {"type": "http", "url": "https://x.example/mcp", "headers": {"Authorization": "Bearer z"}}}, headers=H).status_code == 200
     assert c.delete("/mcp/web", headers=H).status_code == 200
+
+
+def test_ajustes_del_job_conservan_el_resto_del_yaml(srv):
+    c, d = srv()
+    antes = c.get("/jobs/digest").json()["yaml"]
+    r = c.put("/jobs/digest/settings", json={"description": "Nueva", "schedule": {"cron": "0 30 9 ? * MON-FRI", "timezone": "UTC", "paused": False},
+                                             "parameters": {"quien": "mundo"}, "tags": {"team": "memo"}}, headers=H)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["description"] == "Nueva" and j["schedule"]["cron"] == "0 30 9 ? * MON-FRI" and j["paused"] is False
+    assert j["parameters"] == {"quien": "mundo"} and j["tags"] == {"team": "memo"}
+    assert "# Ejemplo de job" in j["yaml"] and "notebook_path: /Workspace/memo-agente/digest/collect.md" in j["yaml"]
+    assert c.put("/jobs/digest/settings", json={"schedule": {"cron": "no es cron"}}, headers=H).status_code == 400
+    assert c.put("/jobs/digest/settings", json={"schedule": {"cron": ""}}, headers=H).json()["schedule"]["source"] == "none"
+    assert c.put("/jobs/digest/settings", json={"parameters": {"mala clave": "x"}}, headers=H).status_code == 400
+
+
+def test_workspace_archivos_y_task_suelta(srv):
+    c, d = srv()
+    files = {f["path"] for f in c.get("/workspace/files").json()["files"]}
+    assert "/Workspace/memo-agente/digest/collect.md" in files
+    ok = c.put("/workspace/file?path=/Workspace/memo-agente/x/a.py", json={"content": "print(1)"}, headers=H)
+    assert ok.status_code == 200 and (d / "workspace/memo-agente/x/a.py").read_text() == "print(1)"
+    assert c.get("/workspace/file?path=/Workspace/memo-agente/x/a.py").json()["content"] == "print(1)"
+    for malo in ("/Workspace/../conexiones.json", "/etc/passwd", "/Workspace/a.exe", "/Workspace//etc/x.md"):
+        assert c.put("/workspace/file?path=" + malo, json={"content": "x"}, headers=H).status_code == 400, malo
+    assert c.put("/workspace/file?path=/Workspace/z.md", json={"content": "x"}).status_code == 403          # sin cabecera
+    assert c.delete("/workspace/file?path=/Workspace/memo-agente/x/a.py", headers=H).status_code == 200
+    r = c.post("/jobs/digest/tasks/collect/run", json={"parameters": {"a": "1"}}, headers=H)
+    assert r.status_code == 202
+    import json as _j
+    pedido = _j.loads(next((d / "pedidos").glob("*.json")).read_text())
+    assert pedido == {"job": "digest", "task": "collect", "parameters": {"a": "1"}}
+    assert c.post("/jobs/digest/tasks/nada/run", headers=H).status_code == 404
+    c.put("/jobs/nuevo", json={"name": "Nuevo"}, headers=H)                                              # la plantilla crea su archivo
+    assert "/Workspace/memo-agente/nuevo/main.md" in {f["path"] for f in c.get("/workspace/files").json()["files"]}
+
+
+def test_query_sql_solo_lectura(srv):
+    c, d = srv({"WORKDIR": "/nonexistent"})
+    r = c.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}, headers=H)
+    assert r.status_code == 200 and r.json()["rows"] == [] and r.json()["tables"] == ["agent.job_runs"]
+    assert c.post("/query", json={"sql": "DROP TABLE agent.job_runs"}, headers=H).status_code == 400
+    assert c.post("/query", json={"sql": "SELECT 1; SELECT 2"}, headers=H).status_code == 400
+    assert c.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}).status_code == 403             # sin cabecera
+    ro, _ = srv({"UI_SOLO_LECTURA": "1", "WORKDIR": "/nonexistent"})
+    assert ro.post("/query", json={"sql": "SELECT * FROM agent.job_runs"}, headers=H).status_code == 200  # una lectura sigue permitida

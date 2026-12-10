@@ -138,14 +138,15 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                 else:
                     pr = _proximo_cron(j, ahora, tz)
                 reg["proximo"] = None if (pr is None or j.pausado) else pr.isoformat()
-            for pid, clave in declaracion.pedidos(cfg.ajustes_dir):                 # Run now (aunque este en pausa)
+            for pid, ped in declaracion.pedidos(cfg.ajustes_dir):                   # Run now (aunque este en pausa)
                 if pid in estado.datos["atendidos"]:
                     continue
                 estado.datos["atendidos"].append(pid)
                 estado.guardar()
+                clave = str(ped.get("job", ""))
                 if clave in validos:
-                    log.info("Run now: %s", clave)
-                    runner.correr_job(ctx, validos[clave], "manual")
+                    log.info("Run now: %s%s", clave, f" (task {ped['task']})" if ped.get("task") else "")
+                    runner.correr_job(ctx, validos[clave], "manual", ped.get("parameters") or None, solo=ped.get("task") or None)
             for j in validos.values():
                 if j.pausado:
                     continue

@@ -162,3 +162,37 @@ def test_programador_cron_pausa_run_now_una_sola_vez(tmp_path, monkeypatch):
     assert llamadas.count(("cron", "programada")) == 1                      # primer arranque no dispara; a las 9 dispara una vez
     assert llamadas.count(("pausado", "manual")) == 1                       # Run now funciona en pausa y no se repite
     assert not any(c == "pausado" and d == "programada" for c, d in llamadas)
+
+
+def test_script_py_task_suelta_y_desactivada(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "ejecutar", lambda *a, **k: Salida(datos={"result": "ok"}))
+    yml = """resources:
+  jobs:
+    j:
+      name: j
+      parameters: [{name: quien, default: mundo}]
+      tasks:
+        - task_key: py
+          spark_python_task: {python_file: /Workspace/memo-agente/j/hola.py, parameters: ["{{job.parameters.quien}}"]}
+        - task_key: apagada
+          disabled: true
+          depends_on: [{task_key: py}]
+          notebook_task: {notebook_path: /Workspace/memo-agente/j/a.md}
+        - task_key: despues
+          depends_on: [{task_key: py}]
+          notebook_task: {notebook_path: /Workspace/memo-agente/j/a.md}
+"""
+    cfg, por, ctx = montar(tmp_path, yml, {"/Workspace/memo-agente/j/a.md": "x", "/Workspace/memo-agente/j/hola.py": "import sys; print('hola ' + sys.argv[1])"})
+    r = runner.correr_job(ctx, por["j"], "manual")
+    run = ctx.estado.job("j")["runs"][0]
+    estados = {t["key"]: t["estado"] for t in run["tareas"]}
+    assert estados == {"py": "Succeeded", "apagada": "Skipped", "despues": "Succeeded"} and r["estado"] == "Succeeded"
+    assert run["parametros"] == {"quien": "mundo"}
+    # parametros distintos y task suelta: solo corre esa, sin mirar dependencias
+    runner.correr_job(ctx, por["j"], "manual", {"quien": "Teo"}, solo="despues")
+    run2 = ctx.estado.job("j")["runs"][0]
+    assert [t["key"] for t in run2["tareas"]] == ["despues"] and run2["parametros"]["quien"] == "Teo"
+    runner.correr_job(ctx, por["j"], "manual", {"quien": "Teo"}, solo="py")
+    assert ctx.estado.job("j")["runs"][0]["tareas"][0]["estado"] == "Succeeded"
+    r = runner.correr_job(ctx, por["j"], "manual", solo="no-existe")
+    assert r["estado"] == "Failed"

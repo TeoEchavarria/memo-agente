@@ -28,7 +28,7 @@ resources:
           depends_on: [{task_key: process}]
           run_job_task: {job_id: "${resources.jobs.digest.id}"}
         - task_key: spark
-          spark_python_task: {python_file: x.py}
+          sql_task: {warehouse_id: w}
     digest:
       name: digest
       tasks:
@@ -54,7 +54,7 @@ def test_bundle_de_databricks_se_carga_completo():
     assert [t.tipo for t in m.tareas] == ["wheel", "run_job", "unsupported"]
     assert m.tarea("next").cfg["job_id"] == "digest"                      # ${resources.jobs.digest.id}
     assert m.tarea("next").depende == [("process", None)]
-    assert any("spark_python_task" in a for a in m.avisos)                 # no soportado: se avisa, no se pierde
+    assert any("sql_task" in a for a in m.avisos)                 # no soportado: se avisa, no se pierde
 
 
 def test_skills_y_mcp_por_base_parameters_y_avisos_de_inexistentes():

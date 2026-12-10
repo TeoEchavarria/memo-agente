@@ -48,10 +48,58 @@ def dentro(base: Path, relativa: str) -> Path:
     return p
 
 
+WS = "/Workspace/"
+EXT_WS = (".md", ".py", ".txt", ".json", ".sql")
+
+
+def ruta_ws(base: Path, ruta: str) -> Path:
+    """`/Workspace/a/b.md` -> `<base>/workspace/a/b.md`. Las rutas antiguas (`./prompts/x.md`) se resuelven dentro de `base`.
+    Nunca sale de la carpeta (sin `..`, sin absolutas, sin enlaces que escapen)."""
+    if ruta.startswith(WS):
+        return dentro(base / "workspace", ruta[len(WS):])
+    return dentro(base, ruta)
+
+
+def listar_ws(d: Path, semillas: Path) -> list[dict]:
+    """Archivos del workspace: los del volumen mandan sobre los de las semillas del repo."""
+    vistos: dict[str, dict] = {}
+    for base in (semillas / "workspace", d / "workspace"):
+        for f in sorted(base.rglob("*")) if base.is_dir() else []:
+            if f.is_file() and f.suffix in EXT_WS and not any(p.startswith(".") for p in f.relative_to(base).parts):
+                rel = f.relative_to(base).as_posix()
+                vistos[rel] = {"path": WS + rel, "bytes": f.stat().st_size, "kind": "script" if f.suffix == ".py" else "prompt" if f.suffix == ".md" else "file"}
+    return [vistos[k] for k in sorted(vistos)]
+
+
+def leer_ws(d: Path, semillas: Path, ruta: str) -> str:
+    for base in (d, semillas):
+        try:
+            p = ruta_ws(base, ruta)
+        except ValueError:
+            continue
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    raise FileNotFoundError(ruta)
+
+
+def guardar_ws(d: Path, ruta: str, texto: str) -> None:
+    if not ruta.startswith(WS) or Path(ruta).suffix not in EXT_WS:
+        raise ValueError("Workspace files live under /Workspace/ and end in .md, .py, .txt, .json or .sql.")
+    if len(texto.encode()) > MAX_ARCHIVO:
+        raise ValueError("The file is larger than 64 KB.")
+    escribir(ruta_ws(d, ruta), texto)
+
+
+def borrar_ws(d: Path, ruta: str) -> None:
+    if not ruta.startswith(WS):
+        raise ValueError("Workspace files live under /Workspace/.")
+    ruta_ws(d, ruta).unlink(missing_ok=True)
+
+
 def marca(d: Path) -> float:
     """Cambia cuando se toca cualquier archivo declarativo (para que el agente relea)."""
     mayor = 0.0
-    for sub in ("jobs", "skills", "prompts", "pedidos"):
+    for sub in ("jobs", "skills", "prompts", "workspace", "pedidos"):
         for r, _, fs in os.walk(d / sub):
             for f in fs:
                 try:
@@ -68,7 +116,7 @@ def marca(d: Path) -> float:
 
 def sembrar(d: Path, semillas: Path) -> None:
     """Primer arranque: copia los ejemplos del repo (`config/jobs`, `config/skills`, `config/prompts`)."""
-    for sub in ("jobs", "skills", "prompts"):
+    for sub in ("jobs", "skills", "prompts", "workspace"):
         if not (d / sub).exists() and (semillas / sub).is_dir():
             shutil.copytree(semillas / sub, d / sub)
 
@@ -129,6 +177,8 @@ def archivo_de(d: Path, clave_job: str, semillas: Path) -> Path | None:
 
 # ------------------------------------------------------------------ prompts
 def leer_prompt(d: Path, semillas: Path, ruta: str) -> str:
+    if ruta.startswith(WS):
+        return leer_ws(d, semillas, ruta)
     for base in (d, semillas):
         try:
             p = dentro(base, ruta)
@@ -140,6 +190,8 @@ def leer_prompt(d: Path, semillas: Path, ruta: str) -> str:
 
 
 def guardar_prompt(d: Path, ruta: str, texto: str) -> None:
+    if ruta.startswith(WS):
+        return guardar_ws(d, ruta, texto)
     if len(texto.encode()) > MAX_ARCHIVO:
         raise ValueError("The prompt is larger than 64 KB.")
     if not ruta.endswith(".md"):
@@ -306,17 +358,24 @@ def subconjunto_mcp(d: Path, semillas: Path, nombres: list[str], destino: Path) 
 
 
 # ------------------------------------------------------------------ Run now
-def pedir_corrida(d: Path, clave_job: str) -> str:
+def pedir_corrida(d: Path, clave_job: str, tarea: str | None = None, parametros: dict | None = None) -> str:
     pid = uuid.uuid4().hex[:12]
-    escribir(d / "pedidos" / f"{pid}.json", json.dumps({"job": clave_job}))
+    cuerpo = {"job": clave_job}
+    if tarea:
+        cuerpo["task"] = tarea
+    if parametros:
+        cuerpo["parameters"] = {str(k): str(v) for k, v in parametros.items()}
+    escribir(d / "pedidos" / f"{pid}.json", json.dumps(cuerpo))
     return pid
 
 
-def pedidos(d: Path) -> list[tuple[str, str]]:
+def pedidos(d: Path) -> list[tuple[str, dict]]:
     salida = []
     for f in sorted((d / "pedidos").glob("*.json")) if (d / "pedidos").is_dir() else []:
         try:
-            salida.append((f.stem, str(json.loads(f.read_text(encoding="utf-8")).get("job", ""))))
+            datos = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(datos, dict):
+                salida.append((f.stem, datos))
         except (OSError, ValueError):
             continue
     return salida
