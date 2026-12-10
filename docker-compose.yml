@@ -31,6 +31,29 @@ services:
       driver: json-file
       options: {max-size: "5m", max-file: "3"}
 
+  # Interfaz estilo Databricks (solo lectura). Va aqui y no en compose/ porque comparte el volumen `datos`.
+  ui:
+    image: nginx:1.27-alpine
+    profiles: [obs]
+    container_name: memo-ui
+    restart: unless-stopped
+    depends_on:
+      mlflow: {condition: service_healthy}
+    environment:
+      MEMO_URL: ${MEMO_URL:-}
+      MEMO_TOKEN: ${MEMO_TOKEN:-}
+    ports:
+      - "${UI_BIND:-127.0.0.1}:${UI_PUERTO:-8080}:80"      # solo local por defecto
+    volumes:
+      - ./ui:/usr/share/nginx/html:ro
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./nginx/mlflow.inc:/etc/nginx/conf.d/mlflow.inc:ro
+      - datos:/work:ro                                       # memoria, espacio, latido y conexiones.json (solo lectura)
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID, NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+
 volumes:
   datos:
   sesion:

@@ -76,12 +76,23 @@ No definas `CLAUDE_CODE_OAUTH_TOKEN` ni `ANTHROPIC_API_KEY`: tendrian prioridad 
 ## Repos de GitHub y PRs
 Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metadata R) el agente clona en `/work/repos`, trabaja en ramas `claude/*` y abre PRs; `agente.yml` -> `bash` limita los comandos (no `main`, no `--force`). Activa *branch protection* en `main` de cada repo para que sea imposible empujar ahi aunque el agente lo intentara. Sin token no toca repos.
 
-## Observabilidad opcional (MLflow)
-Cada llamada a `claude -p` (triaje, preparar, ejecutar) puede quedar como una corrida de MLflow, con tokens, USD, duración y resultado.
+## Interfaz y observabilidad opcionales (MLflow + workspace)
+Cada llamada a `claude -p` (triaje, preparar, ejecutar) puede quedar como una corrida de MLflow, y una interfaz de solo lectura
+con nombres y aire de Databricks las muestra:
+
+- **Job runs**: cada llamada con su estado, duración, tokens y costo, y el detalle de cada una.
+- **Usage**: costo y tokens por día y por job, y los topes de consumo que impone Memo.
+- **Catalog**: *Tables* (corridas de MLflow y colecciones de Memo), *Volumes* (archivos de `memoria` y `espacio`) y
+  *Connections* (Memo, MLflow, worker, sesión de Claude, GitHub y MCP, con qué hacer si algo falta).
+
 1. En `.env`: `OBS=1` y `MLFLOW_TRACKING_URI=http://mlflow:5000`.
-2. `make obs` (o `docker compose --profile obs up -d --build`). UI en http://localhost:5050.
-Si no defines `MLFLOW_TRACKING_URI`, o el servidor está caído, el agente trabaja igual. MLflow escucha solo en `127.0.0.1`
-(ver `MLFLOW_BIND` en `ejemplo.env`). Medido: ~370 MB de RAM con la configuración incluida.
+2. `make obs` y abre http://localhost:8080. `make demo` carga corridas de ejemplo; `make smoke` prueba su seguridad.
+
+Si no defines `MLFLOW_TRACKING_URI`, o MLflow está caído, el agente trabaja igual. **MLflow no se publica**: su propia interfaz
+(con su Assistant y su AI Gateway) no es alcanzable; solo la nuestra le habla, por una lista blanca de endpoints (`nginx/`).
+La interfaz no tiene login y escucha solo en `127.0.0.1`. Medido: ~370 MB de RAM para MLflow y ~10 MB para la interfaz.
+
+> Proyecto independiente: no está afiliado a Databricks ni usa su logo o marca. Los nombres (Job runs, Catalog, Volumes…) son términos genéricos.
 
 ## Créditos y licencia
-Apache-2.0 (ver `LICENSE`). Usa MLflow y se inspira en Atlas y Kestra; ver `NOTICE` y `docs/referentes.md`.
+Apache-2.0 (ver `LICENSE`). Usa MLflow y nginx, y se inspira en Atlas, Kestra y el workspace de Databricks; ver `NOTICE` y `docs/referentes.md`.

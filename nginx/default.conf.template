@@ -1,0 +1,57 @@
+# Plantilla de nginx (la imagen oficial sustituye ${MEMO_URL} y ${MEMO_TOKEN} al arrancar).
+# La interfaz es de SOLO LECTURA: lista blanca de rutas, sin metodos de escritura, y el token de Memo
+# lo agrega nginx; el navegador nunca lo ve.
+resolver 127.0.0.11 valid=30s ipv6=off;       # DNS de Docker: evita que nginx caiga al arrancar si Memo no resuelve
+
+server {
+    listen 80;
+    server_name _;
+    disable_symlinks on;                        # el agente no puede apuntar fuera del volumen con un enlace
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" always;
+
+    # --- la pagina
+    location / {
+        root /usr/share/nginx/html;
+        index index.html;
+        try_files $uri /index.html;
+        add_header Cache-Control "no-cache" always;
+    }
+
+    # --- MLflow, lista blanca (solo estos endpoints; el Assistant y el Gateway no existen para la interfaz)
+    location = /api/mlflow/experiments/get-by-name  { limit_except GET  { deny all; } include /etc/nginx/conf.d/mlflow.inc; }
+    location = /api/mlflow/runs/get                 { limit_except GET  { deny all; } include /etc/nginx/conf.d/mlflow.inc; }
+    location = /api/mlflow/runs/search              { limit_except POST { deny all; } include /etc/nginx/conf.d/mlflow.inc; }
+    location = /api/mlflow/metrics/get-history      { limit_except GET  { deny all; } include /etc/nginx/conf.d/mlflow.inc; }
+    location = /api/mlflow/health {
+        limit_except GET { deny all; }
+        set $ml http://mlflow:5000;
+        rewrite ^ /health break;
+        proxy_pass $ml;
+        proxy_set_header Host mlflow:5000;
+    }
+
+    # --- Memo (solo lectura, con el token puesto por nginx)
+    location /api/memo/ {
+        limit_except GET { deny all; }
+        set $memo "${MEMO_URL}";
+        rewrite ^/api/memo/(.*)$ /api/claude/$1 break;
+        proxy_pass $memo;
+        proxy_ssl_server_name on;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header Authorization "Bearer ${MEMO_TOKEN}";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 20s;
+    }
+
+    # --- archivos del agente, solo lectura: memoria y espacio de trabajo (NO /work/repos ni nada mas)
+    location /files/memoria/ { alias /work/memoria/; autoindex on; autoindex_format json; default_type text/plain; charset utf-8; limit_except GET { deny all; } }
+    location /files/espacio/ { alias /work/espacio/; autoindex on; autoindex_format json; default_type text/plain; charset utf-8; limit_except GET { deny all; } }
+    location = /files/latido            { alias /work/latido;           default_type text/plain; add_header Cache-Control "no-store" always; }
+    location = /files/conexiones.json   { alias /work/conexiones.json;  default_type application/json; add_header Cache-Control "no-store" always; }
+
+    # --- todo lo demas de /api y /files no existe
+    location /api/   { return 404; }
+    location /files/ { return 404; }
+}

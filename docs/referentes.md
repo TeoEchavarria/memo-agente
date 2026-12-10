@@ -11,6 +11,13 @@ columna "Archivos adaptados" con su atribución en el encabezado.
 | [thekaveh/atlas](https://github.com/thekaveh/atlas) | Apache-2.0 | `35412bd1f5` | `docker-compose.yml` raíz que agrega fragmentos con `include:`; estructura de `AGENTS.md` (comandos, arquitectura, reglas). | ninguno |
 | [kestra-io/kestra](https://github.com/kestra-io/kestra) | Apache-2.0 | `48947956d9` | Forma de la declaración YAML. No se usa su motor. | ninguno |
 
+## Interfaz propia (por qué no se usa la de MLflow)
+
+La interfaz de MLflow es un bundle de React ya compilado: no permite renombrar ni ocultar su menú, y solo el AI Gateway se apaga con
+una variable (`MLFLOW_ENABLE_AI_GATEWAY`). El Assistant no tiene variable para ocultarlo. Por eso MLflow queda como almacén interno
+(sin puertos publicados) y `ui/` es una página propia, de solo lectura, que usa su API REST por una lista blanca de endpoints.
+Su organización y nombres se inspiran en el workspace de Databricks (conceptos y términos genéricos), sin copiar código, logo ni recursos.
+
 ## Lo que se leyó y se descartó
 
 - **`sachua/mlflow-docker-compose`** (Apache-2.0): MySQL + MinIO e imagen base `python:3.11-slim-buster` (Debian sin soporte).
@@ -29,4 +36,5 @@ columna "Archivos adaptados" con su atribución en el encabezado.
 
 - MLflow `v3.18.1` con 4 workers y su ejecutor de jobs activo usa ~2,4 GB de RAM; con `--workers 1` y
   `MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false`, ~370 MB. Con un límite de 1 GB y la configuración por defecto, el contenedor se reinicia en bucle.
-- En macOS el puerto 5000 lo ocupa AirPlay Receiver (`localhost:5000` responde 403); por eso el puerto por defecto es 5050.
+- En macOS el puerto 5000 lo ocupa AirPlay Receiver (`localhost:5000` responde 403); por eso, cuando MLflow se publicaba, se usaba el 5050.
+  Hoy no se publica.

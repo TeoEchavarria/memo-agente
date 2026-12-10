@@ -9,6 +9,9 @@ Se USA (como dependencia o imagen, sin copiar su codigo):
     Servidor (imagen ghcr.io/mlflow/mlflow) y cliente de tracking (mlflow-skinny).
     Copyright (c) MLflow contributors / Databricks, Inc.
 
+  - nginx (BSD-2-Clause)  https://nginx.org
+    Imagen oficial nginx:1.27-alpine, sirve la interfaz y hace de lista blanca.
+
 Se tomaron IDEAS, reescritas aqui (sin copiar archivos):
   - thekaveh/atlas (Apache-2.0)  https://github.com/thekaveh/atlas
     Compose raiz que agrega fragmentos con `include:`; estructura de AGENTS.md.
@@ -16,5 +19,8 @@ Se tomaron IDEAS, reescritas aqui (sin copiar archivos):
     Forma de la declaracion YAML (secciones con nombre y listas explicitas).
   - mlflow/mlflow, carpeta docker-compose/ (Apache-2.0)
     Idea del healthcheck del servidor.
+
+La interfaz (ui/) toma como inspiracion la organizacion y los nombres generales del workspace de Databricks
+(Job runs, Catalog, Volumes, Connections, Usage). No usa su logo, marca, codigo ni recursos; no esta afiliada a Databricks.
 
 NO se uso codigo de databricks/cli (Databricks License, solo para uso con servicios de Databricks).

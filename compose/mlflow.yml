@@ -13,12 +13,15 @@ services:
       mlflow server --host 0.0.0.0 --port 5000 --workers 1
       --backend-store-uri sqlite:////mlflow/mlflow.db
       --default-artifact-root /mlflow/artifacts
-      --allowed-hosts "${MLFLOW_ALLOWED_HOSTS:-localhost:*,127.0.0.1:*,mlflow:*}"
-    ports:
-      - "${MLFLOW_BIND:-127.0.0.1}:${MLFLOW_PUERTO:-5050}:5000"   # solo local por defecto
+      --allowed-hosts "localhost:*,127.0.0.1:*,mlflow:*"
+    # Sin `ports:` a proposito: MLflow es solo el almacen. Nadie lo abre desde fuera; la interfaz (servicio `ui`)
+    # le habla por la red de Compose a traves de una lista blanca de endpoints. Asi su UI (con el Assistant y el
+    # AI Gateway) no es alcanzable.
     environment:
       # Medido: con 4 workers y el ejecutor de jobs activo usa ~2,4 GB; asi ~370 MB (el PC auxiliar tiene 8 GB).
       MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      MLFLOW_ENABLE_AI_GATEWAY: "false"
+      MLFLOW_DISABLE_TELEMETRY: "true"
     volumes:
       - mlflow_datos:/mlflow
     mem_limit: 768m

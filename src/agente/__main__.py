@@ -8,6 +8,7 @@ import logging
 from .api import MemoAPI
 from .config import Config, Politica
 from . import corrida, programador
+from .estado import escribir as escribir_conexiones
 
 
 def main() -> None:
@@ -19,6 +20,9 @@ def main() -> None:
     cfg = Config.desde_entorno()
     pol = Politica.cargar(cfg)
     api = MemoAPI(cfg.memo_url, cfg.memo_token)
+    cfg.memoria_dir.mkdir(parents=True, exist_ok=True)       # la interfaz lista estas carpetas aunque aun no haya corridas
+    cfg.espacio_dir.mkdir(parents=True, exist_ok=True)
+    escribir_conexiones(cfg, pol)
     if args.politica:
         import dataclasses, json
         print(json.dumps(dataclasses.asdict(pol), indent=2, ensure_ascii=False, default=list))

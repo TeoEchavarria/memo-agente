@@ -1,7 +1,7 @@
 # Interfaz unica del repo (propia). `make help` lista los comandos.
 PY ?= .venv/bin/python
 .DEFAULT_GOAL := help
-.PHONY: help test una politica up down obs logs
+.PHONY: help test una politica up down obs ui demo smoke logs
 
 help:  ## muestra esta ayuda
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-9s %s\n", $$1, $$2}'
@@ -21,8 +21,17 @@ up:  ## agente en Docker
 down:  ## detiene todo
 	docker compose --profile obs down
 
-obs:  ## agente + MLflow (pon OBS=1 y MLFLOW_TRACKING_URI=http://mlflow:5000 en .env)
+obs:  ## MLflow (interno) + interfaz en http://localhost:8080 (pon OBS=1 y MLFLOW_TRACKING_URI=http://mlflow:5000 en .env)
 	docker compose --profile obs up -d --build
+
+ui:  ## abre la interfaz (http://localhost:8080)
+	open http://localhost:$${UI_PUERTO:-8080}
+
+demo:  ## carga corridas de ejemplo para ver la interfaz (necesita make obs)
+	docker compose --profile obs run --rm --no-deps -e MLFLOW_TRACKING_URI=http://mlflow:5000 agente python -m agente.demo
+
+smoke:  ## prueba de seguridad de la interfaz (solo lectura, lista blanca, sin filtrar el token)
+	./scripts/smoke_ui.sh
 
 logs:  ## logs del agente
 	docker compose logs -f --tail=100 agente

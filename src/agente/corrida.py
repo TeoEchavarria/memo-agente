@@ -6,6 +6,7 @@ import os
 import logging
 
 from . import memoria, observabilidad
+from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import Salida, ejecutar
@@ -48,6 +49,7 @@ def prompt_trabajo(t: dict, triaje: dict | None) -> str:
 
 def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     """Devuelve un resumen. Nunca lanza: un fallo se reporta en la corrida."""
+    escribir_conexiones(cfg, pol)        # que la interfaz vea que conexiones hay (solo booleanos)
     try:
         corrida = api.iniciar_corrida(disparador)
     except TopeAgotado as e:
