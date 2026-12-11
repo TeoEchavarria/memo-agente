@@ -2,10 +2,18 @@ FROM node:22-bookworm-slim
 
 # Claude Code (misma version con la que se probo) + Python para el agente
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates tini git gh \
+ && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates curl tini git gh \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g @anthropic-ai/claude-code@2.1.326 \
  && npm cache clean --force
+
+# Engram (memoria por proyecto, servidor MCP): binario oficial con su suma de verificacion
+ARG TARGETARCH
+ARG ENGRAM_VERSION=3.7.2
+RUN set -e; f="engram_${ENGRAM_VERSION}_linux_${TARGETARCH}.tar.gz"; u="https://github.com/Gentleman-Programming/engram/releases/download/v${ENGRAM_VERSION}"; \
+    cd /tmp && curl -fsSL -O "$u/$f" && curl -fsSL -O "$u/checksums.txt" \
+ && grep " $f\$" checksums.txt | sha256sum -c - \
+ && tar -xzf "$f" -C /usr/local/bin engram && rm -f "$f" checksums.txt && engram version
 
 WORKDIR /app
 COPY requirements.txt ./

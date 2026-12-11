@@ -56,3 +56,36 @@ ESQUEMA_RESULTADO = {
         },
     },
 }
+
+
+# --- flujo por proyecto (valorador, subagentes, resolutor, memoria)
+ESQUEMA_PLAN = {
+    "type": "object", "additionalProperties": False, "required": ["decision", "resumen"],
+    "properties": {
+        "decision": {"type": "string", "enum": ["preguntar", "simple", "paralelo"]},
+        "resumen": {"type": "string", "minLength": 1, "maxLength": 1500},
+        "preguntas": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 400}},
+        "riesgo": {"type": "string", "enum": ["bajo", "medio", "alto"]},
+        "talla_sugerida": {"type": "string", "enum": ["xs", "s", "m", "l"]},
+        "repos": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 40}},
+        "subtareas": {
+            "type": "array", "maxItems": 8,
+            "items": {"type": "object", "additionalProperties": False, "required": ["id", "objetivo", "archivos"],
+                      "properties": {"id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,20}$"},
+                                     "objetivo": {"type": "string", "maxLength": 600},
+                                     "repo": {"type": "string", "maxLength": 40},
+                                     "archivos": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 200}}}},
+        },
+    },
+}
+
+ESQUEMA_SUBTAREA = {
+    "type": "object", "additionalProperties": False, "required": ["estado", "resumen"],
+    "properties": {
+        "estado": {"type": "string", "enum": ["hecha", "bloqueada"]},
+        "resumen": {"type": "string", "minLength": 1, "maxLength": 1500},
+        "mensajes": {"type": "array", "maxItems": 5,
+                     "items": {"type": "object", "additionalProperties": False, "required": ["para", "texto"],
+                               "properties": {"para": {"type": "string", "maxLength": 21}, "texto": {"type": "string", "maxLength": 500}}}},
+    },
+}

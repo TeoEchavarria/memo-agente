@@ -1,0 +1,31 @@
+# Tallas del flujo: cuanto proceso se le da a una tarea. Se elige con `#xs|#s|#m|#l` en el titulo de la tarea,
+# con `talla:` del proyecto, o la sube el valorador (nunca la baja por debajo del `talla_minima` del proyecto).
+tallas:
+  xs:
+    descripcion: Direct - one agent, no assessment and no reviewer.
+    valorar: false
+    agentes: 1
+    revisor: false
+    usd_max: 0.50
+    segundos: 600
+  s:
+    descripcion: Simple - a cheap assessment, then one agent.
+    valorar: true
+    agentes: 1
+    revisor: false
+    usd_max: 1.00
+    segundos: 900
+  m:
+    descripcion: Standard - assess, ask if needed, execute and validate with a reviewer.
+    valorar: true
+    agentes: 2
+    revisor: true
+    usd_max: 3.00
+    segundos: 1800
+  l:
+    descripcion: Full - parallel agents, memory, deploy to an environment and human approval.
+    valorar: true
+    agentes: 4
+    revisor: true
+    usd_max: 8.00
+    segundos: 3600

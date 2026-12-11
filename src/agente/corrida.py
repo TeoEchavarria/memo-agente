@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import logging
+from pathlib import Path
 
-from . import memoria
+import httpx
+
+from . import eventos, flujo, github, memoria, proyectos, repos, secretos
 from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
@@ -35,8 +39,14 @@ def prompt_triaje(t: dict) -> str:
             f"TAREA:\n{json.dumps(_tarea_para_prompt(t), ensure_ascii=False, indent=2)}")
 
 
-def prompt_trabajo(t: dict, triaje: dict | None) -> str:
+def prompt_trabajo(t: dict, triaje: dict | None, sol: "proyectos.Solicitud | None" = None) -> str:
     base = f"Trabaja esta tarea y devuelve el resultado.\n\nTAREA:\n{json.dumps(_tarea_para_prompt(t), ensure_ascii=False, indent=2)}\n"
+    if sol and sol.proyecto:
+        p = sol.proyecto
+        base += (f"\nPROYECTO: {p.id} (repo {p.repo}, rama base {p.rama_base}). Talla {sol.talla.upper()}: "
+                 "proporciona el esfuerzo a la talla, sin sobre-procesar.\n")
+    elif sol and sol.error:
+        base += f"\nAVISO: {sol.error}. Pregunta a que proyecto se refiere antes de tocar nada.\n"
     if triaje:
         d = triaje["choice"]["decision"]
         base += f"\nTu triaje inicial inclinaba a '{d['opcion']}' (confianza {d['confianza']:.2f}); es solo una pista, no una orden.\n"
@@ -63,7 +73,7 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     hechas, errores, estado = [], [], "ok"
     try:
         tareas = api.pendientes()
-        if tareas:
+        if tareas and getattr(api, "tiene_memoria", True):
             memoria.bajar(api, cfg.memoria_dir)
         for t in tareas:
             if not _tope_ok(api):
@@ -84,7 +94,7 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             else:
                 fallos.pop(t["id"], None)
                 hechas.append(t["titulo"][:40])
-        if tareas:
+        if tareas and getattr(api, "tiene_memoria", True):
             rep = memoria.subir(api, cfg.memoria_dir)
             log.info("memoria subida: %s", rep)
     except Exception as e:  # noqa: BLE001 - la corrida se cierra siempre
@@ -114,21 +124,42 @@ def _tope_ok(api: MemoAPI) -> bool:
 def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, corrida_id: str, usd_max: float) -> dict:
     out = {"tokens": 0, "cache": 0, "usd": 0.0, "error": None}
     cuestionario = None
-    if cfg.triaje_previo:
+    ps = proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir)
+    sol = proyectos.resolver(t["titulo"], ps)
+    if sol.proyecto is None and sol.error.startswith("proyecto desconocido") and _autoregistrar(cfg, t["titulo"], ps):
+        sol = proyectos.resolver(t["titulo"], ps)            # `[fime]` no estaba registrado: se encontro en GitHub
+    talla = proyectos.cargar_tallas(cfg.config_dir)[sol.talla]
+    explicita = sol.origen_talla != "defecto"        # sin proyecto ni talla se conserva el flujo de siempre
+    ev = {"tarea": t["titulo"][:80]}
+    if sol.proyecto:
+        v = sol.vista or sol.proyecto
+        eventos.emitir("proyecto", f"Project {sol.proyecto.id} ({v.repo}{', repo ' + v.alias if len(sol.proyecto.repos) > 1 else ''})", recurso=sol.proyecto.id, **ev)
+    elif sol.error:
+        eventos.emitir("error", sol.error, **ev)
+    eventos.emitir("talla", f"Size {sol.talla.upper()} ({ {'tarea': 'asked in the task', 'proyecto': 'project default', 'minimo': 'raised to the project minimum', 'defecto': 'default'}[sol.origen_talla] })", **ev)
+    if explicita:
+        usd_max = min(usd_max, talla.usd_max)
+    if sol.proyecto:                      # con proyecto: valorar -> preguntar | ejecutar -> validar -> PR borrador (flujo.py)
+        return {**out, **flujo.correr(cfg, api, pol, sistema, t, sol, corrida_id, usd_max)}
+    if cfg.triaje_previo and not (explicita and not talla.valorar):
         s = ejecutor_triaje(cfg, pol, sistema, t, min(pol.usd_triaje, usd_max))
         out["tokens"], out["cache"], out["usd"] = s.tokens, s.tokens_cache_lectura, s.usd
         if s.datos:
             cuestionario = s.datos
+            d = s.datos["choice"]["decision"]
+            eventos.emitir("valoracion", f"Assessment leans to '{d['opcion']}' (confidence {d['confianza']:.2f})", **ev)
         else:
             log.warning("triaje sin datos para %s: %s", t["id"], s.error)
     modo = "ejecutar" if t["estado"] == "aprobada" else "preparar"
-    s = ejecutor_trabajo(cfg, pol, sistema, t, cuestionario, modo, max(0.05, usd_max - out["usd"]))
+    s = ejecutor_trabajo(cfg, pol, sistema, t, cuestionario, modo, max(0.05, usd_max - out["usd"]), sol)
     out["tokens"] += s.tokens
     out["cache"] += s.tokens_cache_lectura
     out["usd"] += s.usd
     if not s.datos:
         out["error"] = s.error or "sin resultado"
+        eventos.emitir("error", out["error"], **ev)
         return out
+    eventos.emitir("resultado", f"{s.datos.get('estado', '?')}: {str(s.datos.get('mensaje', ''))[:200]}", **ev)
     cuerpo = {**s.datos, "corrida_id": corrida_id}
     if cuestionario:
         cuerpo["cuestionario"] = cuestionario
@@ -139,16 +170,80 @@ def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, c
     return out
 
 
+def _autoregistrar(cfg: Config, titulo: str, ps: dict) -> bool:
+    """`[nombre]` no es un proyecto: busca en GitHub tus repos `nombre` y `nombre-*` y los registra como un proyecto. Se anota en `ps`
+    siempre (la tarea sigue ya) y se guarda para las proximas, por el archivo o, si `/ajustes` es de solo lectura, por la API de ajustes."""
+    m = proyectos._ETIQUETA.match(titulo)
+    pid = m.group(1).lower() if m else ""
+    if not proyectos.ID.fullmatch(pid):
+        return False
+    tk = (secretos.leer(cfg.ajustes_dir).get("github") or {}).get("token") or os.environ.get("GITHUB_TOKEN", "")
+    if not tk or secretos.es_ejemplo(tk):
+        return False
+    try:
+        cuerpo = github.descubrir_proyecto(pid, tk)
+        if not cuerpo:
+            return False
+        ps[pid] = proyectos.validar(pid, {**cuerpo, "talla": "xs"})
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("no pude descubrir el proyecto %s en GitHub: %s", pid, e)
+        return False
+    try:
+        proyectos.guardar(cfg.config_dir, cfg.ajustes_dir, pid, {**cuerpo, "talla": "xs"})
+        guardado = True
+    except OSError:                                           # el contenedor del agente monta /ajustes de solo lectura
+        try:
+            r = httpx.put(f"{os.environ.get('AJUSTES_URL', 'http://ajustes:8000')}/projects/{pid}", json={**cuerpo, "talla": "xs"},
+                          headers={"X-Requested-With": "memo-agente"}, timeout=10)
+            guardado = r.status_code == 200
+        except httpx.HTTPError:
+            guardado = False
+    eventos.emitir("proyecto", f"Registered project {pid} from GitHub: {', '.join(r['repo'] for r in cuerpo['repos'])}"
+                   + ("" if guardado else " (not saved: add it in Projects)"), recurso=pid, tarea=titulo[:80])
+    return True
+
+
 # Se separan para poder sustituirlos en pruebas sin tocar `correr`.
 def ejecutor_triaje(cfg, pol, sistema, t, usd_max) -> Salida:
     return ejecutar(cfg, pol, prompt_triaje(t), esquema=ESQUEMA_TRIAJE, sistema=sistema, modo="preparar",
                     con_herramientas=False, cwd=cfg.espacio_dir / "triaje", usd_max=usd_max, timeout=180)
 
 
-def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max) -> Salida:
-    return ejecutar(cfg, pol, prompt_trabajo(t, triaje), esquema=ESQUEMA_RESULTADO, sistema=sistema, modo=modo,
-                    con_herramientas=True, cwd=cfg.espacio_dir / t["id"], usd_max=usd_max,
-                    timeout=pol.segundos_por_tarea)
+def _token(cfg: Config, p) -> str:
+    return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
+
+
+def preparar_checkout(cfg: Config, t: dict, sol) -> "Path | None":
+    """Con proyecto: clon compartido + worktree propio de esta tarea en una rama `claude/...` (el agente nunca toca el clon)."""
+    p = sol.vista or sol.proyecto                         # el proyecto reducido al repo elegido (`[proyecto][repo]`)
+    repos.asegurar_clon(cfg.repos_dir, p, _token(cfg, p))
+    rama = "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
+    carpeta = "repo" if not p.carpeta or p.carpeta == p.id else f"repo-{p.alias}"
+    return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, reutilizar=True)
+
+
+def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max, sol=None) -> Salida:
+    cwd, env = cfg.espacio_dir / t["id"], None
+    ev = {"tarea": t["titulo"][:80]}
+    if sol and sol.proyecto:
+        tk = secretos.token_proyecto(cfg.ajustes_dir, sol.proyecto.id)
+        env = {"GITHUB_TOKEN": tk, "GH_TOKEN": tk} if tk else None        # el agente empuja con el token de SU proyecto
+        try:
+            cwd = preparar_checkout(cfg, t, sol)
+        except repos.ErrorGit as e:
+            return Salida(error=str(e))
+        rama = repos.git(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
+        eventos.emitir("rama", f"Worktree on branch {rama}", recurso=rama, **ev)
+    eventos.emitir("agente_inicia", f"Agent working in {'the project worktree' if sol and sol.proyecto else 'a scratch folder'}", recurso="agent-1", **ev)
+    salida = ejecutar(cfg, pol, prompt_trabajo(t, triaje, sol), esquema=ESQUEMA_RESULTADO, sistema=sistema, modo=modo,
+                      con_herramientas=True, cwd=cwd, usd_max=usd_max, timeout=pol.segundos_por_tarea, env_extra=env)
+    if sol and sol.proyecto:
+        try:
+            for f in repos.archivos_cambiados(cwd, sol.proyecto)[:30]:
+                eventos.emitir("archivo_modificado", f"Changed {f}", recurso=f, **ev)
+        except repos.ErrorGit:
+            pass
+    return salida
 
 
 def _avisar_fallo(api: MemoAPI, t: dict, corrida_id: str, error: str) -> None:

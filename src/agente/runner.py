@@ -13,12 +13,13 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import corrida, declaracion, entrada, guiones, jobs as J
+from . import corrida, declaracion, entrada, eventos, guiones, jobs as J
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import ejecutar
@@ -38,6 +39,7 @@ def ahora_iso() -> str:
 # ------------------------------------------------------------------ estado que lee la interfaz (solo metadatos)
 class Estado:
     def __init__(self, cfg: Config):
+        self._cerrojo = threading.RLock()
         self.ruta = cfg.workdir / "jobs-estado.json"
         try:
             self.datos = json.loads(self.ruta.read_text(encoding="utf-8"))
@@ -50,15 +52,16 @@ class Estado:
         return self.datos["jobs"].setdefault(clave, {"runs": []})
 
     def guardar(self) -> None:
-        self.datos["actualizado"] = ahora_iso()
-        self.datos["atendidos"] = self.datos["atendidos"][-200:]
-        try:
-            self.ruta.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.ruta.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.datos), encoding="utf-8")
-            os.replace(tmp, self.ruta)
-        except OSError as e:
-            log.warning("no pude escribir el estado de los jobs: %s", e)
+        with self._cerrojo:                      # varios hilos (seguimiento de eventos, agentes en paralelo) escriben el mismo archivo
+            self.datos["actualizado"] = ahora_iso()
+            self.datos["atendidos"] = self.datos["atendidos"][-200:]
+            try:
+                self.ruta.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.ruta.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.datos), encoding="utf-8")
+                os.replace(tmp, self.ruta)
+            except (OSError, TypeError, ValueError, RuntimeError) as e:   # RuntimeError: otro hilo toco el dict mientras se serializaba
+                log.warning("no pude escribir el estado de los jobs: %s", e)
 
     def ultimo_disparo(self, clave: str) -> datetime | None:
         try:
@@ -122,13 +125,23 @@ class Ctx:
     def __init__(self, cfg: Config, api: MemoAPI, pol: Politica, estado: Estado, todos: dict[str, J.Job], dormir=time.sleep):
         self.cfg, self.api, self.pol, self.estado, self.todos = cfg, api, pol, estado, todos
         self.disparador = "manual"
+        self.run: dict | None = None            # run en curso: ahi se copian los eventos de las tasks
 
 
 def _tarea_wheel(ctx: Ctx, t: J.Tarea, disparador: str) -> dict:
     punto = str(t.cfg.get("entry_point", "process_google_tasks"))
     if punto != "process_google_tasks":
         return {"estado": "Skipped", "error": f"Unknown entry_point '{punto}' (memo-agente only has process_google_tasks)."}
-    r = corrida.correr(ctx.cfg, ctx.api, ctx.pol, disparador)
+    ruta_ev = ctx.cfg.workdir / "eventos" / f"{(ctx.run or {}).get('id', 'sin-run')}-wheel.jsonl"
+    ruta_ev.unlink(missing_ok=True)
+    anterior = os.environ.get(eventos.VARIABLE)
+    os.environ[eventos.VARIABLE] = str(ruta_ev)
+    try:
+        with (eventos.Seguimiento(ruta_ev, ctx.run, ctx.estado.guardar) if ctx.run is not None else _nada()):
+            r = entrada.correr_fuentes(ctx.cfg, ctx.api, ctx.pol, disparador) if hasattr(ctx.api, "lista") else corrida.correr(ctx.cfg, ctx.api, ctx.pol, disparador)
+    finally:
+        os.environ.pop(eventos.VARIABLE, None) if anterior is None else os.environ.__setitem__(eventos.VARIABLE, anterior)
+        ruta_ev.unlink(missing_ok=True)
     est = {"ok": "Succeeded", "recortada": "Succeeded", "omitida": "Skipped"}.get(r["estado"], "Failed")
     err = r.get("motivo") if est == "Skipped" else "; ".join(r.get("errores", []))[:300] or None
     return {"estado": est, "usd": r.get("usd", 0.0), "tokens": r.get("tokens", 0), "error": err,
@@ -173,6 +186,11 @@ def _tarea_agente(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
     return {"estado": "Succeeded", "usd": s.usd, "tokens": s.tokens, "valores": {"output": str(s.datos.get("result", ""))}}
 
 
+class _nada:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
 def _tarea_script(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict) -> dict:
     cfg = ctx.cfg
     ruta = str(t.cfg.get("python_file", ""))
@@ -187,7 +205,14 @@ def _tarea_script(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
     args = [interpolar(str(a), params, valores) for a in (t.cfg.get("parameters") or [])]
     confianza = J.es_de_confianza(t)
     extra = {"AGENTE_JOB": job.clave, "AGENTE_TASK_KEY": t.key, "AGENTE_DISPARADOR": ctx.disparador} if confianza else None
-    r = guiones.ejecutar(script, args, cfg.espacio_dir / "jobs" / job.clave / t.key, t.timeout or (3600 if confianza else 600), extra, confianza=confianza)
+    ruta_ev = cfg.workdir / "eventos" / f"{(ctx.run or {}).get('id', 'sin-run')}-{t.key}.jsonl"
+    if confianza:
+        ruta_ev.parent.mkdir(parents=True, exist_ok=True)
+        ruta_ev.unlink(missing_ok=True)
+        extra[eventos.VARIABLE] = str(ruta_ev)
+    with (eventos.Seguimiento(ruta_ev, ctx.run, ctx.estado.guardar) if confianza and ctx.run is not None else _nada()):
+        r = guiones.ejecutar(script, args, cfg.espacio_dir / "jobs" / job.clave / t.key, t.timeout or (3600 if confianza else 600), extra, confianza=confianza)
+    ruta_ev.unlink(missing_ok=True)
     salida = {"estado": r["estado"], "error": r["error"], "valores": {"output": r["output"]}}
     res = entrada.leer_resultado(r["output"]) if confianza else None
     if res:                                                     # el pipeline de Google Tasks informa su costo y su estado
@@ -238,6 +263,7 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
     reg = ctx.estado.job(job.clave)
     reg["runs"] = ([run] + reg.get("runs", []))[:HISTORIAL]
     ctx.estado.guardar()
+    run_previo, ctx.run = ctx.run, run
     estados: dict[str, str] = {}
     valores: dict[str, dict] = {}
     usd, tokens, reintentar = 0.0, 0, False
@@ -283,6 +309,8 @@ def correr_job(ctx: Ctx, job: J.Job, disparador: str, parametros: dict | None = 
         log.exception("el job %s fallo", job.clave)
         run["error"] = str(e)[:300]
         estados["_"] = "Failed"
+    finally:
+        ctx.run = run_previo
     run["estado"] = "Failed" if any(_categoria(e) == "fail" for e in estados.values()) else "Succeeded"
     run.update(fin=ahora_iso(), usd=round(usd, 4), tokens=tokens)
     ctx.estado.guardar()

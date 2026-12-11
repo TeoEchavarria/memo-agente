@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import httpx
 
-
-class TopeAgotado(Exception):
-    """El servidor nego la corrida: tope por hora/dia alcanzado o agente pausado."""
+from .fuentes.base import TopeAgotado      # noqa: F401 - se reexporta: antes vivia aqui
 
 
 class MemoAPI:
+    """La fuente Memo: la API de Memo (Google Tasks, hilo, estados y topes viven en su servidor)."""
+    id = "memo"
+    tipo = "memo"
+    etiqueta = "Memo"
+    tiene_memoria = True
+
     def __init__(self, url: str, token: str = "", cliente: httpx.Client | None = None):
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.c = cliente or httpx.Client(base_url=url, headers=headers, timeout=60)
@@ -46,3 +50,14 @@ class MemoAPI:
 
     def memoria_guardar(self, ruta: str, contenido: str, version: int | None) -> dict:
         return self._req("PUT", f"/memoria/{ruta}", json={"contenido": contenido, "version": version})
+
+    # --- para la pantalla (Projects > Recent activity) y la tarjeta de conexion
+    def tareas(self, sincronizar: bool = False) -> dict:
+        return self._req("GET", "/tareas", params={"sincronizar": "true" if sincronizar else "false", "cerradas": 8})
+
+    def estado(self) -> dict:
+        try:
+            self.config()
+            return {"connected": True, "error": None}
+        except (httpx.HTTPError, TopeAgotado) as e:
+            return {"connected": False, "error": str(e)[:200]}

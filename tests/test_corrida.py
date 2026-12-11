@@ -33,7 +33,7 @@ def sustituir(monkeypatch, triaje=Salida(datos=TRIAJE, tokens=100, usd=0.05),
         vistos.append(("triaje", t["id"]))
         return triaje
 
-    def w(cfg, pol, sis, t, tri, modo, usd):
+    def w(cfg, pol, sis, t, tri, modo, usd, sol=None):
         vistos.append(("trabajo", t["id"], modo, tri))
         return trabajo
 
@@ -130,7 +130,7 @@ def test_la_corrida_siempre_se_cierra_aunque_algo_explote(cfg, monkeypatch):
 
 
 def test_memoria_se_sube_al_final(cfg, monkeypatch):
-    def trabajo_que_aprende(cfg_, pol, sis, t, tri, modo, usd):
+    def trabajo_que_aprende(cfg_, pol, sis, t, tri, modo, usd, sol=None):
         (cfg.memoria_dir / "aprendido.md").write_text("Teo prefiere respuestas cortas")
         return Salida(datos={"estado": "hecha", "mensaje": "ok", "avance": False})
 
@@ -139,3 +139,36 @@ def test_memoria_se_sube_al_final(cfg, monkeypatch):
     api = ApiFalsa(tareas=[tarea()], memoria={"prefs.md": "x"})
     corrida.correr(cfg, api, POL, "programada")
     assert api.mem["aprendido.md"]["contenido"] == "Teo prefiere respuestas cortas"
+
+
+def test_talla_xs_explicita_omite_el_triaje_y_lleva_el_proyecto(cfg, monkeypatch):
+    import json as _j
+    ajustes = cfg.workdir.parent / "aj"
+    ajustes.mkdir()
+    (ajustes / "proyectos.json").write_text(_j.dumps({"proyectos": [{"id": "web", "repo": "TeoEchavarria/web"}]}))
+    cfg = Config(memo_url="http://x", workdir=cfg.workdir, prompts_dir=cfg.prompts_dir, ajustes_dir=ajustes)
+    vistos = sustituir(monkeypatch)
+    llamado = {}
+    monkeypatch.setattr(corrida.flujo, "correr", lambda *a: llamado.update(talla=a[5].talla, proyecto=a[5].proyecto.id) or {"tokens": 0, "cache": 0, "usd": 0.0, "error": None})
+    api = ApiFalsa(tareas=[tarea("A", titulo="[web] #xs Cambiar footer")])
+    corrida.correr(cfg, api, POL, "programada")
+    assert vistos == [] and llamado == {"talla": "xs", "proyecto": "web"}      # con proyecto manda el flujo por etapas, no el triaje clasico
+    assert "PROYECTO: web" in corrida.prompt_trabajo(tarea("A"), None, corrida.proyectos.resolver(
+        "[web] #xs x", corrida.proyectos.cargar_proyectos(cfg.config_dir, ajustes)))
+
+
+def test_con_proyecto_el_agente_trabaja_en_un_worktree(cfg, monkeypatch, tmp_path):
+    import subprocess
+    from agente.proyectos import Proyecto, Solicitud
+    remoto = tmp_path / "r"
+    remoto.mkdir()
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+           "PATH": "/usr/bin:/bin:/opt/homebrew/bin", "HOME": str(tmp_path)}
+    for a in (["init", "-b", "main"], ["commit", "--allow-empty", "-m", "i"]):
+        subprocess.run(["git", *a], cwd=remoto, check=True, capture_output=True, env=env)
+    monkeypatch.setattr(corrida.repos, "asegurar_clon",
+                        lambda rd, pr, tk="": corrida.repos.git(["clone", str(remoto), str(rd / pr.id)]) and rd / pr.id)
+    visto = {}
+    monkeypatch.setattr(corrida, "ejecutar", lambda *a, **k: visto.update(cwd=k["cwd"]) or Salida(datos={"estado": "hecha", "mensaje": "ok", "avance": False}))
+    s = corrida.ejecutor_trabajo(cfg, POL, "S", tarea("T1"), None, "preparar", 1.0, Solicitud("x", Proyecto(id="r", repo="x/r"), "s", "tarea"))
+    assert s.datos and visto["cwd"] == cfg.espacio_dir / "T1" / "repo" and visto["cwd"].is_dir()
