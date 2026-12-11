@@ -1,0 +1,213 @@
+"""Logica comun de las fuentes tipo tablero (GitHub Projects, Azure DevOps): una columna/estado "listo" es la bandeja del agente.
+
+- Un item en el estado `listo` es una tarea nueva. El resultado se deja como COMENTARIO del item (con una marca para reconocerlo,
+  porque el token suele ser tuyo) y el item se mueve de estado: hecha -> `revision` (con el PR), pregunta o aprobacion -> `pregunta`,
+  ya estaba -> `hecho`. Un estado sin nombre en la configuracion simplemente no se mueve.
+- Tu respuesta es un comentario nuevo en el item, despues del ultimo del agente. Una aprobacion dudosa NUNCA aprueba: se vuelve a preguntar.
+- Un item movido a `hecho` por ti se cierra; movido de vuelta a `listo`, se reabre.
+Cada adaptador solo pone el transporte: `_items`, `_mover`, `_comentar`."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from .base import ErrorFuente, Fuente
+from .estados import ABIERTOS, CERRADOS, PARA_EL_AGENTE, RESULTADOS, decision_de, resumen_de
+from .local import Almacen, ahora
+
+log = logging.getLogger("agente.fuentes.tablero")
+MARCA = "<!-- memo-agente -->"
+ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
+
+
+class FuenteTablero(Fuente):
+    prefijo = "x-"
+    etiqueta = "Board"
+    marca = MARCA                      # texto que identifica los comentarios del agente (Azure DevOps borra los comentarios HTML: usa uno visible)
+
+    def __init__(self, cfg, spec: dict, local):
+        super().__init__(local)
+        self.cfg, self.spec = cfg, spec
+        self.id = str(spec.get("id") or self.tipo[:3])
+        self.estados = {**ESTADOS_DEFECTO, **{k: str(v) for k, v in (spec.get("estados") or {}).items() if k in ESTADOS_DEFECTO}}
+        self.almacen = Almacen(cfg.workdir, self.id)
+
+    # --- transporte (lo implementa cada adaptador)
+    def _items(self) -> list[dict]:
+        """[{key, titulo, cuerpo, estado, comentarios:[{id, autor, texto, creado}], repo, url, etiquetas}]"""
+        raise NotImplementedError
+
+    def _mover(self, tarea: dict, estado: str) -> None:
+        raise NotImplementedError
+
+    def _comentar(self, tarea: dict, texto: str) -> None:
+        raise NotImplementedError
+
+    def _comentarios(self, key: str) -> list[dict]:
+        return []
+
+    def _configurado(self) -> str | None:
+        """None si todo esta; si no, el motivo para mostrar en la tarjeta."""
+        return None
+
+    # --- comun
+    def _tid(self, key: str) -> str:
+        t = self.prefijo + str(key)
+        return t if len(t) <= 60 and all(c.isalnum() or c in "_-" for c in t) else self.prefijo + hashlib.sha1(str(key).encode()).hexdigest()[:20]
+
+    def _titulo(self, it: dict) -> str:
+        """Si el item no trae etiqueta de proyecto, se la pone: `[proyecto][repo]` si el repo esta registrado, o `[nombre-del-repo]`."""
+        titulo = (it.get("titulo") or "").strip()
+        if titulo.startswith("["):
+            return titulo
+        etiqueta = it.get("etiqueta") or self._etiqueta_de_repo(it.get("repo"))
+        return f"{etiqueta} {titulo}".strip()
+
+    def _etiqueta_de_repo(self, repo: str | None) -> str:
+        if not repo:
+            return f"[{self.spec['proyecto']}]" if self.spec.get("proyecto") else ""
+        from .. import proyectos
+        for p in proyectos.cargar_proyectos(self.cfg.config_dir, self.cfg.ajustes_dir).values():
+            r = next((x for x in p.repos if x.repo.lower() == repo.lower()), None)
+            if r:
+                return f"[{p.id}]" if r.alias == p.alias_principal else f"[{p.id}][{r.alias}]"
+        return f"[{repo.split('/')[-1].lower()}]"
+
+    def sincronizar(self) -> dict:
+        try:
+            items = self._items()
+        except ErrorFuente as e:
+            self.almacen.modificar(lambda d: d["meta"].update(error=str(e)[:300], error_en=ahora()))
+            raise
+        listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
+        nuevas, vistos = 0, set()
+        lectura = uuid.uuid4().hex[:10]                         # identifica ESTA lectura: lo que no aparece en ella no se trabaja, pero tampoco se borra
+        for it in items:
+            tid = self._tid(it["key"])
+            vistos.add(tid)
+            nombre = (it.get("estado") or "").strip().lower()
+            loc = self.almacen.get(tid)
+            titulo = self._titulo(it)
+            if loc is None:
+                if nombre == listo:
+                    self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
+                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, visto=lectura)
+                    nuevas += 1
+                continue
+            cambios: dict = {}
+            previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
+            if nombre != previo:
+                cambios["estado_tablero"] = nombre
+            if nombre == hecho and loc["estado"] not in CERRADOS:
+                cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
+            elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
+                cambios["estado"] = "nueva"                         # lo moviste de vuelta a listo: el agente la retoma (si nunca salio de listo, no)
+            if titulo != loc.get("titulo"):
+                cambios["titulo"] = titulo
+            if cambios:
+                self.almacen.poner(tid, **cambios)
+            if loc["estado"] in ("espera_usuario", "necesita_ok"):
+                self._leer_respuesta(self.almacen.get(tid), it)
+        self.almacen.marcar([i for i in vistos if self.almacen.get(i)], visto=lectura)
+        # Un item que ya no sale (mas de 200 resultados, un WIQL que solo trae algunos estados, movido de proyecto) NO se borra: su pregunta y su
+        # hilo siguen ahi por si vuelve. Solo se limpian las ya cerradas y viejas.
+        corte = (datetime.now(timezone.utc) - timedelta(days=90)).replace(tzinfo=None).isoformat(timespec="seconds")
+        viejas = [k for k, t in self.almacen.tareas().items() if k.startswith(self.prefijo) and k not in vistos and t.get("estado") in CERRADOS
+                  and t.get("actualizado", "") < corte]
+        if viejas:
+            self.almacen.quitar(viejas)
+        self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura))
+        return {"nuevas": nuevas, "descartadas": len(viejas)}
+
+    def _leer_respuesta(self, t: dict, it: dict) -> None:
+        coments = it.get("comentarios")
+        if coments is None:                                         # algunos tableros solo dan los comentarios bajo demanda
+            coments = self._comentarios(it["key"])
+        coments = sorted(coments, key=lambda c: c.get("creado", ""))
+        ult = max((i for i, c in enumerate(coments) if self.marca in (c.get("texto") or "")), default=-1)
+        mios = [c["texto"].strip() for c in coments[ult + 1:] if self.marca not in (c.get("texto") or "") and c.get("texto", "").strip()]
+        if not mios:
+            return
+        texto = "\n\n".join(mios)
+        if t["estado"] == "necesita_ok":
+            dec = decision_de(mios[0])
+            if dec is None:
+                self._comentar(t, f"{self.marca}\nI did not understand that. Reply SI or NO.")
+                return
+            self.almacen.mensaje(t["id"], "usuario", ("Aprobado." if dec else "Rechazado.") + (f" {texto}" if len(texto.split()) > 1 else ""))
+            self.almacen.poner(t["id"], estado="aprobada" if dec else "rechazada")
+        else:
+            self.almacen.mensaje(t["id"], "usuario", texto)
+            self.almacen.poner(t["id"], estado="respondida")
+
+    def pendientes(self) -> list[dict]:
+        self.sincronizar()
+        lectura = self.almacen.meta().get("lectura")
+        out = []
+        for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
+            if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
+                out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
+                            "intentos": t.get("intentos", 0), "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
+        return out
+
+    def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
+        estado = cuerpo.get("estado")
+        t = self.almacen.get(tarea_id)
+        if t is None:
+            raise ErrorFuente(f"unknown task {tarea_id}")
+        if estado not in RESULTADOS:
+            raise ValueError(f"invalid result state: {estado}")
+        if estado == "necesita_ok" and not cuerpo.get("accion"):
+            raise ValueError("necesita_ok needs an `accion`")
+        mensaje = str(cuerpo.get("mensaje", ""))[:5500]
+        self.almacen.mensaje(tarea_id, "agente", mensaje, corrida_id=cuerpo.get("corrida_id"), avance=bool(cuerpo.get("avance")), accion=cuerpo.get("accion"))
+        self.almacen.poner(tarea_id, estado=estado, resumen=resumen_de(mensaje), intentos=int(t.get("intentos", 0)) + 1, ultima_corrida=ahora(),
+                           accion=cuerpo.get("accion") if estado == "necesita_ok" else None)
+        t = self.almacen.get(tarea_id)
+        extra = "\n\nReply SI or NO in a comment." if estado == "necesita_ok" else ("\n\nAnswer in a comment." if estado == "espera_usuario" else "")
+        destino = {"hecha": "revision", "ya_esta": "hecho", "espera_usuario": "pregunta", "necesita_ok": "pregunta"}[estado]
+        try:
+            self._comentar(t, f"{self.marca}\n**[{estado}]** {mensaje}{extra}")
+            nuevo = self.estados.get(destino)
+            if nuevo:
+                self._mover(t, nuevo)
+            self.almacen.poner(tarea_id, estado_tablero=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
+        except ErrorFuente as e:                                # el resultado ya quedo guardado; el tablero se reintenta en la proxima vuelta
+            log.warning("no pude escribir en %s: %s", self.id, e)
+        return {"estado": estado}
+
+    def tareas(self, sincronizar: bool = False) -> dict:
+        if sincronizar:
+            try:
+                self.sincronizar()
+            except OSError:                                     # la interfaz monta /work de solo lectura: se lee el tablero en vivo
+                return {"items": self._vista_en_vivo()}
+        ts = list(self.almacen.tareas().values())
+        abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS), key=lambda x: x.get("creado", ""))
+        cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
+        return {"items": [self._fila(t) for t in abiertas + cerradas]}
+
+    @staticmethod
+    def _fila(t: dict) -> dict:
+        return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
+                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", "")}
+
+    def _vista_en_vivo(self) -> list[dict]:
+        locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
+        out = []
+        for it in self._items():
+            tid = self._tid(it["key"])
+            loc = locales.get(tid)
+            if loc:
+                out.append(self._fila(loc))
+            elif (it.get("estado") or "").strip().lower() == listo:
+                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": ""})
+        return out
+
+    def estado(self) -> dict:
+        motivo = self._configurado()
+        if motivo:
+            return {"connected": False, "error": motivo}
+        return {"connected": True, "error": self.almacen.meta().get("error"), "synced": self.almacen.meta().get("sincronizado")}

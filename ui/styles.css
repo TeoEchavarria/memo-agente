@@ -394,3 +394,17 @@ dialog.modal footer { display: flex; gap: 8px; padding: 12px 18px; border-top: 1
 .name-cell svg { width: 16px; height: 16px; flex: none; color: var(--muted); }
 .name-cell .icon-box svg { width: 18px; height: 18px; }
 a.name-cell { color: var(--link); }
+
+/* run timeline */
+.timeline { list-style: none; margin: 0; padding: 4px 16px; }
+.timeline .tl { display: flex; gap: 10px; align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line-soft); }
+.timeline .tl:last-child { border-bottom: 0; }
+.timeline .tl-t { min-width: 56px; color: var(--muted); font-size: 12px; }
+.timeline .tl-x { white-space: normal; overflow-wrap: anywhere; }
+.timeline .tl.bad .tl-x { color: var(--bad); }
+.detail .kv .chip { white-space: normal; overflow-wrap: anywhere; }
+.detail.threads { grid-template-columns: minmax(260px, 1fr) minmax(0, 1.5fr); }
+.timeline.thread .tl-x { font-size: 13px; }
+@media (max-width: 800px) { .detail.threads { grid-template-columns: 1fr; } }
+.repo-row { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px 12px; margin: 0 0 12px; }
+.repo-row legend { padding: 0 6px; color: var(--muted); font-size: 12px; }

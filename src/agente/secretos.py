@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ARCHIVO = "conexiones.json"
-IDS = ("memo", "github", "claude")
+IDS = ("memo", "github", "claude", "google", "ghprojects", "azure")
 
 # (conexion, campo) -> variable de entorno del agente
 ENTORNO = {
@@ -19,7 +19,15 @@ ENTORNO = {
     ("memo", "token"): "MEMO_TOKEN",
     ("github", "token"): "GITHUB_TOKEN",
     ("claude", "token"): "CLAUDE_CODE_OAUTH_TOKEN",
+    ("google", "client_id"): "GOOGLE_CLIENT_ID",
+    ("google", "client_secret"): "GOOGLE_CLIENT_SECRET",
+    ("google", "refresh_token"): "GOOGLE_REFRESH_TOKEN",
+    ("ghprojects", "token"): "GITHUB_PROJECTS_TOKEN",
+    ("azure", "token"): "AZURE_DEVOPS_TOKEN",
 }
+# Lo que NO debe verse desde `claude -p` ni desde los comandos de validacion (un texto malicioso en una tarea podria pedir `printenv`).
+# El agente solo necesita su propia sesion de Claude y el token de GitHub de SU proyecto.
+PRIVADAS = tuple(sorted({v for v in ENTORNO.values() if v not in ("GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")}))
 # valores de ejemplo de ejemplo.env: cuentan como "no puesto"
 _EJEMPLOS = ("tu-api.example.com", "pega-aqui")
 _TOKEN = re.compile(r"[\x21-\x7e]{8,4096}")
@@ -86,14 +94,33 @@ def validar(id_: str, datos: dict, actual: dict | None = None) -> dict:
         elif (actual or {}).get("token"):
             out["token"] = actual["token"]                     # vacio al editar = conservar
         return out
-    if id_ in ("github", "claude"):
+    if id_ in ("github", "claude", "ghprojects", "azure"):
         return {"token": _token(datos.get("token"))}
+    if id_ == "google":                                         # el ID y el secreto del cliente OAuth; el refresh_token lo pone el login
+        out = {"client_id": _token(datos.get("client_id")), "client_secret": _token(datos.get("client_secret"))}
+        for k in ("refresh_token", "email"):
+            if (actual or {}).get(k):
+                out[k] = actual[k]                              # editar el cliente no desconecta la cuenta
+        return out
 
 
 def guardar(d: Path, id_: str, datos: dict) -> None:
     todo = leer(d)
     valor = validar(id_, datos, todo.get(id_))
     todo[id_] = valor
+    _escribir(d / ARCHIVO, json.dumps(todo))
+
+
+def guardar_login_google(d: Path, refresh_token: str, email: str = "") -> None:
+    """Lo escribe el servidor de ajustes al terminar el login de Google; nunca se devuelve por la API."""
+    todo = leer(d)
+    g = dict(todo.get("google") or {})
+    if not (g.get("client_id") and g.get("client_secret")):
+        raise ValueError("Save the Google client ID and secret first.")
+    g["refresh_token"] = _token(refresh_token)
+    if email:
+        g["email"] = email[:200]
+    todo["google"] = g
     _escribir(d / ARCHIVO, json.dumps(todo))
 
 
@@ -116,3 +143,28 @@ def aplicar(env: dict, d: Path) -> dict:
         if isinstance(v, str) and v:
             env[var] = v
     return env
+
+
+# ------------------------------------------------------------------ token de GitHub por proyecto
+_PID = re.compile(r"[a-z][a-z0-9_-]{0,40}")
+
+
+def token_proyecto(d: Path, pid: str) -> str:
+    """Token propio del proyecto; si no tiene, vacio (el llamador cae al `GITHUB_TOKEN` global)."""
+    v = (leer(d).get("proyectos") or {}).get(pid) or {}
+    t = v.get("token") if isinstance(v, dict) else ""
+    return t if isinstance(t, str) else ""
+
+
+def guardar_token_proyecto(d: Path, pid: str, token) -> None:
+    if not _PID.fullmatch(pid):
+        raise ValueError("Unknown project.")
+    todo = leer(d)
+    todo.setdefault("proyectos", {})[pid] = {"token": _token(token)}
+    _escribir(d / ARCHIVO, json.dumps(todo))
+
+
+def borrar_token_proyecto(d: Path, pid: str) -> None:
+    todo = leer(d)
+    if (todo.get("proyectos") or {}).pop(pid, None) is not None:
+        _escribir(d / ARCHIVO, json.dumps(todo))

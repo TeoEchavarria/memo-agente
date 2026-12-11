@@ -112,6 +112,26 @@ def csv_tareas(rnd: random.Random) -> str:
     return "\n".join(lineas) + "\n"
 
 
+def eventos_demo(inicio: datetime, seg: float, tarea: str, fallo: bool, rnd: random.Random) -> dict:
+    """Linea de tiempo de ejemplo: lo importante de un run con proyecto (sin cada llamada a una herramienta)."""
+    iso = lambda s: (inicio + timedelta(seconds=s)).isoformat(timespec="seconds")  # noqa: E731
+    archivos = rnd.sample(["src/app.py", "src/ui/footer.html", "README.md", "tests/test_footer.py", "docs/changelog.md"], rnd.randint(1, 3))
+    rama = f"claude/{inicio:%m%d}-{rnd.randint(100, 999)}"
+    t = lambda tipo, texto, f, **k: {"t": iso(f), "tipo": tipo, "texto": texto, "tarea": tarea[:80], **k}  # noqa: E731
+    ev = [t("proyecto", "Project example (example/app)", 1, recurso="example"), t("talla", "Size S (asked in the task)", 1),
+          t("valoracion", "Assessment leans to 'hacer' (confidence 0.82)", 8), t("rama", f"Worktree on branch {rama}", 10, recurso=rama),
+          t("agente_inicia", "Agent working in the project worktree", 11, recurso="agent-1")]
+    if fallo:
+        ev.append(t("error", "claude excedio 900s", seg))
+    else:
+        ev += [t("archivo_modificado", f"Changed {a}", seg - 6, recurso=a) for a in archivos]
+        pr = f"https://github.com/example/app/pull/{rnd.randint(10, 99)}"
+        ev += [t("validacion", "Checks passed: changes: ok; forbidden files: ok; secrets scan: ok; diff size: ok; pytest -q: ok", seg - 4),
+               t("pr", f"Draft pull request opened: {pr}", seg - 2, recurso=pr), t("resultado", "hecha: change ready for review", seg)]
+    rec = {"archivos": [] if fallo else archivos, "ramas": [rama], "prs": [] if fallo else [pr], "ambientes": [], "agentes": ["agent-1"], "proyectos": ["example"]}
+    return {"eventos": ev, "recursos": rec}
+
+
 def historial(rnd: random.Random, ahora: datetime) -> dict:
     iso = lambda t: t.isoformat(timespec="seconds")  # noqa: E731
     jobs: dict[str, list] = {"memo_agent": [], "daily_report": []}
@@ -121,10 +141,11 @@ def historial(rnd: random.Random, ahora: datetime) -> dict:
             if inicio > ahora or rnd.random() < 0.2:
                 continue
             fallo = rnd.random() < 0.1
+            tarea = TAREAS[rnd.randrange(len(TAREAS))]
             seg, usd, tokens = rnd.uniform(20, 140), rnd.uniform(0.2, 1.4), rnd.randint(6000, 24000)
             fin = inicio + timedelta(seconds=seg)
             jobs["memo_agent"].append({"id": f"demo{dia:02d}{franja}", "inicio": iso(inicio), "fin": iso(fin), "estado": "Failed" if fallo else "Succeeded", "disparador": "programada",
-                                       "usd": round(usd, 4), "tokens": tokens, "parametros": {}, "tareas": [{"key": "process_google_tasks", "tipo": "spark_python_task", "estado": "Failed" if fallo else "Succeeded",
+                                       "usd": round(usd, 4), "tokens": tokens, "parametros": {}, **eventos_demo(inicio, seg, tarea, fallo, rnd), "tareas": [{"key": "process_google_tasks", "tipo": "spark_python_task", "estado": "Failed" if fallo else "Succeeded",
                                        "inicio": iso(inicio), "fin": iso(fin), "usd": round(usd, 4), "tokens": tokens, "error": "claude excedio 900s" if fallo else None,
                                        "salida": "" if fallo else f"{rnd.randint(1, 4)} task(s) worked"}]})
         inicio = (ahora - timedelta(days=dia)).replace(hour=7, minute=0, second=0, microsecond=0)

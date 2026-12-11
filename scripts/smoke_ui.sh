@@ -20,6 +20,15 @@ espera GET  /api/settings/connections           200
 espera GET  /api/settings/jobs                  200
 espera GET  /api/settings/skills                200
 espera GET  /api/settings/mcp                   200
+espera GET  /api/settings/projects              200
+espera PUT  /api/settings/projects/web          403   # sin la cabecera X-Requested-With
+espera DELETE /api/settings/projects/web        403
+espera GET  /api/settings/projects/web/threads  200
+espera GET  /api/settings/projects/activity     200
+espera GET  /api/settings/sources               200
+espera PUT  /api/settings/sources/google        403   # sin la cabecera X-Requested-With
+espera DELETE /api/settings/sources/google      403
+espera GET  /api/settings/google/login          400   # sin client ID y secreto
 espera PUT  /api/settings/connections/github    403   # sin la cabecera X-Requested-With
 espera DELETE /api/settings/jobs/memo_agent     403
 espera POST /api/settings/jobs/memo_agent/run   403

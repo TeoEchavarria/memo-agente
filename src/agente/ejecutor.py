@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import secretos
 from .config import Config, Politica
 
 
@@ -23,6 +24,9 @@ class Salida:
     sesion: str = ""
 
 
+SOLO_LECTURA = {"engram"}       # estos servidores nunca se abren completos: la escritura es solo del agente de memoria
+
+
 def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str, servidores: dict | None = None) -> list[str]:
     """Lista BLANCA de herramientas. En `preparar` los servidores MCP solo exponen sus herramientas de
     lectura (y borradores); en `ejecutar` (accion ya aprobada por ti) se abre el servidor completo."""
@@ -30,10 +34,11 @@ def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str, servidor
     if mcp is None:
         return permitidas
     servidores = pol.servidores_mcp if servidores is None else servidores
-    if modo == "ejecutar":
-        permitidas += [f"mcp__{srv}" for srv in servidores]
-    else:
-        permitidas += [f"mcp__{srv}__{t}" for srv, ts in servidores.items() for t in ts]
+    for srv, ts in servidores.items():
+        if modo == "ejecutar" and srv not in SOLO_LECTURA:
+            permitidas.append(f"mcp__{srv}")
+        else:
+            permitidas += [f"mcp__{srv}__{t}" for t in ts]
     return permitidas
 
 
@@ -108,11 +113,12 @@ def correr_en_grupo(cmd, *, input=None, capture_output=True, text=True, cwd=None
 def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema: str, modo: str,
              con_herramientas: bool, cwd: Path, usd_max: float, timeout: int,
              correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo,
-             skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None) -> Salida:
+             skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None,
+             env_extra: dict | None = None) -> Salida:
     cwd.mkdir(parents=True, exist_ok=True)
     cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo, con_herramientas=con_herramientas,
                             sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea)
-    env = {**os.environ, "CLAUDE_CODE_DISABLE_AUTOUPDATE": "1"}
+    env = {**{k: v for k, v in os.environ.items() if k not in secretos.PRIVADAS}, "CLAUDE_CODE_DISABLE_AUTOUPDATE": "1", **(env_extra or {})}
     try:
         p = correr(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:

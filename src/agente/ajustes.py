@@ -12,14 +12,20 @@ import json
 import logging
 import os
 import re
+import secrets
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import catalogo as CT, consulta, declaracion, secretos
+import httpx
+
+from . import catalogo as CT, consulta, declaracion, proyectos, secretos
 from . import jobs as J
+from . import github
+from .hilos import Hilos
 
 log = logging.getLogger("ajustes")
 MAX_CUERPO = 96 * 1024
@@ -34,7 +40,7 @@ class Falta(Exception):
 
 def hosts_permitidos(env: dict) -> set[str]:
     extra = {h.strip().lower() for h in env.get("UI_HOSTS", "").split(",") if h.strip()}
-    return {"localhost", "127.0.0.1", "[::1]"} | extra
+    return {"localhost", "127.0.0.1", "[::1]", "ajustes"} | extra      # `ajustes` = el nombre interno del servicio: lo llama el agente (Docker)
 
 
 def solo_lectura(env: dict) -> bool:
@@ -63,7 +69,104 @@ def estado_conexiones(d: Path, env: dict) -> dict:
                      "token": origen("memo", "token", "MEMO_TOKEN")},
             "github": {"token": origen("github", "token", "GITHUB_TOKEN")},
             "claude": {"token": origen("claude", "token", "CLAUDE_CODE_OAUTH_TOKEN")},
+            "google": {"client": "ui" if (g.get("google") or {}).get("client_id") and (g.get("google") or {}).get("client_secret") else None,
+                       "connected": bool((g.get("google") or {}).get("refresh_token")), "email": (g.get("google") or {}).get("email") or None},
+            "ghprojects": {"token": origen("ghprojects", "token", "GITHUB_PROJECTS_TOKEN")},
+            "azure": {"token": origen("azure", "token", "AZURE_DEVOPS_TOKEN")},
             "read_only": solo_lectura(env)}
+
+
+# ------------------------------------------------------------------ proyectos
+def lista_proyectos(d: Path, semillas: Path) -> dict:
+    ps = proyectos.cargar_proyectos(semillas, d)
+    tallas = proyectos.cargar_tallas(semillas)
+    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id))} for p in ps.values()],
+            "sizes": [{"key": k, "description": t.descripcion, "agents": t.agentes, "assess": t.valorar,
+                       "reviewer": t.revisor, "max_usd": t.usd_max} for k, t in tallas.items()]}
+
+
+_OAUTH: dict = {}                      # state del login de Google -> vence (memoria: el login dura segundos)
+ESTADOS_TAREA = {"nueva": "New", "respondida": "Answered", "espera_usuario": "Waiting for you", "necesita_ok": "Needs approval",
+                 "aprobada": "Approved", "rechazada": "Rejected", "hecha": "Done", "ya_esta": "Already done"}
+
+
+def _cfg_fuentes(d: Path, env: dict, semillas: Path):
+    from .config import Config
+    url, token = memo_efectivo(d, env)
+    return Config(memo_url=url, memo_token=token, workdir=Path(env.get("WORKDIR", "/work")), config_dir=semillas, ajustes_dir=d)
+
+
+def _estado_fuente(f, sincronizar: bool) -> tuple[dict, list]:
+    """Lee las tareas de una fuente. Nunca lanza: un fallo se devuelve como `error` de esa fuente."""
+    info = {"id": f.id, "type": f.tipo, "label": f.etiqueta or f.tipo, "connected": True, "synced": False, "error": None}
+    try:
+        items = f.tareas(sincronizar).get("items", [])
+        info["synced"] = sincronizar
+        return info, items
+    except httpx.HTTPStatusError as e:
+        try:
+            detalle = str(e.response.json().get("detail", ""))[:200]
+        except ValueError:
+            detalle = ""
+        info["error"] = f"{f.etiqueta or f.tipo} answered {e.response.status_code}" + (f": {detalle}" if detalle else "")
+    except (httpx.HTTPError, OSError):
+        info["error"] = f"Could not reach {f.etiqueta or f.tipo}."
+    except Exception as e:  # noqa: BLE001 - ErrorFuente, TopeAgotado, etc.: se muestran, no tumban la pantalla
+        info["error"] = str(e)[:240]
+    return info, []
+
+
+def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> dict:
+    """Lo que el agente esta leyendo de TODAS las fuentes de tareas (Google Tasks, GitHub Projects, Azure DevOps, Memo), los reintentos y los
+    ultimos runs. Solo lectura: `sincronizar` le pide a cada fuente que lea su origen ahora; sin eso devuelve lo ultimo que ya tenia."""
+    from . import fuentes as F
+    work = Path(env.get("WORKDIR", "/work"))
+    out = {"read_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "memo": {"connected": False, "synced": False, "error": None}, "sources": [],
+           "tasks": [], "runs": [], "last_trigger": None, "max_failures": 2}
+    fallos: dict = {}
+    try:
+        est = json.loads((work / "estado.json").read_text(encoding="utf-8"))
+        fallos, out["last_trigger"] = est.get("fallos", {}), est.get("ultimo_disparo")
+    except (OSError, ValueError):
+        pass
+    ps = proyectos.cargar_proyectos(semillas, d)
+    for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
+        info, items = _estado_fuente(f, sincronizar)
+        out["sources"].append(info)
+        if f.tipo == "memo":
+            out["memo"] = {"connected": True, "synced": info["synced"], "error": info["error"]}
+        for t in items:
+            sol = proyectos.resolver(str(t.get("titulo", "")), ps)
+            out["tasks"].append({"id": t.get("id"), "source": f.id, "title": sol.titulo[:140], "project": sol.proyecto.id if sol.proyecto else None,
+                                 "repo": sol.vista.alias if sol.vista else None, "unknown_project": sol.error or None, "size": sol.talla if sol.proyecto else None,
+                                 "state": t.get("estado"), "state_label": ESTADOS_TAREA.get(t.get("estado"), str(t.get("estado"))),
+                                 "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
+                                 "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300]})
+    try:
+        runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
+    except (OSError, ValueError):
+        runs = []
+    for r in runs[:8]:
+        out["runs"].append({"id": r.get("id"), "start": r.get("inicio"), "state": r.get("estado"), "trigger": r.get("disparador"),
+                            "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
+                            "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
+    return out
+
+
+def lista_fuentes(d: Path, env: dict, semillas: Path) -> dict:
+    """Las fuentes configuradas con su estado de conexion (sin leer sus tareas) y los tipos disponibles."""
+    from . import fuentes as F
+    cfg = _cfg_fuentes(d, env, semillas)
+    out = []
+    for spec in F.leer_config(d) or ([{"id": "memo", "tipo": "memo"}] if cfg.memo_url else []):
+        f = F.construir(spec, cfg, F.Local(cfg.workdir, d))
+        try:
+            est = f.estado() if f else {"connected": False, "error": "Invalid source."}
+        except Exception as e:  # noqa: BLE001
+            est = {"connected": False, "error": str(e)[:200]}
+        out.append({"id": spec.get("id"), "type": spec.get("tipo"), "label": getattr(f, "etiqueta", "") or spec.get("tipo"),
+                    "config": {k: v for k, v in spec.items() if k not in ("id", "tipo")}, **{k: est.get(k) for k in ("connected", "error", "email", "synced")}})
+    return {"sources": out, "types": list(F.TIPOS), "explicit": bool(F.leer_config(d))}
 
 
 # ------------------------------------------------------------------ jobs
@@ -395,6 +498,61 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     secretos.borrar(d, cid)
                     log.info("connection %s removed", cid)
                     return 200, estado_conexiones(d, env)
+            if ruta == "/sources" and metodo == "GET":
+                return 200, lista_fuentes(d, env, semillas)
+            m = re.fullmatch(r"/sources/([a-z][a-z0-9]{0,14})", ruta)
+            if m and metodo in ("PUT", "DELETE"):
+                from . import fuentes as F
+                implicito = bool(memo_efectivo(d, env)[0])
+                if metodo == "PUT":
+                    F.guardar_spec(d, F.validar_spec(m.group(1), self._cuerpo()), implicito)
+                    log.info("source %s saved", m.group(1))
+                else:
+                    try:
+                        F.borrar_spec(d, m.group(1), implicito)
+                    except KeyError:
+                        raise Falta("Source not found.") from None
+                    log.info("source %s removed", m.group(1))
+                return 200, lista_fuentes(d, env, semillas)
+            if ruta == "/google/login" and metodo == "GET":
+                return self._google_login()
+            if ruta == "/google/callback" and metodo == "GET":
+                return self._google_callback()
+            if ruta == "/projects/activity" and metodo == "GET":
+                return 200, actividad(d, env, semillas, parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
+            if ruta == "/github/repos" and metodo == "GET":
+                tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
+                if not tk or secretos.es_ejemplo(tk):
+                    return 200, {"connected": False, "repos": []}
+                try:
+                    return 200, {"connected": True, "repos": github.listar(tk, parse_qs(urlsplit(self.path).query).get("q", [""])[0])}
+                except httpx.HTTPError:
+                    return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
+            if ruta == "/projects" and metodo == "GET":
+                return 200, lista_proyectos(d, semillas)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/threads(?:/([A-Za-z0-9_-]{1,64}))?", ruta)
+            if m and metodo == "GET":
+                hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
+                if m.group(2):
+                    return 200, {"id": m.group(2), "messages": hilos.leer(m.group(1), m.group(2), 200)}
+                return 200, {"threads": hilos.listar(m.group(1))}
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
+            if m and metodo == "PUT":
+                c = self._cuerpo()
+                proyectos.guardar(semillas, d, m.group(1), c)
+                tk = c.get("token")
+                if isinstance(tk, str) and tk.strip():
+                    secretos.guardar_token_proyecto(d, m.group(1), tk)
+                log.info("project %s saved", m.group(1))
+                return 200, lista_proyectos(d, semillas)
+            if m and metodo == "DELETE":
+                try:
+                    proyectos.borrar(semillas, d, m.group(1))
+                except KeyError:
+                    raise Falta("Project not found.") from None
+                secretos.borrar_token_proyecto(d, m.group(1))
+                log.info("project %s deleted", m.group(1))
+                return 200, lista_proyectos(d, semillas)
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}
@@ -577,6 +735,49 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             self.end_headers()
             self.wfile.write(datos)
             return None, None
+
+        def _redirigir(self, destino: str):
+            self.send_response(302)
+            self.send_header("Location", destino)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return None, None
+
+        def _redirect_uri(self) -> str:
+            return f"http://{self.headers.get('Host', 'localhost:8080')}/api/settings/google/callback"
+
+        def _google_login(self):
+            if solo_lectura(env):
+                return 403, {"detail": "The workspace is in read-only mode."}
+            from .fuentes.google_tasks import GoogleAuth
+            auth = GoogleAuth(d, Path(env.get("WORKDIR", "/work")))
+            if not auth.configurado():
+                return 400, {"detail": "Save the Google client ID and secret in Connections first."}
+            estado = secrets.token_urlsafe(24)
+            _OAUTH[estado] = time.time() + 600
+            for k in [k for k, v in _OAUTH.items() if v < time.time()]:
+                _OAUTH.pop(k, None)
+            return self._redirigir(auth.url_login(self._redirect_uri(), estado))
+
+        def _google_callback(self):
+            if solo_lectura(env):                                # el callback guarda el login: no debe saltarse el modo solo lectura
+                return 403, {"detail": "The workspace is in read-only mode."}
+            from .fuentes.base import ErrorFuente
+            from .fuentes.google_tasks import GoogleAuth
+            code, estado, error = self._qs("code", "state", "error")
+            if error or not code or _OAUTH.pop(estado, 0) < time.time():
+                return self._redirigir("/#/connections?google=error")
+            try:
+                tok = GoogleAuth(d, Path(env.get("WORKDIR", "/work"))).intercambiar(code, self._redirect_uri())
+                if not tok["refresh_token"]:
+                    return self._redirigir("/#/connections?google=norefresh")
+                secretos.guardar_login_google(d, tok["refresh_token"], tok.get("email", ""))
+            except (ErrorFuente, ValueError, httpx.HTTPError) as e:
+                log.warning("google login failed: %s", e)
+                return self._redirigir("/#/connections?google=error")
+            log.info("google connected")
+            return self._redirigir("/#/connections?google=ok")
 
         def do_GET(self): self._atender("GET")
         def do_PUT(self): self._atender("PUT")

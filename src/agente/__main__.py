@@ -6,27 +6,29 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import time
 from pathlib import Path
 
-from .api import MemoAPI
 from .config import Config, Politica
-from . import corrida, declaracion, programador, secretos
+from . import declaracion, entrada, fuentes, programador, secretos
 from .estado import escribir as escribir_conexiones
 
 log = logging.getLogger("agente")
 
 
-def _preparar(cfg: Config) -> tuple[Politica, MemoAPI]:
+def _preparar(cfg: Config) -> tuple[Politica, fuentes.Fuentes]:
     pol = Politica.cargar(cfg)
     cfg.memoria_dir.mkdir(parents=True, exist_ok=True)       # la interfaz lista estas carpetas aunque aun no haya corridas
     cfg.espacio_dir.mkdir(parents=True, exist_ok=True)
     escribir_conexiones(cfg, pol)
-    return pol, MemoAPI(cfg.memo_url, cfg.memo_token)
+    return pol, fuentes.cargar(cfg)
 
 
-def _marca(d: Path) -> tuple[float, float]:
-    return secretos.marca(d), declaracion.marca(d)
+def _marca(d: Path) -> tuple[float, float, float]:
+    try:
+        fuentes_mtime = (d / "fuentes.json").stat().st_mtime
+    except OSError:
+        fuentes_mtime = 0.0
+    return secretos.marca(d), declaracion.marca(d), fuentes_mtime
 
 
 def main() -> None:
@@ -45,7 +47,7 @@ def main() -> None:
             import dataclasses, json
             print(json.dumps(dataclasses.asdict(pol), indent=2, ensure_ascii=False, default=list))
         elif args.una:
-            print(corrida.correr(cfg, api, pol, "manual"))
+            print(entrada.correr_fuentes(cfg, api, pol, "manual"))
         else:
             from . import runner
             todos, _ = declaracion.cargar_jobs(cfg.ajustes_dir, cfg.config_dir)
@@ -57,19 +59,11 @@ def main() -> None:
     while True:                                             # un cambio en la interfaz reconstruye todo con los valores nuevos
         marca = _marca(d)
         secretos.aplicar(os.environ, d)
-        try:
-            cfg = Config.desde_entorno()
-        except ValueError as e:
-            log.warning("%s: agregala en la interfaz (Catalog > Connections) o en .env. Espero.", e)
-            Path(os.environ.get("WORKDIR", "/work")).mkdir(parents=True, exist_ok=True)
-            (Path(os.environ.get("WORKDIR", "/work")) / "latido").touch()
-            for _ in range(3):
-                time.sleep(5)
-                if _marca(d) != marca:
-                    break
-            continue
+        cfg = Config.desde_entorno()
         pol, api = _preparar(cfg)
-        log.info("agente listo; sondeo cada %ss, zona %s", cfg.poll_segundos, cfg.zona)
+        log.info("agente listo; sondeo cada %ss, zona %s; fuentes: %s", cfg.poll_segundos, cfg.zona, ", ".join(f"{f.id}({f.tipo})" for f in api.lista) or "ninguna")
+        if not api.lista:
+            log.warning("no hay fuentes de tareas: conecta una en Connections (Google Tasks, GitHub Projects, Azure DevOps o Memo). Los jobs siguen activos.")
         programador.bucle_jobs(cfg, api, pol, parar=lambda: _marca(d) != marca)
 
 

@@ -27,10 +27,8 @@ class Config:
     def desde_entorno(cls, env: dict | None = None) -> "Config":
         env = os.environ if env is None else env
         url = env.get("MEMO_URL", "").strip()
-        if not url:
-            raise ValueError("falta MEMO_URL (la API desplegada de Memo)")
         return cls(
-            memo_url=url.rstrip("/"),
+            memo_url="" if url.startswith("https://tu-api") else url.rstrip("/"),     # opcional: Memo es una fuente mas
             memo_token=env.get("MEMO_TOKEN", "").strip(),
             workdir=Path(env.get("WORKDIR", "/work")),
             config_dir=Path(env.get("CONFIG_DIR", str(RAIZ / "config"))),
@@ -50,6 +48,22 @@ class Config:
     @property
     def espacio_dir(self) -> Path:
         return self.workdir / "espacio"
+
+    @property
+    def repos_dir(self) -> Path:
+        return self.workdir / "repos"
+
+    @property
+    def hilos_dir(self) -> Path:
+        return self.workdir / "hilos"
+
+    @property
+    def candados_dir(self) -> Path:
+        return self.workdir / "candados"
+
+    @property
+    def engram_dir(self) -> Path:
+        return self.workdir / "engram"
 
     @property
     def estado_path(self) -> Path:

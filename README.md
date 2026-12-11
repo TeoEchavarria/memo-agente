@@ -117,3 +117,8 @@ igual al `Host`, cabecera propia en toda escritura, los valores secretos **nunca
 
 ## Créditos y licencia
 Apache-2.0 (ver `LICENSE`). Usa nginx, implementa el formato de los Databricks Asset Bundles y el de Agent Skills, y se inspira en Atlas y Kestra; ver `NOTICE` y `docs/referentes.md`.
+
+## Proyectos, tallas y varios agentes
+
+Una tarea puede apuntar a un proyecto de GitHub, con uno o varios repos: `[proyecto][repo] #m Cambiar el footer`. La talla (`#xs|#s|#m|#l`) decide cuanto proceso recibe, el agente trabaja en un worktree propio y entrega un PR en borrador (nunca mergea). Ver [docs/proyectos.md](docs/proyectos.md).
+Las tareas pueden llegar de Google Tasks (directo o via Memo), GitHub Projects o Azure DevOps: ver [docs/fuentes.md](docs/fuentes.md).

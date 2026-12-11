@@ -73,6 +73,7 @@ async function pageRun(key, id) {
         <div class="k">Duration</div><div class="num">${fmtDur(dur)}</div>
         <div class="k">Trigger</div><div>${esc(triggerLabel(r.disparador))}</div></div>${r.error ? `<div class="errbox">${esc(r.error)}</div>` : ""}</div>
         <div class="panel"><div class="kv"><div class="k">Cost</div><div class="num">${fmtUsd(r.usd)}</div><div class="k">Tokens</div><div class="num">${fmtInt(r.tokens)}</div></div></div></div>
+      ${timelinePanels(r)}
       <h2 style="margin-top:22px">Tasks</h2>
       <div class="panel"><div class="table-wrap"><table><thead><tr><th>Task</th><th>Type</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th><th>Details</th></tr></thead><tbody>
       ${(r.tareas || []).map((t) => `<tr><td><b>${esc(t.key)}</b></td><td class="muted">${esc(t.tipo || "–")}</td><td>${runStatus(t.estado)}</td>
@@ -81,4 +82,20 @@ async function pageRun(key, id) {
   };
   try { await draw(); } catch (e) { view.innerHTML = errorBox(e, "the worker state"); }
   schedule(() => draw().catch(() => {}));
+}
+
+/* Timeline: only the important steps of a run (project, size, assessment, branch, files changed, result), not every tool call. */
+const EVENT_LABEL = { proyecto: "Project", talla: "Size", valoracion: "Assessment", pregunta: "Question", plan: "Plan", agente_inicia: "Agent", rama: "Branch",
+  archivo_modificado: "File", pr: "Pull request", despliegue: "Deploy", validacion: "Validation", resultado: "Result", error: "Error" };
+
+function timelinePanels(r) {
+  const ev = r.eventos || [];
+  if (!ev.length) return "";
+  const res = r.recursos || {};
+  const chips = (title, list, one) => list && list.length ? `<div class="k">${title}</div><div>${list.slice(0, 12).map(one || ((x) => `<span class="chip mono">${esc(x)}</span>`)).join(" ")}${list.length > 12 ? ` <span class="muted">+${list.length - 12} more</span>` : ""}</div>` : "";
+  const t0 = Date.parse(ev[0].t);
+  const rows = ev.map((e) => `<li class="tl ${e.tipo === "error" ? "bad" : ""}"><span class="tl-t num">+${fmtDur(Math.max(0, (Date.parse(e.t) - t0) / 1000))}</span>
+    <span class="chip">${esc(EVENT_LABEL[e.tipo] || e.tipo)}</span><span class="tl-x">${esc(e.texto)}${e.tarea ? ` <span class="muted">· ${esc(e.tarea)}</span>` : ""}</span></li>`).join("");
+  return `<h2 style="margin-top:22px">Timeline</h2><div class="detail"><div class="panel"><ul class="timeline">${rows}</ul></div>
+    <div class="panel"><div class="kv">${chips("Projects", res.proyectos, (x) => `<a class="chip mono" href="#/projects/${encodeURIComponent(x)}">${esc(x)} · threads</a>`)}${chips("Agents", res.agentes)}${chips("Branches", res.ramas)}${chips("Pull requests", res.prs)}${chips("Environments", res.ambientes)}${chips("Files changed", res.archivos)}</div></div></div>`;
 }

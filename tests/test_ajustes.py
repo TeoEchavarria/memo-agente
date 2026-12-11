@@ -29,6 +29,8 @@ def test_defensas(srv):
     c, _ = srv()
     assert c.get("/connections").status_code == 200
     assert c.get("/connections", headers={"Host": "evil.com"}).status_code == 403            # DNS rebinding
+    assert c.get("/connections", headers={"Host": "ajustes:8000"}).status_code == 200         # el nombre interno del servicio (lo usa el agente)
+    assert c.get("/connections", headers={"Host": "ajustes.evil.com"}).status_code == 403
     assert c.put("/connections/github", json={"token": "x" * 20}).status_code == 403          # sin cabecera
     assert c.put("/connections/github", json={"token": "x" * 20}, headers={**H, "Origin": "http://evil.com"}).status_code == 403
     assert c.put("/connections/github", content=b"{}", headers=H).status_code == 400          # no es JSON
@@ -109,8 +111,9 @@ def test_jobs_crear_editar_tareas_pausar_correr_borrar(srv):
 
 def test_skills_crud_y_validacion(srv):
     c, _ = srv()
-    assert [s["name"] for s in c.get("/skills").json()["skills"]] == ["concise-summary"]
-    assert c.get("/skills").json()["skills"][0]["used_by"] == ["weekly-digest"]
+    skills = {s["name"]: s for s in c.get("/skills").json()["skills"]}
+    assert set(skills) == {"concise-summary", "repo-recon"}
+    assert skills["concise-summary"]["used_by"] == ["weekly-digest"] and skills["repo-recon"]["used_by"] == []
     ok = "---\nname: mi-skill\ndescription: Use it.\n---\nBody\n"
     assert c.put("/skills/mi-skill", json={"content": ok}, headers=H).status_code == 200
     assert c.put("/skills/otra", json={"content": ok}, headers=H).status_code == 400            # el nombre no coincide
@@ -222,3 +225,149 @@ def test_clonar_job_conserva_todo_y_queda_pausado(srv):
     assert [t["key"] for t in j["tasks"]] == ["collect", "write"] and "# Ejemplo" not in j["yaml"] or True
     assert c.post("/jobs/digest/clone", headers=H).json()["key"] == "digest-copy2"
     assert {x["key"] for x in c.get("/jobs").json()["jobs"]} >= {"digest", "digest-copy", "digest-copy2", "memo_agent"}
+
+
+def test_proyectos_crud_y_token_oculto(srv):
+    c, d = srv()
+    cuerpo = {"repo": "TeoEchavarria/web", "talla": "s", "talla_minima": "m", "max_agentes": 3, "ambientes": ["preview"], "token": "ghp_" + "x" * 20}
+    r = c.put("/projects/web", json=cuerpo, headers=H)
+    assert r.status_code == 200
+    p = r.json()["projects"][0]
+    assert p["id"] == "web" and p["talla"] == "m" and p["token"] is True          # la talla sube al minimo; el token no se devuelve
+    assert "ghp_" not in r.text
+    assert oct((d / "conexiones.json").stat().st_mode & 0o777) == "0o600"
+    assert [s["key"] for s in r.json()["sizes"]] == ["xs", "s", "m", "l"]
+    assert c.put("/projects/web", json={**cuerpo, "repo": "sin-barra"}, headers=H).status_code == 400
+    assert c.put("/projects/web", json={**cuerpo, "max_agentes": 99}, headers=H).status_code == 400
+    assert c.put("/projects/web", json={"repo": "a/b"}, headers=H).json()["projects"][0]["token"] is True    # sin token = conserva
+    assert c.delete("/projects/web", headers=H).json()["projects"] == []
+    assert c.delete("/projects/web", headers=H).status_code == 404
+    assert "web" not in json.loads((d / "conexiones.json").read_text()).get("proyectos", {})
+
+
+def test_hilos_de_un_proyecto_se_listan_y_se_leen(srv):
+    from agente.hilos import Hilos
+    c, d = srv()
+    h = Hilos(d / "work" / "hilos")
+    h.anadir("web", "T1", "usuario", "cambiar footer")
+    h.cerrar("web", "T1", "Footer cambiado", {"pr": "http://pr/1"})
+    ids = {t["id"]: t for t in c.get("/projects/web/threads").json()["threads"]}
+    assert set(ids) == {"T1", "universal"} and ids["T1"]["cerrado"] and ids["universal"]["universal"]
+    msgs = c.get("/projects/web/threads/universal").json()["messages"]
+    assert msgs[0]["tipo"] == "cierre" and "pr: http://pr/1" in msgs[0]["texto"]
+    assert c.get("/projects/web/threads/nada").json()["messages"] == []
+    assert c.get("/projects/web/threads/..%2Fx").status_code in (400, 404)
+
+
+def test_proyecto_guarda_comandos_de_validacion_y_memoria(srv):
+    c, _ = srv()
+    r = c.put("/projects/web", json={"repo": "a/b", "validar": ["pytest -q"], "memoria": True}, headers=H).json()["projects"][0]
+    assert r["validar"] == ["pytest -q"] and r["memoria"] is True
+    assert c.put("/projects/web", json={"repo": "a/b", "validar": ["a\nb"]}, headers=H).status_code == 400
+
+
+def test_actividad_junta_tareas_de_memo_reintentos_y_runs(srv):
+    pedidas = []
+
+    class Memo(BaseHTTPRequestHandler):
+        def do_GET(self):
+            pedidas.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"items": [
+                {"id": "A1", "titulo": "[fime] #s Cambiar categorias", "estado": "respondida", "intentos": 2, "ultima_corrida": "2026-12-11T15:00:00Z", "resumen": ""},
+                {"id": "B2", "titulo": "[nada] Algo", "estado": "nueva", "intentos": 0},
+                {"id": "C3", "titulo": "Sin proyecto", "estado": "espera_usuario", "intentos": 1, "resumen": "¿Cual?\nmas"}]}).encode())
+        log_message = lambda *a: None
+    memo = HTTPServer(("127.0.0.1", 0), Memo)
+    threading.Thread(target=memo.serve_forever, daemon=True).start()
+    c, d = srv()
+    assert c.get("/projects/activity").json()["memo"] == {"connected": False, "synced": False, "error": None}
+    c.put("/connections/memo", json={"url": f"http://127.0.0.1:{memo.server_address[1]}"}, headers=H)
+    c.put("/projects/fime", json={"repo": "TeoEchavarria/fime"}, headers=H)
+    work = d / "work"
+    work.mkdir(exist_ok=True)
+    (work / "estado.json").write_text(json.dumps({"fallos": {"A1": 1}, "ultimo_disparo": "2026-12-11T08:00:00"}))
+    (work / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "r1", "inicio": "2026-12-11T15:00:00+00:00", "estado": "Failed", "disparador": "manual", "usd": 0.07,
+         "recursos": {"proyectos": ["fime"]}, "eventos": [{"texto": "git push failed"}]}]}}}))
+    a = c.get("/projects/activity").json()
+    t = {x["id"]: x for x in a["tasks"]}
+    assert pedidas[-1].startswith("/api/claude/tareas?sincronizar=false") and a["memo"]["synced"] is False
+    assert t["A1"]["project"] == "fime" and t["A1"]["size"] == "s" and t["A1"]["title"] == "Cambiar categorias"
+    assert t["A1"]["attempts"] == 2 and t["A1"]["failures"] == 1 and t["A1"]["state_label"] == "Answered"
+    assert t["B2"]["project"] is None and "nada" in t["B2"]["unknown_project"] and t["C3"]["project"] is None
+    assert a["last_trigger"] == "2026-12-11T08:00:00" and a["max_failures"] == 2
+    assert a["runs"] == [{"id": "r1", "start": "2026-12-11T15:00:00+00:00", "state": "Failed", "trigger": "manual", "usd": 0.07,
+                          "projects": ["fime"], "last_event": "git push failed"}]
+    assert c.get("/projects/activity?sync=1").json()["memo"]["synced"] is True and "sincronizar=true" in pedidas[-1]
+    memo.shutdown()
+
+
+def test_actividad_dice_si_memo_no_responde(srv):
+    c, _ = srv()
+    c.put("/connections/memo", json={"url": "http://127.0.0.1:9"}, headers=H)
+    m = c.get("/projects/activity").json()["memo"]
+    assert m["connected"] and m["error"] == "Could not reach Memo."
+
+
+def test_fuentes_crud_validacion_y_memo_implicito_se_conserva(srv):
+    c, d = srv()
+    r = c.get("/sources").json()
+    assert r["sources"] == [] and r["explicit"] is False and "azure_devops" in r["types"]
+    assert c.put("/sources/google", json={"tipo": "otra"}, headers=H).status_code == 400
+    assert c.put("/sources/Google", json={"tipo": "google_tasks"}, headers=H).status_code == 405 and not (d / "fuentes.json").exists()   # el id va en minusculas: no hay ruta
+    assert c.put("/sources/gh", json={"tipo": "github_projects", "owner": "u"}, headers=H).status_code == 400         # falta el numero
+    assert c.put("/sources/ado", json={"tipo": "azure_devops", "organizacion": "o"}, headers=H).status_code == 400
+    assert c.put("/sources/gh", json={"tipo": "github_projects", "owner": "u", "numero": 0}, headers=H).status_code == 400
+    assert c.put("/sources/gh", json={"tipo": "github_projects", "owner": "u", "numero": 3, "estados": {"listo": "Todo", "raro": "x"}}, headers=H).status_code == 400
+    c.put("/connections/memo", json={"url": "http://127.0.0.1:9"}, headers=H)                            # Memo conectada y sin fuentes.json: es la fuente implicita
+    assert [s["id"] for s in c.get("/sources").json()["sources"]] == ["memo"]
+    ok = c.put("/sources/google", json={"tipo": "google_tasks", "lista": "CLAUDE", "campo_raro": "x"}, headers=H).json()
+    assert [s["id"] for s in ok["sources"]] == ["memo", "google"] and ok["explicit"] is True                  # no se pierde Memo al crear la primera
+    g = next(s for s in ok["sources"] if s["id"] == "google")
+    assert g["config"] == {"lista": "CLAUDE"} and g["connected"] is False and "client ID" in g["error"]
+    assert c.put("/sources/gh", json={"tipo": "github_projects", "owner": "u", "numero": 3, "estados": {"listo": "Todo"}}, headers=H).status_code == 200
+    assert json.loads((d / "fuentes.json").read_text())["fuentes"][-1] == {"id": "gh", "tipo": "github_projects", "owner": "u", "numero": 3, "estados": {"listo": "Todo"}}
+    assert [s["id"] for s in c.delete("/sources/memo", headers=H).json()["sources"]] == ["google", "gh"]
+    assert c.delete("/sources/memo", headers=H).status_code == 404
+
+
+def test_login_de_google_redirige_valida_el_state_y_guarda_el_refresh_token(srv, monkeypatch):
+    from agente.fuentes import google_tasks
+    c, d = srv()
+    sin = httpx.Client(base_url=c.base_url, timeout=5, follow_redirects=False)
+    assert sin.get("/google/login").status_code == 400                                                    # sin client ID y secreto
+    assert c.put("/connections/google", json={"client_id": "cid-123456.apps", "client_secret": "sec-123456"}, headers=H).json()["google"] == {"client": "ui", "connected": False, "email": None}
+    r = sin.get("/google/login")
+    loc = r.headers["location"]
+    assert r.status_code == 302 and loc.startswith("https://accounts.google.com/o/oauth2/v2/auth?") and "access_type=offline" in loc and "cid-123456.apps" in loc
+    from urllib.parse import parse_qs, urlsplit
+    q = parse_qs(urlsplit(loc).query)
+    assert q["redirect_uri"][0] == f"http://127.0.0.1:{c.base_url.port}/api/settings/google/callback" and "tasks" in q["scope"][0]
+    monkeypatch.setattr(google_tasks.GoogleAuth, "intercambiar", lambda self, code, uri: {"refresh_token": "refresh-" + code + "-xyz", "email": "t@x.com", "access_token": "a", "expires_in": 3600})
+    assert sin.get("/google/callback?code=abc&state=falso").headers["location"].endswith("google=error")      # state desconocido
+    ok = sin.get(f"/google/callback?code=abc&state={q['state'][0]}")
+    assert ok.status_code == 302 and ok.headers["location"] == "/#/connections?google=ok"
+    g = json.loads((d / "conexiones.json").read_text())["google"]
+    assert g["refresh_token"] == "refresh-abc-xyz" and g["email"] == "t@x.com" and g["client_id"] == "cid-123456.apps"
+    assert oct((d / "conexiones.json").stat().st_mode & 0o777) == "0o600" and "refresh-" not in c.get("/connections").text
+    assert c.get("/connections").json()["google"] == {"client": "ui", "connected": True, "email": "t@x.com"}
+    assert sin.get(f"/google/callback?code=abc&state={q['state'][0]}").headers["location"].endswith("google=error")      # el state vale una vez
+    c.put("/connections/google", json={"client_id": "otro-123456", "client_secret": "sec-654321"}, headers=H)             # editar el cliente no desconecta
+    assert json.loads((d / "conexiones.json").read_text())["google"]["refresh_token"] == "refresh-abc-xyz"
+
+
+def test_actividad_junta_las_tareas_de_todas_las_fuentes(srv):
+    c, d = srv()
+    c.put("/sources/google", json={"tipo": "google_tasks"}, headers=H)
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}, {"repo": "u/fime-backend", "alias": "backend"}]}, headers=H)
+    work = d / "work" / "fuentes"
+    work.mkdir(parents=True)
+    (work / "google.json").write_text(json.dumps({"tareas": {"g-1": {"id": "g-1", "titulo": "[fime][backend] #s Nuevo endpoint", "estado": "espera_usuario", "intentos": 1,
+                                                                    "creado": "2026-12-11T10:00:00", "resumen": "¿Cual?"}}, "mensajes": {}, "meta": {}}))
+    a = c.get("/projects/activity").json()
+    assert [(s["id"], s["type"], s["connected"]) for s in a["sources"]] == [("google", "google_tasks", True)] and a["memo"]["connected"] is False
+    (t,) = a["tasks"]
+    assert (t["source"], t["project"], t["repo"], t["size"], t["state_label"]) == ("google", "fime", "backend", "s", "Waiting for you")

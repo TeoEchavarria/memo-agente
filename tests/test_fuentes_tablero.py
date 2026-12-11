@@ -1,0 +1,243 @@
+"""GitHub Projects y Azure DevOps como fuentes, contra APIs simuladas (Azure solo se prueba asi: no hay organizacion real)."""
+import base64
+import json
+import re
+
+import httpx
+import pytest
+
+from agente import proyectos
+from agente.config import Config
+from agente.fuentes.azure_devops import AzureDevopsFuente
+from agente.fuentes.base import ErrorFuente
+from agente.fuentes.github_projects import GithubProjectsFuente
+from agente.fuentes.local import Local
+
+
+def cfg_de(tmp_path, conexiones):
+    aj = tmp_path / "aj"
+    aj.mkdir(parents=True)
+    (aj / "conexiones.json").write_text(json.dumps(conexiones))
+    (aj / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "fime", "repos": [{"repo": "u/fime"}, {"repo": "u/fime-backend", "alias": "backend"}]}]}))
+    return Config(memo_url="", workdir=tmp_path / "w", ajustes_dir=aj, config_dir=tmp_path / "cfgvacio")
+
+
+# ------------------------------------------------------------------ GitHub Projects
+class ProyectoFalso:
+    def __init__(self):
+        self.items = {}
+        self.n = 0
+        self.reloj = 0
+        self.llamadas = []
+        self.opciones = {"Ready": "o1", "In progress": "o2", "Needs info": "o3", "In review": "o4", "Done": "o5"}
+
+    def item(self, titulo, repo="u/fime", estado="Ready", cuerpo="", tipo="Issue"):
+        self.n += 1
+        i = f"PVTI_{self.n}"
+        self.items[i] = {"id": i, "estado": estado, "content": {"__typename": tipo, "id": f"I_{self.n}", "title": titulo, "body": cuerpo, "url": f"https://github.com/{repo}/issues/{self.n}",
+                                                              "repository": {"nameWithOwner": repo}, "comments": {"nodes": []}}}
+        return i
+
+    def tick(self):
+        self.reloj += 1
+        return f"2026-12-11T10:{self.reloj // 60:02d}:{self.reloj % 60:02d}Z"
+
+    def comentar(self, i, texto, autor="teo", t=None):
+        self.items[i]["content"]["comments"]["nodes"].append({"id": "c", "body": texto, "createdAt": t or self.tick(), "author": {"login": autor}})
+
+    def __call__(self, req):
+        self.llamadas.append(req.headers["authorization"])
+        d = json.loads(req.content)
+        q, v = d["query"], d["variables"]
+        if "updateProjectV2ItemFieldValue" in q:
+            nombre = next(k for k, o in self.opciones.items() if o == v["opcion"])
+            self.items[v["item"]]["estado"] = nombre
+            return httpx.Response(200, json={"data": {"updateProjectV2ItemFieldValue": {}}})
+        if "addComment" in q:
+            i = next(i for i, x in self.items.items() if x["content"]["id"] == v["id"])
+            self.comentar(i, v["texto"], autor="teo")
+            return httpx.Response(200, json={"data": {"addComment": {}}})
+        nodos = [{"id": i, "fieldValueByName": {"name": x["estado"]}, "content": x["content"]} for i, x in self.items.items()]
+        return httpx.Response(200, json={"data": {"user": {"projectV2": {"id": "P1", "fields": {"nodes": [{"id": "F1", "name": "Status", "options": [{"id": o, "name": n} for n, o in self.opciones.items()]}, {}]},
+                                                                      "items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodos}}}}})
+
+
+@pytest.fixture
+def gh(tmp_path):
+    p = ProyectoFalso()
+    cfg = cfg_de(tmp_path, {"ghprojects": {"token": "ghp_classic12345"}})
+    f = GithubProjectsFuente(cfg, {"id": "gh", "owner": "TeoEchavarria", "numero": 1}, Local(cfg.workdir, cfg.ajustes_dir), httpx.Client(transport=httpx.MockTransport(p)))
+    return p, f
+
+
+def test_github_solo_toma_lo_que_esta_en_listo_y_etiqueta_el_proyecto_y_el_repo(gh):
+    p, f = gh
+    a = p.item("Agregar endpoint", repo="u/fime-backend")
+    b = p.item("Cambiar categorias", repo="u/fime")
+    p.item("En curso de otro", estado="In progress")
+    p.item("Repo no registrado", repo="u/otra-app")
+    p.item("Ya lleva etiqueta", repo="u/fime", cuerpo="x").__class__
+    pend = f.pendientes()
+    assert [x["titulo"] for x in pend] == ["[fime][backend] Agregar endpoint", "[fime] Cambiar categorias", "[otra-app] Repo no registrado", "[fime] Ya lleva etiqueta"]
+    assert all(x["id"].startswith("gh-PVTI_") and x["estado"] == "nueva" for x in pend) and set(p.llamadas) == {"Bearer ghp_classic12345"}
+
+
+def test_github_resultado_comenta_y_mueve_la_tarjeta(gh):
+    p, f = gh
+    i = p.item("Cambiar categorias")
+    (t,) = f.pendientes()
+    f.resultado(t["id"], {"estado": "hecha", "mensaje": "Listo, PR abierto", "avance": True})
+    assert p.items[i]["estado"] == "In review" and "[hecha]" in p.items[i]["content"]["comments"]["nodes"][-1]["body"] and "<!-- memo-agente -->" in p.items[i]["content"]["comments"]["nodes"][-1]["body"]
+    assert f.pendientes() == []
+    p.items[i]["estado"] = "Done"
+    f.sincronizar()
+    assert f.almacen.get(t["id"])["estado"] == "hecha"
+    p.items[i]["estado"] = "Ready"                                           # lo devuelves a Ready: se reabre
+    assert [x["id"] for x in f.pendientes()] == [t["id"]]
+
+
+def test_github_pregunta_se_responde_con_un_comentario_y_una_aprobacion_dudosa_no_aprueba(gh):
+    p, f = gh
+    i = p.item("Cambiar categorias")
+    (t,) = f.pendientes()
+    f.resultado(t["id"], {"estado": "espera_usuario", "mensaje": "¿Que archivo?"})
+    assert p.items[i]["estado"] == "Needs info"
+    assert f.pendientes() == []                                              # sin respuesta sigue esperando
+    p.comentar(i, "Categorias.kt")                 # tu respuesta, despues del comentario del agente
+    (n,) = f.pendientes()
+    assert n["estado"] == "respondida" and n["hilo"][-1] == {"rol": "usuario", "texto": "Categorias.kt"}
+    f.resultado(n["id"], {"estado": "necesita_ok", "mensaje": "Enviar?", "accion": {"tipo": "x", "resumen": "r", "detalle": {}}})
+    p.comentar(i, "mmm no se")
+    assert f.pendientes() == [] and "did not understand" in p.items[i]["content"]["comments"]["nodes"][-1]["body"]
+    p.comentar(i, "SI dale")
+    (m,) = f.pendientes()
+    assert m["estado"] == "aprobada" and m["hilo"][-1]["texto"].startswith("Aprobado.")
+
+
+def test_github_draft_solo_cambia_de_estado_y_errores_claros(gh, tmp_path):
+    p, f = gh
+    i = p.item("Borrador", tipo="DraftIssue")
+    (t,) = f.pendientes()
+    f.resultado(t["id"], {"estado": "hecha", "mensaje": "ok"})
+    assert p.items[i]["estado"] == "In review" and p.items[i]["content"]["comments"]["nodes"] == []
+    sin = cfg_de(tmp_path / "x", {})
+    f2 = GithubProjectsFuente(sin, {"id": "gh", "owner": "u", "numero": 1}, Local(sin.workdir, sin.ajustes_dir), httpx.Client(transport=httpx.MockTransport(p)))
+    assert f2.estado()["connected"] is False and "project" in f2.estado()["error"]
+    mal = GithubProjectsFuente(cfg_de(tmp_path / "y", {"ghprojects": {"token": "x" * 12}}), {"id": "gh", "owner": "u", "numero": 1}, Local(tmp_path, tmp_path),
+                               httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"errors": [{"message": "Your token has not been granted the required scopes"}]}))))
+    with pytest.raises(ErrorFuente, match="`project` scope"):
+        mal.sincronizar()
+
+
+# ------------------------------------------------------------------ Azure DevOps (simulado)
+class AzureFalso:
+    def __init__(self):
+        self.items = {}
+        self.comentarios = {}
+        self.n = 100
+        self.patch = []
+
+    def item(self, titulo, estado="To Do", tags=""):
+        self.n += 1
+        self.items[self.n] = {"id": self.n, "fields": {"System.Title": titulo, "System.State": estado, "System.Tags": tags, "System.Description": "<div>Hola <b>mundo</b></div>"}}
+        self.comentarios[self.n] = []
+        return self.n
+
+    def __call__(self, req):
+        assert req.headers["authorization"] == "Basic " + base64.b64encode(b":pat-azure-12345").decode()
+        ruta, m = req.url.path, req.method
+        if ruta.endswith("/wit/wiql"):
+            q = json.loads(req.content)["query"]
+            assert "'To Do'" in q and "'Done'" in q and "@project" in q
+            return httpx.Response(200, json={"workItems": [{"id": i} for i in self.items]})
+        if ruta.endswith("/wit/workitems") and m == "GET":
+            ids = [int(x) for x in req.url.params["ids"].split(",")]
+            return httpx.Response(200, json={"value": [self.items[i] for i in ids]})
+        mc = re.search(r"/wit/workItems/(\d+)/comments$", ruta)
+        if mc and m == "GET":
+            assert req.url.params["api-version"] == "7.1-preview.4"
+            return httpx.Response(200, json={"comments": self.comentarios[int(mc.group(1))]})
+        if mc:
+            self.comentarios[int(mc.group(1))].append({"id": len(self.comentarios[int(mc.group(1))]) + 1, "text": f"<div>{json.loads(req.content)['text']}</div>",
+                                                       "createdBy": {"uniqueName": "teo@x"}, "createdDate": f"2026-12-11T1{len(self.comentarios[int(mc.group(1))])}:00:00Z"})
+            return httpx.Response(200, json={})
+        mw = re.search(r"/wit/workitems/(\d+)$", ruta)
+        assert m == "PATCH" and req.headers["content-type"] == "application/json-patch+json"
+        op = json.loads(req.content)[0]
+        self.patch.append((int(mw.group(1)), op["value"]))
+        self.items[int(mw.group(1))]["fields"]["System.State"] = op["value"]
+        return httpx.Response(200, json={})
+
+
+@pytest.fixture
+def ado(tmp_path):
+    a = AzureFalso()
+    cfg = cfg_de(tmp_path, {"azure": {"token": "pat-azure-12345"}})
+    f = AzureDevopsFuente(cfg, {"id": "ado", "organizacion": "org", "proyecto": "Fime", "proyecto_agente": "fime"}, Local(cfg.workdir, cfg.ajustes_dir), httpx.Client(transport=httpx.MockTransport(a)))
+    return a, f
+
+
+def test_azure_lee_work_items_listos_con_proyecto_y_repo_por_etiqueta(ado):
+    a, f = ado
+    x = a.item("Nuevo endpoint", tags="api; repo:backend")
+    a.item("Sin repo")
+    a.item("En curso", estado="Doing")
+    pend = f.pendientes()
+    assert [(p["titulo"], p["notas"]) for p in pend] == [("[fime][backend] Nuevo endpoint", "Hola mundo"), ("[fime] Sin repo", "Hola mundo")]
+    assert pend[0]["id"] == f"ado-{x}"
+
+
+def test_azure_sin_estados_de_pregunta_comenta_sin_mover_y_no_reabre_lo_que_no_movio(ado):
+    a, f = ado
+    i = a.item("Tarea")
+    (t,) = f.pendientes()
+    f.resultado(t["id"], {"estado": "hecha", "mensaje": "Hecho y PR abierto"})
+    assert a.patch == [] and "[memo-agente]" in a.comentarios[i][-1]["text"] and a.items[i]["fields"]["System.State"] == "To Do"     # pregunta/revision vacios: solo comenta
+    assert f.pendientes() == []                                              # sigue en To Do pero no se reabre solo
+    a.items[i]["fields"]["System.State"] = "Done"
+    f.sincronizar()
+    assert f.almacen.get(t["id"])["estado"] == "hecha"
+    a.items[i]["fields"]["System.State"] = "To Do"                           # tu lo devuelves a To Do: ahora si se reabre
+    assert [p["id"] for p in f.pendientes()] == [t["id"]]
+
+
+def test_azure_pregunta_y_respuesta_por_comentario_con_estados_configurados(tmp_path):
+    a = AzureFalso()
+    cfg = cfg_de(tmp_path, {"azure": {"token": "pat-azure-12345"}})
+    f = AzureDevopsFuente(cfg, {"id": "ado", "organizacion": "org", "proyecto": "Fime", "estados": {"pregunta": "Active"}}, Local(cfg.workdir, cfg.ajustes_dir),
+                          httpx.Client(transport=httpx.MockTransport(a)))
+    i = a.item("Tarea")
+    (t,) = f.pendientes()
+    f.resultado(t["id"], {"estado": "espera_usuario", "mensaje": "¿Cual?"})
+    assert a.patch == [(i, "Active")] and "¿Cual?" in a.comentarios[i][-1]["text"]
+    a.comentarios[i].append({"id": 9, "text": "<p>La segunda</p>", "createdBy": {"uniqueName": "teo@x"}, "createdDate": "2026-12-11T19:00:00Z"})
+    (n,) = f.pendientes()
+    assert n["estado"] == "respondida" and n["hilo"][-1]["texto"] == "La segunda"
+
+
+def test_azure_errores_de_permiso_son_claros(tmp_path):
+    cfg = cfg_de(tmp_path, {"azure": {"token": "pat-azure-12345"}})
+    f = AzureDevopsFuente(cfg, {"id": "ado", "organizacion": "org", "proyecto": "P"}, Local(cfg.workdir, cfg.ajustes_dir), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401, text="no"))))
+    with pytest.raises(ErrorFuente, match="rejected the token"):
+        f.sincronizar()
+    assert f.estado()["error"].startswith("Azure DevOps rejected")
+    vacio = AzureDevopsFuente(cfg_de(tmp_path / "z", {}), {"id": "ado", "organizacion": "org", "proyecto": "P"}, Local(tmp_path, tmp_path))
+    assert vacio.estado() == {"connected": False, "error": "Add an Azure DevOps personal access token in Connections."}
+
+
+def test_un_item_que_deja_de_aparecer_no_se_borra_ni_se_trabaja(gh):
+    p, f = gh
+    a = p.item("Pregunta pendiente")
+    b = p.item("Nueva sin tocar")
+    ts = {t["titulo"]: t["id"] for t in f.pendientes()}
+    f.resultado(ts["[fime] Pregunta pendiente"], {"estado": "espera_usuario", "mensaje": "¿Cual?"})
+    del p.items[a]                                                                # p. ej. un WIQL/resultado truncado: el item ya no sale
+    del p.items[b]
+    f.sincronizar()
+    guardadas = f.almacen.tareas()
+    assert set(guardadas) == set(ts.values())                                      # NO se borra nada: su hilo y su pregunta siguen ahi
+    assert f.almacen.mensajes(ts["[fime] Pregunta pendiente"])[0]["texto"] == "¿Cual?"
+    assert f.pendientes() == []                                                    # y lo que no salio en esta lectura no se trabaja
+    p.items[b] = {"id": b, "estado": "Ready", "content": {"__typename": "Issue", "id": "I_b", "title": "Nueva sin tocar", "body": "", "url": "u",
+                                                         "repository": {"nameWithOwner": "u/fime"}, "comments": {"nodes": []}}}
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Nueva sin tocar"]     # si vuelve, se retoma
