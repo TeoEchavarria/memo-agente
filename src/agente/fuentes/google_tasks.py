@@ -11,6 +11,7 @@ tambien como tarea en la lista "Next Actions" (puente GTD): escribes tu respuest
 from __future__ import annotations
 
 import logging
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlencode
@@ -30,6 +31,16 @@ USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 SCOPES = ["openid", "email", "https://www.googleapis.com/auth/tasks"]
 PREFIJO = "g-"
 MAX_RESUMEN = 900
+_STATUS = re.compile(r"status\s*:\s*(\w+)", re.I)
+CIERRES = {"close", "closed", "cerrado", "cerrada", "done", "ok", "validado", "validada"}
+
+
+def titulo_validacion(titulo: str, prs: list) -> str:
+    """`[fime] [fime] 3 status : Open`: las etiquetas de la tarea, el numero del PR (varios: `3+5`) y el estado. Cambiar `Open` por `CLOSE` valida."""
+    m = re.match(r"^((?:\s*\[[^\]]+\])+)", titulo or "")
+    etiquetas = " ".join(re.findall(r"\[[^\]]+\]", m.group(1))) if m else ""
+    numeros = "+".join(u.rstrip("/").rsplit("/", 1)[-1] for u in prs if u.rstrip("/").rsplit("/", 1)[-1].isdigit()) or "PR"
+    return f"{etiquetas} {numeros} status : Open".strip() if etiquetas else f"PR {numeros} status : Open"
 
 
 class GoogleAuth:
@@ -99,9 +110,11 @@ class GoogleAuth:
 class GoogleTasksFuente(Fuente):
     tipo = "google_tasks"
     etiqueta = "Google Tasks"
+    cierra_hilo_al_validar = True      # el hilo de una solicitud entregada sigue ABIERTO hasta que se valide (lo cierra `al_validar`)
 
-    def __init__(self, cfg, spec: dict, local, cliente: httpx.Client | None = None):
+    def __init__(self, cfg, spec: dict, local, cliente: httpx.Client | None = None, al_validar=None):
         super().__init__(local)
+        self.al_validar = al_validar
         self.id = str(spec.get("id") or "google")
         self.lista = str(spec.get("lista") or "CLAUDE")
         self.siguientes = str(spec.get("siguientes") or "Next Actions")
@@ -163,7 +176,7 @@ class GoogleTasksFuente(Fuente):
             loc = self.almacen.get(tid)
             if loc is None:
                 if not cerrada:                                  # lo ya cerrado no se importa
-                    self.almacen.poner(tid, google_id=t["id"], lista_id=lista["id"], titulo=titulo, notas=propias, estado="nueva", resumen="", accion=None)
+                    self.almacen.poner(tid, google_id=t["id"], lista_id=lista["id"], titulo=titulo, notas=propias, estado="nueva", resumen="", accion=None, url=t.get("webViewLink") or "")
                     nuevas += 1
                 continue
             cambios: dict = {}
@@ -178,6 +191,8 @@ class GoogleTasksFuente(Fuente):
                 cambios["estado"] = "nueva"                      # la reabriste en Google: el agente la retoma
             if titulo != loc.get("titulo"):
                 cambios["titulo"] = titulo
+            if t.get("webViewLink") and t["webViewLink"] != loc.get("url"):
+                cambios["url"] = t["webViewLink"]                # enlace al ticket en la web de Google Tasks (si la API lo trae)
             if propias != loc.get("notas", ""):
                 cambios["notas"] = propias
                 if loc["estado"] == "espera_usuario" and propias:
@@ -219,7 +234,16 @@ class GoogleTasksFuente(Fuente):
         self.almacen.poner(tarea_id, borrar_pendiente=True)            # hasta que Google confirme el borrado: no se confunde con "reabierta"
         t = self.almacen.get(tarea_id)
         try:
-            if estado in ("espera_usuario", "necesita_ok"):
+            prs = [str(u) for u in (cuerpo.get("prs") or []) if str(u).startswith("http")][:8]
+            if estado == "hecha" and prs:
+                self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or resumen_de(mensaje))[:1800],
+                                                      "titular": str(cuerpo.get("hilo_titular") or "")[:140]})                                      # hay algo que revisar: la tarea de CLAUDE sale y nace una de VALIDAR
+                if self._crear_pendiente(t, "validacion", mensaje, prs=prs):
+                    self._borrar_original(self.almacen.get(tarea_id))
+                else:
+                    self._cerrar_pendiente(t)
+                    self._borrar_original(t)
+            elif estado in ("espera_usuario", "necesita_ok"):
                 if self._crear_pendiente(t, "contexto" if estado == "espera_usuario" else "aprobacion", mensaje):
                     self._borrar_original(self.almacen.get(tarea_id))          # la pregunta es ahora otra tarea: la original sale de la lista
                 else:                                                          # sin lista "Next Actions" no hay donde preguntar: se queda en CLAUDE con la nota
@@ -252,14 +276,18 @@ class GoogleTasksFuente(Fuente):
         self._req("PATCH", f"/lists/{t['lista_id']}/tasks/{t['google_id']}", json=cuerpo)
 
     # ------------------------------------------------------------ puente con Next Actions
-    def _crear_pendiente(self, t: dict, tipo: str, pregunta: str) -> bool:
+    def _crear_pendiente(self, t: dict, tipo: str, pregunta: str, prs: list | None = None) -> bool:
         """Crea en Next Actions la tarea que dice que se pide. True si se creo; False si no hay lista (entonces se pregunta por las notas)."""
         self._cerrar_pendiente(t)
         lista = self._buscar_lista(self.siguientes)
         if lista is None:
             return False
         titulo = ("Responder a Claude: " if tipo == "contexto" else "Validar (Claude): ") + t["titulo"]
-        notas = (f"REQUEST: {t['titulo']}\n\n" + pregunta[:1500] + ("\n\nWrite SI or NO below." if tipo == "aprobacion" else "") + f"\n\n{RESPUESTA}\n")
+        if tipo == "validacion":                                 # minima: el titulo dice que PR y su estado; la descripcion, solo el enlace. Lo demas esta en el PR.
+            titulo = titulo_validacion(t["titulo"], prs or [])
+            notas = "\n".join(prs or [])
+        else:
+            notas = (f"REQUEST: {t['titulo']}\n\n" + pregunta[:1500] + ("\n\nWrite SI or NO below." if tipo == "aprobacion" else "") + f"\n\n{RESPUESTA}\n")
         nueva = self._req("POST", f"/lists/{lista['id']}/tasks", json={"title": titulo[:200], "notes": notas})
         self.almacen.poner(t["id"], pendiente={"lista": lista["id"], "task": nueva["id"], "tipo": tipo, "pregunta": pregunta[:1500]})
         return True
@@ -279,13 +307,35 @@ class GoogleTasksFuente(Fuente):
         n = 0
         for t in list(self.almacen.tareas().values()):
             p = t.get("pendiente")
-            if not p or t.get("estado") not in ("espera_usuario", "necesita_ok"):
+            if not p or (t.get("estado") not in ("espera_usuario", "necesita_ok") and p.get("tipo") != "validacion"):
                 continue
             try:
                 g = self._req("GET", f"/lists/{p['lista']}/tasks/{p['task']}")
             except ErrorFuente as e:
                 if str(e) == "not found":
                     self.almacen.poner(t["id"], pendiente=None)      # la borraste: la pregunta sigue esperando en las notas
+                continue
+            if p.get("tipo") == "validacion":
+                m = _STATUS.search(g.get("title") or "")
+                por_titulo = bool(m and m.group(1).lower() in CIERRES)         # cambiaste `status : Open` por `CLOSE`
+                if not por_titulo and g.get("status") != "completed":
+                    continue                                                   # sigue abierta
+                extra = " ".join(l.strip() for l in (g.get("notes") or "").splitlines() if l.strip() and "http" not in l).strip()
+                self.almacen.poner(t["id"], pendiente=None)
+                if g.get("status") != "completed":
+                    self._req("PATCH", f"/lists/{p['lista']}/tasks/{p['task']}", json={"status": "completed"})
+                if extra and not por_titulo:                                   # la marcaste hecha con texto: pides cambios, vuelve al agente sobre la misma rama
+                    self.almacen.mensaje(t["id"], "usuario", "Changes requested on the pull request: " + extra)
+                    self.almacen.poner(t["id"], estado="respondida")
+                else:                                                          # validado: se cierra el hilo
+                    self.almacen.mensaje(t["id"], "usuario", "Validated." + (f" {extra}" if extra else ""))
+                    self.almacen.poner(t["id"], validada=ahora())
+                    if self.al_validar:
+                        try:
+                            self.al_validar(self.almacen.get(t["id"]))
+                        except Exception as e:  # noqa: BLE001 - cerrar el hilo es secundario: nunca rompe la sincronizacion
+                            log.warning("no pude cerrar el hilo de %s: %s", t["id"], e)
+                n += 1
                 continue
             if g.get("status") != "completed":
                 continue
@@ -307,6 +357,52 @@ class GoogleTasksFuente(Fuente):
             n += 1
         return n
 
+    # ------------------------------------------------------------ responder desde la interfaz
+    def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
+        """Escribe en Google lo que el resolver del agente ya sabe leer: no hay una segunda via. El agente lo recoge en su siguiente vuelta."""
+        if accion not in ("answer", "approve", "reject", "validate", "changes"):
+            raise ValueError("Unknown action.")
+        t = self.almacen.get(tarea_id)
+        if t is None:
+            raise KeyError(tarea_id)
+        texto = (texto or "").strip()[:1500]
+        p = t.get("pendiente")
+        if not p:                                                          # sin Next Actions la pregunta vive en las notas de la tarea de CLAUDE
+            if accion != "answer" or t.get("estado") != "espera_usuario" or t.get("google_borrada") or not texto:
+                raise ValueError("Nothing is waiting for you on this request.")
+            g = self._req("GET", f"/lists/{t['lista_id']}/tasks/{t['google_id']}")
+            propias, agente = partir_notas(g.get("notes"))
+            self._req("PATCH", f"/lists/{t['lista_id']}/tasks/{t['google_id']}", json={"notes": unir_notas((propias + "\n" + texto).strip(), agente)})
+            return {"ok": True}
+        ruta, tipo = f"/lists/{p['lista']}/tasks/{p['task']}", p.get("tipo")
+        g = self._req("GET", ruta)
+        if tipo == "validacion":
+            if accion == "validate":
+                titulo = _STATUS.sub("status : CLOSE", g.get("title") or "") if _STATUS.search(g.get("title") or "") else ((g.get("title") or "").strip() + " status : CLOSE")
+                self._req("PATCH", ruta, json={"title": titulo, "status": "completed"})
+            elif accion == "changes":
+                if not texto:
+                    raise ValueError("Say what should change.")
+                enlaces = "\n".join(l for l in (g.get("notes") or "").splitlines() if "http" in l)
+                self._req("PATCH", ruta, json={"notes": (enlaces + "\n" + texto).strip(), "status": "completed"})
+            else:
+                raise ValueError("This request is waiting for a validation.")
+        elif tipo in ("contexto", "aprobacion"):
+            if accion in ("approve", "reject"):
+                if tipo != "aprobacion":
+                    raise ValueError("This request is waiting for an answer, not an approval.")
+                respuesta = ("SI" if accion == "approve" else "NO") + (f" {texto}" if texto else "")
+            elif accion == "answer":
+                if not texto:
+                    raise ValueError("Write your answer.")
+                respuesta = texto
+            else:
+                raise ValueError("This request is waiting for an answer.")
+            self._req("PATCH", ruta, json={"notes": f"{p.get('pregunta', '')}\n\n{RESPUESTA}\n{respuesta}", "status": "completed"})
+        else:
+            raise ValueError("Nothing is waiting for you on this request.")
+        return {"ok": True}
+
     # ------------------------------------------------------------ pantalla y tarjeta de conexion
     def tareas(self, sincronizar: bool = False) -> dict:
         if sincronizar:
@@ -314,26 +410,36 @@ class GoogleTasksFuente(Fuente):
                 self.sincronizar()
             except OSError:                                      # la interfaz monta /work de solo lectura: se lee Google en vivo y se mezcla
                 return {"items": self._vista_en_vivo()}
+        return {"items": self._vista_local()}
+
+    def _vista_local(self) -> list[dict]:
         ts = list(self.almacen.tareas().values())
         abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS), key=lambda x: x.get("creado", ""))
         cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
-        return {"items": [self._fila(t) for t in abiertas + cerradas]}
+        return [self._fila(t) for t in abiertas + cerradas]
 
     @staticmethod
     def _fila(t: dict) -> dict:
+        """Una fila para la pantalla. `awaiting` dice QUE espera de ti: validar un PR, contestar una pregunta o aprobar una accion."""
+        p = t.get("pendiente") or {}
+        awaiting = {"contexto": "pregunta", "aprobacion": "aprobacion", "validacion": "validacion"}.get(p.get("tipo")) or \
+            ({"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t["estado"]))
         return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
-                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", "")}
+                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""), "awaiting": awaiting,
+                "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(p.get("pregunta") or "")[:400], "url": t.get("url") or ""}
 
     def _vista_en_vivo(self) -> list[dict]:
+        """Sin poder escribir en /work: lo que ya hay guardado (incluidos los tickets cuya tarea original se borro al procesarlos) mas lo que
+        Google trae de nuevo. Las tareas que el agente creo (validacion, pregunta) no son tickets: son la pregunta de uno que ya esta en la lista."""
         lista = self._buscar_lista(self.lista)
         locales = self.almacen.tareas()
-        out = []
+        del_agente = {(l.get("pendiente") or {}).get("task") for l in locales.values()}
+        out = self._vista_local()
         for t in self._tareas_de(lista["id"]) if lista else []:
-            if not (t.get("title") or "").strip() or t.get("status") == "completed":
+            if not (t.get("title") or "").strip() or t.get("status") == "completed" or PREFIJO + t["id"] in locales or t["id"] in del_agente:
                 continue
-            loc = locales.get(PREFIJO + t["id"])
-            out.append(self._fila(loc) if loc else {"id": PREFIJO + t["id"], "titulo": t["title"].strip(), "estado": "nueva", "intentos": 0,
-                                                    "ultima_corrida": None, "actualizado": t.get("updated"), "resumen": ""})
+            out.append({"id": PREFIJO + t["id"], "titulo": t["title"].strip(), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": t.get("updated"),
+                        "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": t.get("webViewLink") or ""})
         return out
 
     def estado(self) -> dict:

@@ -118,6 +118,10 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
     tz = ZoneInfo(cfg.zona)
     ahora_fn = ahora_fn or (lambda: datetime.now(tz))
     estado = runner.Estado(cfg)
+    if parar is not None:                                  # el bucle permanente: lo que quedo "Running" de antes ya no corre
+        cerrados = estado.cerrar_huerfanos()
+        if cerrados:
+            log.warning("%d run(s) interrumpidos por un reinicio se marcaron como fallidos", cerrados)
     n = 0
     while vueltas is None or n < vueltas:
         n += 1
@@ -162,6 +166,17 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                 dormir(5)
                 if parar():
                     return
+                if _pedido_nuevo(cfg, estado):                                     # una respuesta desde la pantalla (o Run now) no espera a la siguiente vuelta
+                    break
+
+
+def _pedido_nuevo(cfg: Config, estado) -> bool:
+    """Hay un pedido de corrida (Run now, respuesta desde la pantalla) que aun no se atendio."""
+    from . import declaracion
+    try:
+        return any(pid not in estado.datos["atendidos"] for pid, _ in declaracion.pedidos(cfg.ajustes_dir))
+    except OSError:
+        return False
 
 
 def _proximo_cron(j, ahora: datetime, tz: ZoneInfo):

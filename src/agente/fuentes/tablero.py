@@ -162,6 +162,9 @@ class FuenteTablero(Fuente):
         if estado == "necesita_ok" and not cuerpo.get("accion"):
             raise ValueError("necesita_ok needs an `accion`")
         mensaje = str(cuerpo.get("mensaje", ""))[:5500]
+        prs = [str(u) for u in (cuerpo.get("prs") or []) if str(u).startswith("http")][:8]
+        if estado == "hecha" and prs:
+            self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or "")[:1800], "titular": str(cuerpo.get("hilo_titular") or "")[:140]})
         self.almacen.mensaje(tarea_id, "agente", mensaje, corrida_id=cuerpo.get("corrida_id"), avance=bool(cuerpo.get("avance")), accion=cuerpo.get("accion"))
         self.almacen.poner(tarea_id, estado=estado, resumen=resumen_de(mensaje), intentos=int(t.get("intentos", 0)) + 1, ultima_corrida=ahora(),
                            accion=cuerpo.get("accion") if estado == "necesita_ok" else None)
@@ -191,8 +194,31 @@ class FuenteTablero(Fuente):
 
     @staticmethod
     def _fila(t: dict) -> dict:
+        awaiting = {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t["estado"]) or ("validacion" if t["estado"] == "hecha" and (t.get("entrega") or {}).get("prs") and not t.get("validada") else None)
         return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
-                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", "")}
+                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""), "awaiting": awaiting,
+                "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(t.get("resumen") or "")[:400] if awaiting == "pregunta" else "", "url": t.get("url") or ""}
+
+    def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
+        """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""
+        if accion not in ("answer", "approve", "reject", "validate", "changes"):
+            raise ValueError("Unknown action.")
+        t = self.almacen.get(tarea_id)
+        if t is None:
+            raise KeyError(tarea_id)
+        texto = (texto or "").strip()[:1500]
+        if accion == "validate":
+            if not self.estados.get("hecho"):
+                raise ValueError("This board has no Done state configured.")
+            self._mover(t, self.estados["hecho"])
+            self.almacen.poner(tarea_id, validada=ahora())
+            return {"ok": True}
+        if accion in ("approve", "reject"):
+            texto = ("SI" if accion == "approve" else "NO") + (f" {texto}" if texto else "")
+        if not texto:
+            raise ValueError("Write your answer.")
+        self._comentar(t, texto)
+        return {"ok": True}
 
     def _vista_en_vivo(self) -> list[dict]:
         locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
@@ -203,7 +229,8 @@ class FuenteTablero(Fuente):
             if loc:
                 out.append(self._fila(loc))
             elif (it.get("estado") or "").strip().lower() == listo:
-                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": ""})
+                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": "",
+                            "awaiting": None, "prs": [], "pregunta": ""})
         return out
 
     def estado(self) -> dict:

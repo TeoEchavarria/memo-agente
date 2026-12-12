@@ -49,6 +49,13 @@ ESQUEMA_RESULTADO = {
         "estado": {"type": "string", "enum": ["hecha", "ya_esta", "espera_usuario", "necesita_ok"]},
         "mensaje": {"type": "string", "minLength": 1, "maxLength": 5500},
         "avance": {"type": "boolean"},
+        # Resumen estructurado (opcional): lo usa la pantalla y la descripcion del PR; la prosa de `mensaje` queda como detalle.
+        "tema": {"type": "string", "maxLength": 60},
+        "resumen": {"type": "string", "maxLength": 140},
+        "cambios": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 160}},
+        "supuestos": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 200}},
+        "avisos": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 200}},
+        "verificar": {"type": "string", "maxLength": 240},
         "accion": {
             "type": "object", "additionalProperties": False, "required": ["tipo", "resumen", "detalle"],
             "properties": {"tipo": {"type": "string"}, "resumen": {"type": "string", "maxLength": 400},
@@ -63,7 +70,8 @@ ESQUEMA_PLAN = {
     "type": "object", "additionalProperties": False, "required": ["decision", "resumen"],
     "properties": {
         "decision": {"type": "string", "enum": ["preguntar", "simple", "paralelo"]},
-        "resumen": {"type": "string", "minLength": 1, "maxLength": 1500},
+        "tema": {"type": "string", "maxLength": 60},
+        "resumen": {"type": "string", "minLength": 1, "maxLength": 400},
         "preguntas": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 400}},
         "riesgo": {"type": "string", "enum": ["bajo", "medio", "alto"]},
         "talla_sugerida": {"type": "string", "enum": ["xs", "s", "m", "l"]},

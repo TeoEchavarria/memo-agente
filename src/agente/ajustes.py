@@ -141,7 +141,10 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
                                  "repo": sol.vista.alias if sol.vista else None, "unknown_project": sol.error or None, "size": sol.talla if sol.proyecto else None,
                                  "state": t.get("estado"), "state_label": ESTADOS_TAREA.get(t.get("estado"), str(t.get("estado"))),
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
-                                 "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300]})
+                                 "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
+                                 "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
+                                 "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400],
+                                 "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else ""})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
@@ -151,6 +154,114 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
                             "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
     return out
+
+
+ACCIONES = ("answer", "approve", "reject", "validate", "changes")
+
+
+def _estado_solicitud(t: dict, max_fallos: int) -> str:
+    """Lo que la persona ve de primerazo: que espera de ella o en que va. (`hecha` no basta: puede faltar validar.)"""
+    aw = t.get("awaiting")
+    if aw:
+        return {"validacion": "validate", "pregunta": "answer", "aprobacion": "approve"}[aw]
+    if t.get("failures", 0) >= max_fallos:
+        return "failed"
+    return "done" if t.get("state") in ("hecha", "ya_esta") else "working"
+
+
+def _prs(urls: list, ficha: dict) -> list[dict]:
+    vistos, out = set(), []
+    for p in (ficha.get("prs") or []) + [{"url": u} for u in urls]:
+        u = str(p.get("url") or "")
+        if u.startswith("http") and u not in vistos:
+            vistos.add(u)
+            n = u.rstrip("/").rsplit("/", 1)[-1]
+            out.append({"url": u, "number": int(n) if n.isdigit() else None, "alias": p.get("alias") or ""})
+    return out
+
+
+def _etiqueta(url: str) -> str:
+    """ID corto y legible del ticket a partir de su enlace: `#12` (issue/PR de GitHub), `ADO-123` (Azure DevOps); vacio si no se reconoce."""
+    m = re.search(r"/(?:issues|pull)/(\d+)\b", url) or None
+    if m:
+        return "#" + m.group(1)
+    m = re.search(r"/_workitems/edit/(\d+)", url) or re.search(r"/workitems/(\d+)", url)
+    return "ADO-" + m.group(1) if m else ""
+
+
+def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: bool = False) -> dict:
+    """Las solicitudes de un proyecto ya combinadas (fuente + hilo + ficha), con las que esperan algo de ti primero. Solo lectura."""
+    from .hilos import Hilos, limpiar_titulo
+    act = actividad(d, env, semillas, sincronizar)
+    hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
+    orden = {"validate": 0, "answer": 0, "approve": 0, "failed": 1, "working": 2, "done": 3}
+    out = []
+    for t in act["tasks"]:
+        if t["project"] != proyecto:
+            continue
+        ficha = hilos.ficha(proyecto, t["id"]) or {}
+        ms = hilos.leer(proyecto, t["id"])
+        estado = _estado_solicitud(t, act["max_failures"])
+        out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
+                    "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
+                    "prs": _prs(t["prs"], ficha), "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
+                    "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]),
+                    "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
+    out.sort(key=lambda r: (orden[r["state"]], -(_ts(r["updated"]))))
+    return {"requests": out, "sources": act["sources"], "last_trigger": act["last_trigger"]}
+
+
+def _ts(iso) -> float:
+    """Marca de tiempo para ordenar (acepta `Z`, `+00:00` o sin zona); 0 si no se entiende."""
+    from datetime import datetime, timezone
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def solicitud_detalle(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
+    from .hilos import Hilos
+    hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
+    ms = hilos.leer(proyecto, tid, 200)
+    return {"id": tid, "ficha": hilos.ficha(proyecto, tid), "messages": ms}
+
+
+def responder_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
+    """Contesta, valida o pide cambios desde la interfaz: lo escribe la propia fuente donde el agente ya lo lee, y se pide una corrida para que lo
+    aplique en segundos (si solo hay que sincronizar, no gasta tokens)."""
+    from . import fuentes as F
+    accion, texto = str(cuerpo.get("action", "")), cuerpo.get("text", "")
+    if accion not in ACCIONES:
+        raise ValueError("The action must be one of: " + ", ".join(ACCIONES) + ".")
+    if not isinstance(texto, str) or len(texto) > 1500:
+        raise ValueError("The text must be at most 1500 characters.")
+    cfg = _cfg_fuentes(d, env, semillas)
+    lista = F.cargar(cfg).lista
+    dueno = next((f for f in lista if getattr(f, "almacen", None) is not None and f.almacen.get(tid)), None) or next((f for f in lista if f.tipo == "memo"), None)
+    if dueno is None:
+        raise Falta("Request not found.")
+    try:
+        dueno.responder(tid, accion, texto)
+    except KeyError:
+        raise Falta("Request not found.") from None
+    except F.ErrorFuente as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPStatusError as e:
+        try:
+            detalle = str(e.response.json().get("detail", ""))[:200]
+        except ValueError:
+            detalle = ""
+        raise ValueError(f"{dueno.etiqueta or dueno.tipo} answered {e.response.status_code}" + (f": {detalle}" if detalle else "")) from None
+    except httpx.HTTPError:
+        raise ValueError(f"Could not reach {dueno.etiqueta or dueno.tipo}.") from None
+    try:
+        despierta = bool(job_correr(d, semillas, "memo_agent"))
+    except (ValueError, Falta):
+        despierta = False
+    log.info("reply %s on %s/%s", accion, proyecto, tid)
+    return {"ok": True, "woken": despierta}
 
 
 def lista_fuentes(d: Path, env: dict, semillas: Path) -> dict:
@@ -530,6 +641,14 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply)?)?", ruta)
+            if m:
+                if metodo == "GET" and not m.group(2):
+                    return 200, solicitudes(d, env, semillas, m.group(1), parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
+                if metodo == "GET" and not m.group(3):
+                    return 200, solicitud_detalle(d, env, semillas, m.group(1), m.group(2))
+                if metodo == "POST" and m.group(3):
+                    return 200, responder_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/threads(?:/([A-Za-z0-9_-]{1,64}))?", ruta)
             if m and metodo == "GET":
                 hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")

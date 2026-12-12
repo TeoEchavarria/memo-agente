@@ -62,6 +62,13 @@ def leer_config(ajustes_dir: Path) -> list[dict]:
     return []
 
 
+def _cerrar_hilo(cfg):
+    def f(tarea: dict):
+        from .. import flujo
+        flujo.cerrar_validada(cfg, tarea)
+    return f
+
+
 def construir(spec: dict, cfg, local: Local):
     """Un adaptador a partir de su ficha; None si la ficha no es valida."""
     tipo, fid = str(spec.get("tipo", "")), str(spec.get("id", ""))
@@ -73,7 +80,7 @@ def construir(spec: dict, cfg, local: Local):
         return MemoAPI(cfg.memo_url, cfg.memo_token) if cfg.memo_url else None
     if tipo == "google_tasks":
         from .google_tasks import GoogleTasksFuente
-        return GoogleTasksFuente(cfg, spec, local)
+        return GoogleTasksFuente(cfg, spec, local, al_validar=_cerrar_hilo(cfg))
     if tipo == "github_projects":
         from .github_projects import GithubProjectsFuente
         return GithubProjectsFuente(cfg, spec, local)
