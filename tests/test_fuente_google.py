@@ -179,6 +179,72 @@ def test_sin_lista_next_actions_la_pregunta_queda_en_las_notas_de_la_tarea(mundo
     assert n["estado"] == "respondida" and n["hilo"][-1]["texto"] == "Azul"
 
 
+def test_titulo_de_la_tarea_de_validar():
+    from agente.fuentes.google_tasks import titulo_validacion
+    assert titulo_validacion("[fime] [fime] #xs Cambiar categorias", ["https://github.com/u/fime/pull/3"]) == "[fime] [fime] 3 status : Open"
+    assert titulo_validacion("[fime][backend] #s Nuevo endpoint", ["https://github.com/u/fime/pull/3", "https://github.com/u/fime-backend/pull/12"]) == "[fime] [backend] 3+12 status : Open"
+    assert titulo_validacion("Sin etiquetas", ["https://github.com/u/x/pull/9"]) == "PR 9 status : Open"
+
+
+def test_al_entregar_un_pr_se_elimina_la_tarea_y_nace_una_minima_de_validar(mundo):
+    g, f = mundo["g"], mundo["f"]
+    a = g.nueva("L1", "[fime] [fime] #xs Cambiar categorias")
+    f.pendientes()
+    pr = "https://github.com/u/fime/pull/7"
+    f.resultado("g-" + a, {"estado": "hecha", "mensaje": "Cambie las categorias.\nDraft PR: " + pr, "avance": True, "prs": [pr, "javascript:alert(1)"], "hilo_resumen": "notas internas"})
+    assert g.tareas["L1"] == {}                                                  # la de CLAUDE se elimina
+    (pid, p), = g.tareas["L2"].items()                                           # y nace una MINIMA: titulo con el PR y su estado, y solo el enlace
+    assert p["title"] == "[fime] [fime] 7 status : Open" and p["notes"] == pr
+    t = f.almacen.get("g-" + a)
+    assert t["estado"] == "hecha" and t["pendiente"]["tipo"] == "validacion" and t["google_borrada"] is True
+    assert t["entrega"] == {"prs": [pr], "resumen": "notas internas", "titular": ""}            # lo que el agente recordara al cerrar el hilo
+    assert f.pendientes() == []                                                  # mientras siga en Open, no hay nada que hacer
+
+
+def test_cambiar_open_por_close_valida_y_cierra_el_hilo(mundo):
+    g, f = mundo["g"], mundo["f"]
+    cerradas = []
+    f.al_validar = cerradas.append
+    a = g.nueva("L1", "[fime] [fime] #xs Cambiar")
+    f.pendientes()
+    f.resultado("g-" + a, {"estado": "hecha", "mensaje": "Listo", "prs": ["https://github.com/u/fime/pull/7"]})
+    (pid, p), = g.tareas["L2"].items()
+    assert f.pendientes() == [] and cerradas == []
+    p["title"] = "[fime] [fime] 7 status : CLOSE"                                # tu confirmacion: Open -> CLOSE
+    assert f.pendientes() == []
+    t = f.almacen.get("g-" + a)
+    assert t["estado"] == "hecha" and t["pendiente"] is None and t["validada"] and f.almacen.mensajes("g-" + a)[-1]["texto"] == "Validated."
+    assert p["status"] == "completed" and [c["id"] for c in cerradas] == ["g-" + a] and cerradas[0]["entrega"]["prs"]      # la tarea se cierra y el hilo tambien
+    f.pendientes()
+    assert len(cerradas) == 1                                                    # una sola vez
+
+
+def test_marcarla_hecha_sin_texto_valida_y_con_texto_pide_cambios(mundo):
+    g, f = mundo["g"], mundo["f"]
+    cerradas = []
+    f.al_validar = cerradas.append
+    a = g.nueva("L1", "[fime] #xs Una")
+    b = g.nueva("L1", "[fime] #xs Otra")
+    f.pendientes()
+    for x in (a, b):
+        f.resultado("g-" + x, {"estado": "hecha", "mensaje": "Listo", "prs": [f"https://github.com/u/fime/pull/{1 if x == a else 2}"]})
+    pa, pb = [v for v in g.tareas["L2"].values()]
+    pa["status"] = "completed"                                                   # hecha sin escribir nada: validado
+    pb["status"], pb["notes"] = "completed", pb["notes"] + "\nFalta el icono del reloj"
+    pend = f.pendientes()
+    assert [c["id"] for c in cerradas] == ["g-" + a]
+    assert [(x["id"], x["estado"], x["hilo"][-1]["texto"]) for x in pend] == [("g-" + b, "respondida", "Changes requested on the pull request: Falta el icono del reloj")]
+    assert not f.almacen.get("g-" + b).get("validada")                           # su hilo sigue abierto
+
+
+def test_sin_prs_no_hay_tarea_de_validar(mundo):
+    g, f = mundo["g"], mundo["f"]
+    b = g.nueva("L1", "Sin PR")
+    f.pendientes()
+    f.resultado("g-" + b, {"estado": "ya_esta", "mensaje": "ya estaba"})        # sin nada que revisar: solo se elimina
+    assert g.tareas["L1"] == {} and g.tareas["L2"] == {}
+
+
 def test_una_validacion_dudosa_nunca_aprueba(mundo):
     g, f = mundo["g"], mundo["f"]
     a = g.nueva("L1", "Enviar correo")
@@ -231,6 +297,19 @@ def test_vista_en_vivo_cuando_el_volumen_es_de_solo_lectura(mundo, monkeypatch):
     monkeypatch.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
     items = f.tareas(sincronizar=True)["items"]
     assert [(i["id"], i["estado"], i["titulo"]) for i in items] == [("g-" + a, "nueva", "[fime] Nueva sin procesar")]
+
+
+def test_vista_en_vivo_no_pierde_los_tickets_procesados_ni_cuenta_la_tarea_de_validacion_como_ticket(mundo, monkeypatch):
+    g, f = mundo["g"], mundo["f"]
+    f.almacen.poner("g-ORIG", google_id="ORIG", titulo="[fime] Cambiar categorias", estado="hecha", google_borrada=True, entrega={"prs": ["https://github.com/u/fime/pull/3"]},
+                    pendiente={"lista": "L1", "task": "VAL1", "tipo": "validacion", "pregunta": ""})
+    val = g.nueva("L1", "[fime] [fime] 3 status : Open")
+    f.almacen.poner("g-ORIG", pendiente={"lista": "L1", "task": val, "tipo": "validacion", "pregunta": ""})
+    nueva = g.nueva("L1", "[fime] Otra cosa")
+    monkeypatch.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
+    items = f.tareas(sincronizar=True)["items"]
+    assert sorted(i["id"] for i in items) == sorted(["g-ORIG", "g-" + nueva])                  # el ticket sigue; su tarea de validacion no es otro ticket
+    assert next(i for i in items if i["id"] == "g-ORIG")["awaiting"] == "validacion"
 
 
 # ------------------------------------------------------------------ presupuesto local y carga de fuentes
@@ -290,3 +369,93 @@ def test_corrida_completa_sin_memo(mundo, monkeypatch):
     total = entrada.correr_fuentes(cfg, fs, POL, "manual")
     assert total["estado"] == "ok" and total["tareas"] == ["Otra"]
     assert entrada.correr_fuentes(cfg, fuentes.Fuentes([], mundo["local"]), POL, "manual")["estado"] == "omitida"
+
+
+# ------------------------------------------------------------------ responder desde la interfaz: escribe donde el resolver del agente ya lee
+def _con_pendiente(mundo, tipo, titulo="[fime] #xs Cambiar", **cuerpo):
+    g, f = mundo["g"], mundo["f"]
+    a = g.nueva("L1", titulo)
+    f.pendientes()
+    if tipo == "validacion":
+        f.resultado("g-" + a, {"estado": "hecha", "mensaje": "Listo", "prs": ["https://github.com/u/fime/pull/7"]})
+    elif tipo == "contexto":
+        f.resultado("g-" + a, {"estado": "espera_usuario", "mensaje": "¿Cual archivo?"})
+    else:
+        f.resultado("g-" + a, {"estado": "necesita_ok", "mensaje": "¿Enviar?", "accion": {"tipo": "x", "resumen": "r", "detalle": {}}})
+    p = g.tareas["L2"][f.almacen.get("g-" + a)["pendiente"]["task"]]                  # la tarea pendiente de ESTA solicitud
+    return "g-" + a, p
+
+
+def test_las_filas_dicen_que_espera_de_ti(mundo):
+    f = mundo["f"]
+    tid, p = _con_pendiente(mundo, "validacion")
+    fila = f.tareas()["items"][0]
+    assert fila["awaiting"] == "validacion" and fila["prs"] == ["https://github.com/u/fime/pull/7"] and fila["estado"] == "hecha"      # no aparece como "Done"
+    tid2, p2 = _con_pendiente(mundo, "contexto", "Otra")
+    fila2 = [x for x in f.tareas()["items"] if x["id"] == tid2][0]
+    assert fila2["awaiting"] == "pregunta" and "¿Cual archivo?" in fila2["pregunta"]
+
+
+def test_validar_desde_la_interfaz_cambia_open_por_close_y_el_agente_lo_recoge(mundo):
+    g, f = mundo["g"], mundo["f"]
+    cerradas = []
+    f.al_validar = cerradas.append
+    tid, p = _con_pendiente(mundo, "validacion")
+    assert f.responder(tid, "validate") == {"ok": True}
+    assert p["title"] == "[fime] 7 status : CLOSE" and p["status"] == "completed"
+    f.pendientes()                                                              # el resolver existente lo interpreta: sin logica nueva
+    assert [c["id"] for c in cerradas] == [tid] and f.almacen.get(tid)["validada"]
+
+
+def test_pedir_cambios_desde_la_interfaz_reactiva_el_trabajo(mundo):
+    f = mundo["f"]
+    tid, p = _con_pendiente(mundo, "validacion")
+    with pytest.raises(ValueError, match="Say what should change"):
+        f.responder(tid, "changes", "  ")
+    f.responder(tid, "changes", "Falta el icono del reloj")
+    assert p["notes"] == "https://github.com/u/fime/pull/7\nFalta el icono del reloj" and p["status"] == "completed"
+    (n,) = f.pendientes()
+    assert n["estado"] == "respondida" and n["hilo"][-1]["texto"] == "Changes requested on the pull request: Falta el icono del reloj"
+
+
+def test_contestar_y_aprobar_desde_la_interfaz(mundo):
+    f = mundo["f"]
+    tid, p = _con_pendiente(mundo, "contexto")
+    with pytest.raises(ValueError, match="Write your answer"):
+        f.responder(tid, "answer", "")
+    with pytest.raises(ValueError, match="waiting for an answer"):
+        f.responder(tid, "validate")
+    f.responder(tid, "answer", "Categorias.kt")
+    assert p["notes"].endswith("--- Tu respuesta ---\nCategorias.kt") and p["status"] == "completed"
+    (n,) = f.pendientes()
+    assert n["estado"] == "respondida" and n["hilo"][-1]["texto"] == "Categorias.kt"
+    tid3, _p3 = _con_pendiente(mundo, "contexto", "Una pregunta")
+    with pytest.raises(ValueError, match="not an approval"):
+        f.responder(tid3, "approve")                                             # aprobar solo vale para una aprobacion, no para una pregunta
+    tid2, p2 = _con_pendiente(mundo, "aprobacion", "Enviar correo")
+    f.responder(tid2, "reject", "mejor mañana")
+    assert [x["estado"] for x in f.pendientes() if x["id"] == tid2] == ["rechazada"]
+
+
+def test_responder_sin_nada_pendiente_o_con_accion_rara(mundo):
+    g, f = mundo["g"], mundo["f"]
+    a = g.nueva("L1", "Tarea")
+    f.pendientes()
+    with pytest.raises(ValueError, match="Nothing is waiting"):
+        f.responder("g-" + a, "answer", "hola")
+    with pytest.raises(ValueError, match="Unknown action"):
+        f.responder("g-" + a, "borrar")
+    with pytest.raises(KeyError):
+        f.responder("g-nope", "answer", "x")
+
+
+def test_sin_next_actions_se_responde_editando_la_nota_de_la_tarea(mundo):
+    g, f = mundo["g"], mundo["f"]
+    del g.listas["L2"]
+    a = g.nueva("L1", "Tarea")
+    f.pendientes()
+    f.resultado("g-" + a, {"estado": "espera_usuario", "mensaje": "¿Que color?"})
+    f.responder("g-" + a, "answer", "Azul")
+    assert g.tareas["L1"][a]["notes"].startswith("Azul\n\n--- Claude ---")
+    (n,) = f.pendientes()
+    assert n["estado"] == "respondida" and n["hilo"][-1]["texto"] == "Azul"

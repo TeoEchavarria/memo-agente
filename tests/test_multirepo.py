@@ -129,12 +129,12 @@ def mundo(tmp_path, monkeypatch):
     real = repos.asegurar_clon
     monkeypatch.setattr(repos, "asegurar_clon", lambda rd, p, tk="", remoto_=None: real(rd, p, tk, remoto=str(remotos[p.repo])))
     monkeypatch.setenv("GITHUB_TOKEN", "t")
-    prs, cuerpos = [], []
-    monkeypatch.setattr(entrega, "abrir_pr", lambda p, rama, titulo, cuerpo, token, cliente=None: prs.append(p.repo) or f"https://github.com/{p.repo}/pull/{len(prs)}")
+    prs, cuerpos, bodies = [], [], []
+    monkeypatch.setattr(entrega, "abrir_pr", lambda p, rama, titulo, cuerpo, token, cliente=None: (prs.append(p.repo), bodies.append(cuerpo)) and f"https://github.com/{p.repo}/pull/{len(prs)}")
     monkeypatch.setattr(entrega, "actualizar_cuerpo", lambda p, url, cuerpo, token, cliente=None: cuerpos.append((p.repo, cuerpo)) or True)
     evf = tmp_path / "ev.jsonl"
     monkeypatch.setenv(eventos.VARIABLE, str(evf))
-    return {"cfg": cfg, "prs": prs, "cuerpos": cuerpos, "eventos": evf, "remotos": remotos}
+    return {"cfg": cfg, "prs": prs, "cuerpos": cuerpos, "eventos": evf, "remotos": remotos, "bodies": bodies}
 
 
 def tarea(titulo, **kw):

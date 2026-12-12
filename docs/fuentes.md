@@ -24,10 +24,15 @@ El gasto (tokens por hora y dia, USD por corrida) lo controla Memo si esta conec
 ### Como se comporta la lista CLAUDE
 - Es una **bandeja de entrada**: al procesar una tarea (`hecha` o `ya_esta`) el agente la **elimina** de la lista. El historial (resumen, PR, hilo) queda en
   el estado local y en la pantalla Projects.
-- Si hace falta otra informacion o **una validacion**, la tarea de CLAUDE tambien se elimina y se crea una **tarea nueva** en `Next Actions` que dice
-  exactamente que se pide: `Responder a Claude: <titulo>` (con la pregunta concreta) o `Validar (Claude): <titulo>` (escribe `SI` o `NO`).
-- Tu respuesta: escribe bajo `--- Tu respuesta ---` y marca esa tarea como hecha. El agente retoma el trabajo con tu respuesta en el hilo.
-  Una validacion que no se entiende **nunca** aprueba: se vuelve a preguntar.
+- Si hace falta otra informacion, la tarea de CLAUDE tambien se elimina y se crea una **tarea nueva** en `Next Actions` con la pregunta concreta:
+  `Responder a Claude: <titulo>`. Escribe tu respuesta bajo `--- Tu respuesta ---` y marcala como hecha.
+- Cuando el agente **entrega un PR**, la tarea de CLAUDE se elimina y se crea una tarea **minima** de validar: el titulo lleva las etiquetas de la tarea, el
+  numero del PR y su estado, `[fime] [fime] 3 status : Open` (varios PR: `3+5`), y la descripcion es solo el enlace. **Toda la informacion esta en el PR**
+  (que cambio, supuestos, archivos, comprobaciones, la peticion). Para confirmar, cambia `Open` por `CLOSE` en el titulo (o marca la tarea como hecha). Si la
+  marcas hecha **escribiendo** que cambiar en la descripcion, el trabajo se reactiva sobre la misma rama.
+- **Hilos.** Una tarea que queda abierta (pregunta o validacion pendiente) abre su **hilo**, sea cual sea la talla. Es memoria de trabajo para el agente, no
+  para leerla: la peticion, el intercambio, la descripcion del PR, archivos, rama, comprobaciones y supuestos. Al validar, el hilo de la solicitud se cierra
+  (queda entero) y el **hilo general** del proyecto recibe un unico resumen con los enlaces. Se ven en Projects → el proyecto.
 - Sin lista `Next Actions` no hay donde crear la tarea nueva: entonces la tarea se queda en CLAUDE con la pregunta en sus notas, y se responde
   editando la nota.
 - Si Google falla al eliminar, el agente lo reintenta en la siguiente vuelta y **no** rehace el trabajo.
@@ -45,3 +50,12 @@ proyecto se indica `proyecto` en la fuente. Verificada en vivo contra un proyect
 PAT con Work Items (lectura y escritura). Los estados dependen del proceso del proyecto (Basic: To Do / Doing / Done; Agile: New / Active / Closed):
 se configuran en la fuente; un estado vacio no mueve el item (solo comenta). Etiqueta `repo:<alias>` en el work item elige el repo.
 Verifica el `api-version` de comentarios (`7.1-preview.4`) contra tu organizacion: aun no se probo en vivo.
+
+## Responder desde la pantalla del proyecto
+
+`#/projects/<id>` muestra arriba lo que espera algo de ti (validar, responder, aprobar) y debajo cada solicitud en una línea; el detalle va plegado.
+Cada mensaje del hilo tiene un titular de una frase (`resumen`) y, al abrirlo, el texto completo en markdown. Los titulares se calculan con reglas (sin modelo) si quien escribió el mensaje no puso el suyo.
+
+- `GET /api/settings/projects/<id>/requests[?sync=1]` lista las solicitudes; `GET …/requests/<tid>` trae la ficha (qué cambió, avisos, supuestos, archivos, comprobaciones) y la conversación.
+- `POST …/requests/<tid>/reply` con `{action: answer|approve|reject|validate|changes, text}` escribe la respuesta en la fuente (Google Tasks, tablero o Memo) y pide una corrida al agente, que la atiende en segundos. Requiere la cabecera `X-Requested-With: memo-agente` y no funciona en modo solo lectura.
+- La ficha (`tipo: ficha` en el hilo) es para la pantalla: no entra en el contexto del agente.

@@ -82,6 +82,7 @@ def test_xs_va_directo_sin_valorar_ni_hilo_y_abre_pr_borrador(mundo, monkeypatch
     assert [l[0] for l in llam] == [False]                                  # solo el agente de trabajo, sin valoracion
     tid, cuerpo = api.resultados[0]
     assert cuerpo["estado"] == "hecha" and "Draft PR: https://github.com/u/web/pull/1" in cuerpo["mensaje"]
+    assert cuerpo["prs"] == ["https://github.com/u/web/pull/1"]                  # la fuente lo usa para crear la tarea de validar
     assert mundo["prs"][0][0] == "claude/t1"
     assert "claude/t1" in subprocess.run(["git", "branch"], cwd=mundo["remoto"], capture_output=True, text=True).stdout
     assert not (mundo["cfg"].hilos_dir / "web").exists()                    # XS no usa hilo

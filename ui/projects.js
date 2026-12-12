@@ -104,38 +104,186 @@ async function pickRepo(dlg, isNew) {
   fillFromPicks(dlg);
 }
 
-/* One project: its details and its conversation threads (git-flow style: one universal thread plus one thread per request). */
-const THREAD_LABEL = { mensaje: "", pregunta: "Question", respuesta: "Reply", plan: "Plan", hito: "Step", aviso: "Notice", cierre: "Closed" };
+/* One project, master-detail: active tickets on the left (scope), their PRs and conversation on the right (execution).
+   Every message is a one-line headline with the full text under it; technical details sit in small tabs, closed by default. */
+const REQ_STATE = {
+  validate: { label: "Ready to validate", kind: "warn" }, answer: { label: "Needs your answer", kind: "warn" }, approve: { label: "Needs your approval", kind: "warn" },
+  working: { label: "Working", kind: "run" }, done: { label: "Done", kind: "ok" }, failed: { label: "Failed", kind: "bad" },
+};
+const WHO = { usuario: "You", agente: "Agent", valorador: "Agent", entrega: "Delivery", sistema: "System", planificador: "Planner", validador: "Checks" };
+const INTERNAL = new Set(["entrega", "sistema", "planificador", "validador"]);          // lo que escribe el sistema para el agente: va aparte
+const whoOf = (de) => WHO[de] || (String(de).startsWith("agente") ? "Agent" : de);
+const estChip = (st) => `<span class="est ${REQ_STATE[st].kind}">${esc(REQ_STATE[st].label)}</span>`;
+const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"} ${ICON.ext}</a>`).join(" ");
+const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
+const needsYou = (r) => ["validate", "answer", "approve"].includes(r.state);
+
+function msgHtml(m) {
+  return `<details class="msg"><summary><span class="who">${esc(whoOf(m.de))}</span><span class="t">${esc(m.resumen)}</span><span class="when">${esc(fmtAgo(parseFecha(m.t)))}</span></summary>
+    <div class="md">${md(m.texto)}</div></details>`;
+}
+
+function bubbleHtml(m, key, open) {
+  const me = m.de === "usuario";
+  return `<details class="bub ${me ? "me" : "ag"}" data-mk="${esc(key)}" ${open ? "open" : ""}><summary><span class="who">${esc(me ? "You" : whoOf(m.de))}</span><span class="t">${esc(m.resumen)}</span><span class="when">${esc(fmtAgo(parseFecha(m.t)))}</span></summary>
+    <div class="md">${md(m.texto)}</div></details>`;
+}
+
+/* The technical detail of a request, one panel per tab (only the tabs that have content). */
+function techPanels(f, internal) {
+  const li = (xs) => `<ul>${xs.map((x) => `<li>${mdInline(x)}</li>`).join("")}</ul>`;
+  const out = [], ch = [];
+  if ((f.cambios || []).length) ch.push(li(f.cambios));
+  if (f.verificar) ch.push(`<p><strong>How to check:</strong> ${mdInline(f.verificar)}</p>`);
+  if ((f.checks || []).length) ch.push(`<div class="checks">${f.checks.map((c) => `<span class="chk ${c.ok ? "ok" : "bad"}" title="${esc(c.detalle || "")}">${c.ok ? ICON.check : "✗"} ${esc(c.nombre)}</span>`).join("")}</div>`);
+  if (ch.length) out.push({ k: "changes", label: "What changed", html: ch.join("") });
+  if ((f.supuestos || []).length) out.push({ k: "assumptions", label: "Assumptions", html: li(f.supuestos) });
+  if ((f.archivos || []).length) out.push({ k: "files", label: `Files (${f.archivos.length})`, html: `<ul class="files mono">${f.archivos.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` });
+  if (internal.length) out.push({ k: "notes", label: "Agent notes", html: `<div class="msgs">${internal.map(msgHtml).join("")}</div>` });
+  return out;
+}
 
 async function pageProject(id) {
   crumbs.innerHTML = `<a href="#/projects">Projects</a> / ${esc(id)}`;
-  view.innerHTML = `<h1>${esc(id)}</h1><p class="sub" id="psub"></p><div class="toolbar">${canWrite() ? `<button class="btn" id="edit">Edit project</button>` : ""}</div>
-    <div class="detail threads"><div class="panel"><div class="table-wrap" id="threads">${loading}</div></div><div class="panel" id="msgs">${empty("Pick a thread", "")}</div></div>
-    <h2 style="margin-top:24px">Recent activity</h2><div id="activity"></div>`;
-  activityPanel($("#activity"), id);
+  view.innerHTML = `<div class="pp-head"><h1>${esc(id)}</h1><span class="pp-meta" id="psub"></span><span class="muted small" id="note"></span><span class="sp"></span>
+      <div class="seg" id="seg"><button type="button" data-tab="threads" class="on">Threads</button><button type="button" data-tab="memory">Memory</button><button type="button" data-tab="runs">Runs</button></div>
+      <button class="btn small" id="refresh">${ICON.refresh} Refresh</button>${canWrite() ? `<button class="btn small" id="edit">Edit</button>` : ""}</div>
+    <div class="pp-cols" id="p-threads"><aside class="pp-left"><div class="pp-lh"><strong id="lcount">Active threads</strong><label class="small muted"><input type="checkbox" id="closed"> Show closed</label></div><div class="pp-list" id="left">${loading}</div></aside>
+      <section class="pp-right" id="right"></section></div>
+    <div class="pp-pane" id="p-memory" hidden></div><div class="pp-pane" id="p-runs" hidden></div>`;
+  const enc = encodeURIComponent, base = `/projects/${enc(id)}`;
   let data;
-  try { data = await S.get("/projects"); } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); return; }
+  try { data = await S.get("/projects"); } catch (e) { $("#left").innerHTML = errorBox(e, "the workspace service"); return; }
   const p = data.projects.find((x) => x.id === id);
   if (!p) { view.innerHTML = `<h1>${esc(id)}</h1>${empty("Project not found", '<a href="#/projects">Back to projects</a>')}`; return; }
-  $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono">${esc(r.alias)} → ${esc(r.repo)} (${esc(r.rama_base)})</span>`).join(" ")} · size <span class="chip">${esc(p.talla.toUpperCase())}</span> · up to ${p.max_agentes} agent(s)${p.memoria ? " · memory on" : ""}${p.repos.some((r) => r.validar.length) ? ` · ${p.repos.reduce((n, r) => n + r.validar.length, 0)} check command(s)` : ""}`;
-  const edit = $("#edit");
-  if (edit) edit.onclick = () => projectDialog(data, p, () => pageProject(id));
-  const open = async (hid) => {
-    $("#msgs").innerHTML = loading;
-    try {
-      const m = (await S.get(`/projects/${encodeURIComponent(id)}/threads/${encodeURIComponent(hid)}`)).messages;
-      $("#msgs").innerHTML = m.length ? `<ul class="timeline thread">${m.map((x) => `<li class="tl ${x.tipo === "aviso" ? "bad" : ""}"><span class="tl-t">${esc((x.t || "").slice(11, 16))}</span><span class="chip">${esc(x.de)}</span>
-        <span class="tl-x">${THREAD_LABEL[x.tipo] ? `<b>${THREAD_LABEL[x.tipo]}:</b> ` : ""}${esc(x.texto)}</span></li>`).join("")}</ul>` : empty("Empty thread", "");
-    } catch (e) { $("#msgs").innerHTML = errorBox(e, "the workspace service"); }
+  $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono" title="${esc(r.repo)}">${esc(r.alias)}</span>`).join(" ")} <span class="muted small">size ${esc(p.talla.toUpperCase())} · ${p.max_agentes} agent(s)</span>`;
+  if ($("#edit")) $("#edit").onclick = () => projectDialog(data, p, () => pageProject(id));
+
+  let REQS = [], SEL = null, SHOW_CLOSED = false;
+  const DET = {}, DETK = {}, SENT = new Set(), MK = new Map(), TAB = {}, DRAFT = {}, REPLY = new Set();
+  const shown = () => REQS.filter((r) => (SHOW_CLOSED || r.state !== "done") && (!SEL || r.id === SEL));
+  const stamp = (r) => `${r.updated}|${r.thread.messages}|${r.state}`;
+
+  const leftCard = (r) => `<div class="th ${r.id === SEL ? "sel" : ""} ${needsYou(r) ? "need" : ""}" role="button" tabindex="0" data-sel="${esc(r.id)}">
+    <div class="t">${esc(r.title)}</div>
+    <div class="m">${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${estChip(r.state)}<span class="muted small">${r.prs.length ? r.prs.length + (r.prs.length === 1 ? " PR" : " PRs") : "no PR yet"}</span>${extLink(r.url, "Open the ticket")}</div></div>`;
+
+  const actions = (r) => {
+    if (SENT.has(r.id)) return `<div class="req-sent">${ICON.send} Sent. The agent picks it up in a few seconds.</div>`;
+    if (!canWrite()) return "";
+    const box = (ph, act) => `<div class="reply" ${r.state === "validate" && !REPLY.has(r.id) && !DRAFT[r.id] ? "hidden" : ""}><textarea rows="2" placeholder="${ph}" data-draft="${esc(r.id)}">${esc(DRAFT[r.id] || "")}</textarea><button class="btn primary small" data-act="${act}">${ICON.send} Send</button></div>`;
+    if (r.state === "validate") return `<div class="acts"><button class="btn primary small" data-act="validate">${ICON.check} Looks good</button><button class="btn small" data-act="changes-open">${ICON.pencil} Request changes</button></div>${box("What should change?", "changes")}`;
+    if (r.state === "answer") return box("Your answer", "answer");
+    if (r.state === "approve") return `<div class="acts"><button class="btn primary small" data-act="approve">Approve</button><button class="btn small" data-act="reject">Reject</button></div>`;
+    return "";
   };
-  try {
-    const t = (await S.get(`/projects/${encodeURIComponent(id)}/threads`)).threads.sort((a, b) => (b.universal ? 1 : 0) - (a.universal ? 1 : 0));
-    $("#threads").innerHTML = t.length ? `<table><thead><tr><th>Thread</th><th class="r">Messages</th><th>State</th></tr></thead><tbody>${t.map((x) =>
-      `<tr class="click" data-id="${esc(x.id)}"><td>${x.universal ? "<b>Universal</b> <span class='muted'>(project history)</span>" : `<span class="mono">${esc(x.id)}</span>`}</td><td class="r num">${x.mensajes}</td><td>${x.universal ? "" : x.cerrado ? '<span class="pill ok">Closed</span>' : '<span class="pill">Open</span>'}</td></tr>`).join("")}</tbody></table>`
-      : empty("No threads yet", "Requests of size M and L keep a thread. Closing one adds a single summary to the universal thread.");
-    $("#threads").onclick = (ev) => { const tr = ev.target.closest("tr[data-id]"); if (tr) open(tr.dataset.id); };
-    if (t.length) open((t.find((x) => x.universal) || t[0]).id);
-  } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); }
+
+  const upCard = (r) => {
+    const det = DET[r.id], f = (det && det.ficha) || {}, ms = det ? det.messages : null;
+    const vis = (ms || []).filter((m) => !INTERNAL.has(m.de)), internal = (ms || []).filter((m) => INTERNAL.has(m.de));
+    const av = (f.avisos || [])[0];
+    const conv = !ms ? `<div class="muted small">${loading}</div>` : vis.length ? `<div class="conv">${vis.map((m, i) => { const k = r.id + ":" + i; return bubbleHtml(m, k, MK.has(k) ? MK.get(k) : i === vis.length - 1 && m.texto.length <= 400); }).join("")}</div>` : `<div class="muted small">No messages yet.</div>`;
+    const tabs = techPanels(f, internal), cur = TAB[r.id] || "";
+    return `<article class="up" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${estChip(r.state)}<span class="title">${esc(r.title)}</span>${prChips(r.prs)}${extLink(r.url, "Open the ticket")}</div>
+      ${r.state === "answer" && r.question ? `<div class="r2 md">${md(r.question)}</div>` : r.summary ? `<div class="r2 muted">${esc(r.summary)}</div>` : ""}
+      ${av ? `<div class="aviso">${ICON.warn} <span>${mdInline(av)}${(f.avisos || []).length > 1 ? ` <span class="muted">(+${f.avisos.length - 1} more)</span>` : ""}</span></div>` : ""}${actions(r)}</div>
+      <div class="ub">${conv}${tabs.length ? `<div class="tabs" role="tablist">${tabs.map((t) => `<button type="button" role="tab" data-tab="${t.k}" class="${cur === t.k ? "on" : ""}">${esc(t.label)}</button>`).join("")}</div>
+        ${tabs.map((t) => `<div class="tp" data-p="${t.k}" ${cur === t.k ? "" : "hidden"}>${t.html}</div>`).join("")}` : ""}</div></article>`;
+  };
+
+  const draw = (force) => {
+    if (!force && document.activeElement && document.activeElement.matches && document.activeElement.matches(".pp-right textarea")) return;   // no pisar lo que se esta escribiendo
+    const L = $("#left"), R = $("#right"), ls = L.scrollTop, rs = R.scrollTop;
+    const act = REQS.filter((r) => SHOW_CLOSED || r.state !== "done");
+    SENT.forEach((rid) => { const r = REQS.find((x) => x.id === rid); if (!r || !needsYou(r)) SENT.delete(rid); });
+    $("#lcount").textContent = `Active threads · ${REQS.filter((r) => r.state !== "done").length}`;
+    L.innerHTML = act.length ? act.map(leftCard).join("") : empty("No active threads", REQS.length ? "Everything is closed." : "Write a task such as <code>[" + esc(id) + "] #s Do something</code> in one of your task sources.");
+    const list = shown();
+    R.innerHTML = list.length ? list.map(upCard).join("") : `<div class="pp-none">${ICON.check} Nothing to follow right now.</div>`;
+    L.scrollTop = ls; R.scrollTop = rs;
+  };
+
+  const load = async (sync) => {
+    const btn = $("#refresh");
+    btn.disabled = true;
+    try {
+      const r = await S.get(`${base}/requests${sync ? "?sync=1" : ""}`);
+      REQS = r.requests;
+      const err = r.sources.find((s) => s.error);
+      $("#note").textContent = r.sources.length ? (err ? `${err.label}: ${err.error}` : `${r.sources.map((s) => s.label).join(" · ")} · ${sync ? "read just now" : "up to date"}`) : "No task source is connected.";
+      $("#note").style.color = err || !r.sources.length ? "var(--bad)" : "";
+      await Promise.all(REQS.filter((x) => (SHOW_CLOSED || x.state !== "done") && DETK[x.id] !== stamp(x)).map(async (x) => {
+        try { DET[x.id] = await S.get(`${base}/requests/${enc(x.id)}`); DETK[x.id] = stamp(x); } catch { /* se reintenta en la siguiente lectura */ }
+      }));
+      draw(!!sync);
+    } catch (e) { $("#left").innerHTML = errorBox(e, "the workspace service"); }
+    finally { btn.disabled = false; }
+  };
+  const send = async (rid, action, text) => {
+    try {
+      await S.post(`${base}/requests/${enc(rid)}/reply`, { action, text });
+      SENT.add(rid); delete DRAFT[rid]; REPLY.delete(rid);
+      toast("Sent. The agent will pick it up in a few seconds.");
+      await load(false); draw(true);
+    } catch (e) { toast(e.message, "bad"); }
+  };
+
+  const pane = {
+    memory: async (el) => {
+      el.innerHTML = loading;
+      try {
+        const ms = (await S.get(`${base}/threads/universal`)).messages;
+        el.innerHTML = ms.length ? `<p class="muted small">What the agent remembers about this project: one line per request you validated.</p><div class="msgs">${ms.map(msgHtml).join("")}</div>` : empty("Nothing yet", "Each request you validate adds one line here for the agent to remember.");
+      } catch (e) { el.innerHTML = errorBox(e, "the workspace service"); }
+    },
+    runs: async (el) => {
+      el.innerHTML = loading;
+      try {
+        const runs = (await S.get("/projects/activity")).runs.filter((r) => r.projects.includes(id));
+        el.innerHTML = runs.length ? `<div class="panel"><div class="table-wrap"><table><thead><tr><th>Started</th><th>Result</th><th class="r">Cost</th><th>Last step</th></tr></thead><tbody>${runs.map((r) =>
+          `<tr class="click" data-run="${esc(r.id)}"><td>${esc(fmtAgo(parseFecha(r.start)))}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td><td class="r num">${fmtUsd(r.usd)}</td><td style="white-space:normal">${esc(r.last_event)}</td></tr>`).join("")}</tbody></table></div></div>` : empty("No runs for this project yet", "");
+        el.onclick = (e2) => { const tr = e2.target.closest("tr[data-run]"); if (tr) location.hash = "#/runs/memo_agent/" + encodeURIComponent(tr.dataset.run); };
+      } catch (e) { el.innerHTML = errorBox(e, "the workspace service"); }
+    },
+  };
+  const setTab = (name) => {
+    view.querySelectorAll("#seg button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+    $("#p-threads").hidden = name !== "threads"; $("#p-memory").hidden = name !== "memory"; $("#p-runs").hidden = name !== "runs";
+    if (name !== "threads") pane[name]($("#p-" + name));
+  };
+
+  view.addEventListener("input", (ev) => { const t = ev.target.closest("textarea[data-draft]"); if (t) DRAFT[t.dataset.draft] = t.value; });
+  view.addEventListener("click", (ev) => {
+    const seg = ev.target.closest("#seg button");
+    if (seg) { setTab(seg.dataset.tab); return; }
+    const sum = ev.target.closest(".bub > summary");                          // se recuerda lo que abres a mano, no lo que abre el dibujo
+    if (sum) { const d = sum.parentElement; setTimeout(() => MK.set(d.dataset.mk, d.open)); return; }
+    const tab = ev.target.closest(".tabs button");
+    if (tab) {
+      const card = tab.closest(".up"), k = tab.dataset.tab, now = TAB[card.dataset.id] === k ? "" : k;
+      TAB[card.dataset.id] = now;
+      card.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === now));
+      card.querySelectorAll(".tp").forEach((d) => { d.hidden = d.dataset.p !== now; });
+      return;
+    }
+    const b = ev.target.closest("[data-act]");
+    if (b) {
+      const card = b.closest(".up"), rid = card.dataset.id, act = b.dataset.act;
+      if (act === "changes-open") { const r = card.querySelector(".reply"); r.hidden = !r.hidden; if (r.hidden) REPLY.delete(rid); else { REPLY.add(rid); r.querySelector("textarea").focus(); } return; }
+      const ta = card.querySelector("textarea"), text = ta ? ta.value.trim() : "";
+      if ((act === "answer" || act === "changes") && !text) { toast("Write something first.", "bad"); return; }
+      send(rid, act, text);
+      return;
+    }
+    if (ev.target.closest("a")) return;                                       // los enlaces externos abren aparte, no seleccionan
+    const th = ev.target.closest("[data-sel]");
+    if (th) { SEL = SEL === th.dataset.sel ? null : th.dataset.sel; draw(true); }
+  });
+  view.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches("[data-sel]")) { ev.preventDefault(); ev.target.click(); } });
+  $("#closed").onchange = async (ev) => { SHOW_CLOSED = ev.target.checked; await load(false); draw(true); };
+  $("#refresh").onclick = () => load(true);
+  await load(false);
+  schedule(() => load(false));
 }
 
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.
@@ -150,16 +298,16 @@ function activityPanel(host, projectId) {
   const draw = (a) => {
     const tasks = a.tasks.filter((t) => !projectId || t.project === projectId);
     const runs = a.runs.filter((r) => !projectId || r.projects.includes(projectId));
-    const when = (iso) => (iso ? fmtAgo(Date.parse(iso.endsWith("Z") ? iso : iso + "Z")) : "–");
+    const when = (iso) => (iso ? fmtAgo(parseFecha(iso)) : "–");
     const fuentes = a.sources.length ? a.sources.map((x) => `${x.label || x.id}: ${x.error ? x.error : x.synced ? "read just now" : "as last stored"}`).join(" · ") : "No task source is connected (see Connections).";
-    note.innerHTML = `${esc(fuentes)}. Checked ${esc(fmtAgo(Date.parse(a.read_at) || Date.now()))}.${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
+    note.innerHTML = `${esc(fuentes)}. Checked ${esc(fmtAgo(parseFecha(a.read_at)))}.${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
     note.style.color = a.sources.some((x) => x.error) || !a.sources.length ? "var(--bad)" : "";
     $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th></tr></thead><tbody>${tasks.map((t) =>
       `<tr><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}</td>
        <td><span class="chip">${esc(t.source || "")}</span></td>
        <td>${t.project ? `<a class="chip mono" href="#/projects/${encodeURIComponent(t.project)}">${esc(t.project)}${t.repo && t.repo !== t.project ? "·" + esc(t.repo) : ""}</a>` : t.unknown_project ? `<span class="pill bad" title="${esc(t.unknown_project)}">Unknown</span>` : '<span class="muted">None</span>'}</td>
        <td>${t.size ? `<span class="chip">${esc(t.size.toUpperCase())}</span>` : '<span class="muted">–</span>'}</td>
-       <td><span class="pill ${TASK_STATE_CLASS[t.state] || ""}">${esc(t.state_label)}</span></td><td class="r num">${t.attempts}</td>
+       <td><span class="pill ${t.awaiting ? "warn" : TASK_STATE_CLASS[t.state] || ""}">${esc(t.awaiting ? { validacion: "Ready to validate", pregunta: "Needs your answer", aprobacion: "Needs your approval" }[t.awaiting] : t.state_label)}</span></td><td class="r num">${t.attempts}</td>
        <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td></tr>`).join("")}</tbody></table>`
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
     $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th></tr></thead><tbody>${runs.map((r) =>

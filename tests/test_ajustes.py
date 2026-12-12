@@ -371,3 +371,93 @@ def test_actividad_junta_las_tareas_de_todas_las_fuentes(srv):
     assert [(s["id"], s["type"], s["connected"]) for s in a["sources"]] == [("google", "google_tasks", True)] and a["memo"]["connected"] is False
     (t,) = a["tasks"]
     assert (t["source"], t["project"], t["repo"], t["size"], t["state_label"]) == ("google", "fime", "backend", "s", "Waiting for you")
+
+
+# ------------------------------------------------------------------ solicitudes: lista, detalle y respuesta desde la interfaz
+def _montar_solicitudes(c, d, monkeypatch):
+    from agente.fuentes import google_tasks
+    from agente.hilos import Hilos
+    c.put("/sources/google", json={"tipo": "google_tasks"}, headers=H)
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    work = d / "work"
+    (work / "fuentes").mkdir(parents=True)
+    pr = "https://github.com/u/fime/pull/3"
+    (work / "fuentes" / "google.json").write_text(json.dumps({"tareas": {
+        "g-A1": {"id": "g-A1", "titulo": "[fime] [fime] #xs En la app del reloj cambiar categorias", "estado": "hecha", "intentos": 1, "creado": "2026-12-11T10:00:00",
+                 "actualizado": "2026-12-11T16:41:37+00:00", "resumen": "Listo", "pendiente": {"lista": "NA", "task": "P1", "tipo": "validacion", "pregunta": "x"},
+                 "entrega": {"prs": [pr], "resumen": "interno", "titular": "Migracion"}},
+        "g-B2": {"id": "g-B2", "titulo": "[fime] #s Otra", "estado": "hecha", "intentos": 1, "creado": "2026-12-10T10:00:00", "actualizado": "2026-12-10T10:00:00", "resumen": "ok"},
+        "g-C3": {"id": "g-C3", "titulo": "[fime] #s Una pregunta", "estado": "espera_usuario", "intentos": 1, "creado": "2026-12-11T11:00:00", "actualizado": "2026-12-11T11:00:00",
+                 "resumen": "¿Cual?", "pendiente": {"lista": "NA", "task": "P2", "tipo": "contexto", "pregunta": "¿Cual archivo?"}}}, "mensajes": {}, "meta": {}}))
+    h = Hilos(work / "hilos")
+    h.anadir("fime", "g-A1", "usuario", "[fime] [fime] #xs En la app del reloj cambiar categorias", "mensaje")
+    h.anadir("fime", "g-A1", "entrega", "[fime] " + pr + " | branch claude/x | files: a.kt, b.kt | checks: ok", "hito")
+    h.poner_ficha("fime", "g-A1", {"v": 1, "tema": "Categorias del reloj", "resumen": "Migra Mercado a Otros", "avisos": ["No compilado"], "prs": [{"alias": "fime", "url": pr, "rama": "claude/x"}]})
+    llamadas = []
+
+    def falso(self, metodo, ruta, **kw):
+        llamadas.append((metodo, ruta, kw.get("json")))
+        return {"title": "[fime] [fime] 3 status : Open", "notes": pr} if metodo == "GET" else {}
+    monkeypatch.setattr(google_tasks.GoogleTasksFuente, "_req", falso)
+    return llamadas
+
+
+def test_lista_de_solicitudes_pone_primero_lo_que_espera_algo_de_ti(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    r = c.get("/projects/fime/requests").json()
+    estados = {x["id"]: x for x in r["requests"]}
+    assert [x["state"] for x in r["requests"]][-1] == "done"                                          # lo terminado, al final
+    a = estados["g-A1"]
+    assert a["state"] == "validate" and a["title"] == "Categorias del reloj" and a["summary"] == "Migra Mercado a Otros"       # tema y resumen de la ficha
+    assert a["prs"] == [{"url": "https://github.com/u/fime/pull/3", "number": 3, "alias": "fime"}] and a["thread"]["messages"] == 2
+    assert estados["g-C3"]["state"] == "answer" and estados["g-C3"]["question"] == "¿Cual archivo?"
+    assert estados["g-B2"]["state"] == "done" and estados["g-B2"]["title"] == "Otra"                  # sin ficha: titulo limpio, sin etiquetas
+    assert {r["requests"][0]["id"], r["requests"][1]["id"]} == {"g-A1", "g-C3"}
+
+
+def test_detalle_de_una_solicitud_trae_ficha_y_titulares(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    det = c.get("/projects/fime/requests/g-A1").json()
+    assert det["ficha"]["avisos"] == ["No compilado"]
+    assert [m["resumen"] for m in det["messages"]] == ["Request · En la app del reloj cambiar categorias", "Delivery · PR #3 · 2 files"]
+    assert all(m["tipo"] != "ficha" for m in det["messages"])                                          # la ficha no va mezclada con los mensajes
+    assert c.get("/projects/fime/requests/g-nope").json()["ficha"] is None
+
+
+def test_responder_desde_la_interfaz_escribe_en_la_fuente_y_despierta_al_agente(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    r = c.post("/projects/fime/requests/g-A1/reply", json={"action": "validate"}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "woken": True}
+    patch = [x for x in llamadas if x[0] == "PATCH"][0]
+    assert patch[1].endswith("/lists/NA/tasks/P1") and patch[2]["title"] == "[fime] [fime] 3 status : CLOSE" and patch[2]["status"] == "completed"
+    pedidos = list((d / "pedidos").glob("*.json"))
+    assert len(pedidos) == 1 and json.loads(pedidos[0].read_text())["job"] == "memo_agent"             # el agente lo aplica en segundos, no en minutos
+    llamadas.clear()
+    assert c.post("/projects/fime/requests/g-C3/reply", json={"action": "answer", "text": "Categorias.kt"}, headers=H).status_code == 200
+    assert [x for x in llamadas if x[0] == "PATCH"][0][2]["notes"].endswith("--- Tu respuesta ---\nCategorias.kt")
+
+
+def test_responder_valida_la_peticion_y_respeta_las_defensas(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    u = "/projects/fime/requests/g-A1/reply"
+    assert c.post(u, json={"action": "validate"}).status_code == 403                                   # sin la cabecera de confirmacion
+    assert c.post(u, json={"action": "borrar"}, headers=H).status_code == 400
+    assert c.post(u, json={"action": "answer", "text": "x" * 1501}, headers=H).status_code == 400
+    assert c.post(u, json={"action": "changes", "text": ""}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests/g-nope/reply", json={"action": "answer", "text": "hola"}, headers=H).status_code == 404
+    assert c.get(u).status_code in (404, 405)
+    ro, _ = srv({"UI_SOLO_LECTURA": "1"})
+    assert ro.post(u, json={"action": "validate"}, headers=H).status_code == 403                       # el modo solo lectura tampoco deja contestar
+
+
+def test_el_enlace_externo_del_ticket_y_su_etiqueta_corta(srv, monkeypatch):
+    assert ajustes._etiqueta("https://github.com/u/r/issues/12") == "#12" and ajustes._etiqueta("https://github.com/u/r/pull/3") == "#3"
+    assert ajustes._etiqueta("https://dev.azure.com/o/p/_workitems/edit/456") == "ADO-456"
+    assert ajustes._etiqueta("https://tasks.google.com/x") == "" and ajustes._etiqueta("") == ""
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    assert all({"url", "key"} <= set(x) for x in c.get("/projects/fime/requests").json()["requests"])      # la pantalla oculta el enlace si va vacio
