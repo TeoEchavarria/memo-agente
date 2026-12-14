@@ -129,6 +129,8 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
             ahora = ahora_fn()
             todos, rotos = declaracion.cargar_jobs(cfg.ajustes_dir, cfg.config_dir)
             validos = {j.clave: j for j in todos if not j.errores}
+            if parar is not None:                                  # el bucle permanente: la pantalla ve lo ultimo de cada fuente sin esperar a que corra el job
+                _sincronizar_fuentes(cfg)
             ctx = runner.Ctx(cfg, api, pol, estado, validos)
             horarios = None
             for j in todos:
@@ -147,6 +149,10 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                     continue
                 estado.datos["atendidos"].append(pid)
                 estado.guardar()
+                if ped.get("sync"):                                                # solo poner al dia las fuentes (el Refresh de la interfaz)
+                    if parar is not None:
+                        _sincronizar_fuentes(cfg)
+                    continue
                 clave = str(ped.get("job", ""))
                 if clave in validos:
                     log.info("Run now: %s%s", clave, f" (task {ped['task']})" if ped.get("task") else "")
@@ -168,6 +174,24 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                     return
                 if _pedido_nuevo(cfg, estado):                                     # una respuesta desde la pantalla (o Run now) no espera a la siguiente vuelta
                     break
+
+
+def _sincronizar_fuentes(cfg: Config) -> None:
+    """Pone al dia el almacen local de cada fuente directa (Google Tasks, GitHub Projects, Azure DevOps): lo que ves en la pantalla sale de ahi. No corre el
+    job ni gasta tokens: solo lee las fuentes y aplica lo que ya hiciste (validar, responder, mover a Ready). Un fallo queda en la tarjeta de esa fuente."""
+    from . import fuentes
+    try:
+        lista = fuentes.cargar(cfg).lista
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude cargar las fuentes: %s", e)
+        return
+    for f in lista:
+        if not hasattr(f, "sincronizar"):
+            continue
+        try:
+            f.sincronizar()
+        except Exception as e:  # noqa: BLE001 - el error ya queda en la fuente; las demas siguen
+            log.warning("no pude sincronizar %s: %s", getattr(f, "id", "?"), e)
 
 
 def _pedido_nuevo(cfg: Config, estado) -> bool:

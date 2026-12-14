@@ -19,6 +19,9 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+# pytest: el agente valida su propio repo (proyecto memo-agente) con los tests antes de abrir un PR
+COPY requirements-dev.txt ./
+RUN /opt/venv/bin/pip install --no-cache-dir -r requirements-dev.txt
 COPY src ./src
 COPY prompts ./prompts
 COPY config ./config

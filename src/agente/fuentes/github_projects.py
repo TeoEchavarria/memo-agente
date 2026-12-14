@@ -16,7 +16,7 @@ API = "https://api.github.com/graphql"
 FRAGMENTO = """id
         fieldValueByName(name: $campo) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
         content { __typename
-          ... on Issue { id number title body url repository { nameWithOwner } comments(last: 30) { nodes { id body createdAt author { login } } } }
+          ... on Issue { id number title body url repository { nameWithOwner } parent { id } subIssuesSummary { total completed } comments(last: 30) { nodes { id body createdAt author { login } } } }
           ... on PullRequest { id number title body url repository { nameWithOwner } comments(last: 30) { nodes { id body createdAt author { login } } } }
           ... on DraftIssue { title body } }"""
 Q_ITEMS = """query($owner: String!, $numero: Int!, $campo: String!, $despues: String) {
@@ -56,7 +56,7 @@ class GithubProjectsFuente(FuenteTablero):
         tk = self._token()
         if not tk:
             raise ErrorFuente("No GitHub token with the `project` scope. Add one in Connections.")
-        r = self.http.post(API, json={"query": consulta, "variables": variables}, headers={"Authorization": f"Bearer {tk}"})
+        r = self.http.post(API, json={"query": consulta, "variables": variables}, headers={"Authorization": f"Bearer {tk}", "GraphQL-Features": "sub_issues"})
         if r.status_code == 401:
             raise ErrorFuente("GitHub rejected the token (401).")
         if r.status_code >= 400:
@@ -76,16 +76,22 @@ class GithubProjectsFuente(FuenteTablero):
             if not proy:
                 raise ErrorFuente(f"Project {self.owner}/#{self.numero} not found or not visible to this token.")
             campo = next((f for f in proy["fields"]["nodes"] if f and f.get("name") == self.campo), None)
-            self._meta = {"proyecto": proy["id"], "campo": campo["id"] if campo else None, "opciones": {o["name"].lower(): o["id"] for o in (campo or {}).get("options", [])}}
+            self._meta = {"proyecto": proy["id"], "campo": campo["id"] if campo else None, "opciones": {o["name"].lower(): o["id"] for o in (campo or {}).get("options", [])},
+                          "nombres": [o["name"] for o in (campo or {}).get("options", [])]}
             for n in proy["items"]["nodes"]:
                 c = n.get("content") or {}
                 out.append({"key": n["id"], "titulo": c.get("title") or "", "cuerpo": c.get("body") or "", "url": c.get("url"), "repo": (c.get("repository") or {}).get("nameWithOwner"),
                             "estado": (n.get("fieldValueByName") or {}).get("name"), "contenido": c.get("id"), "tipo_contenido": c.get("__typename"),
+                            "padre": (c.get("parent") or {}).get("id"), "hijos": (c.get("subIssuesSummary") or {}).get("total", 0), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed", 0),
                             "comentarios": [{"id": x["id"], "autor": (x.get("author") or {}).get("login"), "texto": x["body"], "creado": x["createdAt"]}
                                             for x in (c.get("comments") or {}).get("nodes", [])]})
             if not proy["items"]["pageInfo"]["hasNextPage"]:
                 return out
             despues = proy["items"]["pageInfo"]["endCursor"]
+
+    def _lista_estados(self) -> list[str]:
+        """Los estados reales del campo de estado del proyecto, en el orden del tablero."""
+        return self._meta.get("nombres") or super()._lista_estados()
 
     def _item(self, tarea: dict) -> dict | None:
         return next((i for i in self._items() if i["key"] == tarea["key"]), None)

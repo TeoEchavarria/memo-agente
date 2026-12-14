@@ -183,6 +183,53 @@ def _resumen_interno(sol, entregados: list, supuestos: list | None, sondeos: dic
     return "\n".join(partes)[:1800]
 
 
+def _anotar_merge(cfg, p, hilos, tid: str, prs: list) -> None:
+    """Deja en el hilo si el PR ya se mergeo (lo hiciste tu desde la interfaz) y, si la rama de entrada del repo tiene `auto_merge`, lo mergea ahora que
+    validaste; despues sigue la cadena: cada rama siguiente con `auto_merge` recibe la promocion de la anterior, y se para en la primera que no lo tenga
+    (esa pide tu autorizacion). Un PR dirigido a otra rama que no sea la de entrada nunca se mergea solo. Un fallo no impide cerrar el hilo."""
+    tk = _token(cfg, p)
+    if not tk:
+        return
+    ya = {m.get("resumen", "") for m in hilos.leer(p.id, tid)}
+    por_repo = {r.repo.lower(): r for r in p.repos}
+    for url in prs:
+        ref = entrega.partir_url(url)
+        if not ref:
+            continue
+        rp = por_repo.get(ref[0].lower())
+        cadena = rp.cadena if rp else (proyectos.Rama(p.rama_base),)
+        n, entrada = ref[1], cadena[0]
+        info = entrega.info_pr(url, tk)
+        estado, fusiono = info["state"], False
+        if estado in ("open", "draft") and info["base"] and info["base"] != entrada.nombre:
+            if f"Needs your OK · PR #{n}" not in ya:                    # solo la rama de entrada se mergea sola: el resto espera tu autorizacion en la interfaz
+                hilos.anadir(p.id, tid, "sistema", f"PR #{n} targets {info['base']}, not the entry branch {entrada.nombre}: it is not merged automatically. Merge it from the interface when you authorize it.", "aviso", resumen=f"Needs your OK · PR #{n}")
+            continue
+        if estado in ("open", "draft") and entrada.auto_merge:
+            try:
+                entrega.mergear(url, ref[0], entrada.nombre, tk)
+                estado, fusiono = "merged", True
+                log.info("auto-merge de %s", url)
+            except repos.ErrorGit as e:
+                hilos.anadir(p.id, tid, "sistema", f"Auto-merge failed for PR #{n}: {e} Merge it from the interface.", "aviso", resumen=f"Auto-merge failed · PR #{n}")
+                continue
+        if estado == "merged" and f"Merged · PR #{n}" not in ya:
+            hilos.anadir(p.id, tid, "sistema", f"Merged PR #{n} into {entrada.nombre}.", "hito", resumen=f"Merged · PR #{n}")
+        if fusiono:
+            for i in range(1, len(cadena)):
+                if not cadena[i].auto_merge:
+                    break
+                a, b = cadena[i - 1].nombre, cadena[i].nombre
+                try:
+                    r = entrega.promover(ref[0], a, b, tk)
+                    hilos.anadir(p.id, tid, "sistema", f"Promoted {a} to {b} (PR #{r['number']}).", "hito", resumen=f"Promoted · {a} → {b}")
+                except repos.ErrorGit as e:
+                    if "Nothing to promote" in str(e):
+                        continue
+                    hilos.anadir(p.id, tid, "sistema", f"Auto-promotion {a} to {b} failed: {e} Promote it from the interface.", "aviso", resumen=f"Promotion failed · {a} → {b}")
+                    break
+
+
 def cerrar_validada(cfg, t: dict) -> bool:
     """El usuario valido la entrega: se cierra el hilo de la solicitud (queda entero) y se agrega UN resumen al hilo general del proyecto."""
     sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
@@ -191,6 +238,7 @@ def cerrar_validada(cfg, t: dict) -> bool:
     e = t.get("entrega") or {}
     hilos, tid = Hilos(cfg.hilos_dir), str(t["id"])
     hilos.anadir(sol.proyecto.id, tid, "usuario", "Validated by the user.", "respuesta")
+    _anotar_merge(cfg, sol.proyecto, hilos, tid, e.get("prs") or [])
     return hilos.cerrar(sol.proyecto.id, tid, e.get("resumen") or t.get("resumen", ""), {"pr": ", ".join(e.get("prs") or [])}, titular=e.get("titular", ""))
 
 

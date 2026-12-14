@@ -369,6 +369,13 @@ def pedir_corrida(d: Path, clave_job: str, tarea: str | None = None, parametros:
     return pid
 
 
+def pedir_sincronizacion(d: Path) -> str:
+    """Pide que el agente ponga al dia el almacen de sus fuentes ahora (sin correr el job ni gastar tokens). Lo usa el Refresh de la interfaz."""
+    pid = uuid.uuid4().hex[:12]
+    escribir(d / "pedidos" / f"{pid}.json", json.dumps({"sync": True}))
+    return pid
+
+
 def pedidos(d: Path) -> list[tuple[str, dict]]:
     salida = []
     for f in sorted((d / "pedidos").glob("*.json")) if (d / "pedidos").is_dir() else []:

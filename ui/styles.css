@@ -501,3 +501,70 @@ a.name-cell { color: var(--link); }
 .rn:hover { background: var(--hover); } .rn .rt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rn .rl { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 @media (max-width: 860px) { .pp-split { grid-template-columns: 1fr; } }
+
+/* new thread form */
+.lh-r { display: inline-flex; align-items: center; gap: 10px; }
+.newth { display: grid; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); background: var(--card-2); }
+.newth[hidden] { display: none; }
+.newth input, .newth textarea, .newth select { width: 100%; box-sizing: border-box; }
+.newth .nrow { display: flex; align-items: center; gap: 8px; } .newth .nrow select { width: auto; flex: 0 1 auto; } .newth .sp { flex: 1 1 auto; }
+.pp-left { overflow-x: hidden; } .pp-left > * { min-width: 0; }
+.newth { box-sizing: border-box; width: 100%; } .newth .nrow { flex-wrap: wrap; } .newth .nrow select { max-width: 100%; }
+.pp-lh { gap: 8px; flex-wrap: wrap; }
+
+/* environments bar + auto-merge switch */
+.pp-env { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: -2px 0 12px; font-size: 13px; }
+.pp-env:empty { display: none; }
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch .knob { width: 30px; height: 17px; border-radius: 999px; background: var(--line); position: relative; transition: background .15s; flex: none; }
+.switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--text); transition: transform .15s; }
+.switch input:checked + .knob { background: var(--ok); } .switch input:checked + .knob::after { transform: translateX(13px); }
+.switch input:focus-visible + .knob { outline: 2px solid var(--primary); outline-offset: 2px; } .switch.off { opacity: .6; cursor: default; }
+.envrow { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.env { font-family: var(--mono); font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--card-2); }
+.env.dev { background: rgba(122, 184, 245, .15); color: var(--run); } .env.prod { background: var(--warn-bg); color: var(--warn); }
+
+/* branch flow: one chip per branch with its own auto-merge switch, "Promote" between each pair */
+.envrow { gap: 6px; }
+.branch { display: inline-flex; align-items: center; gap: 8px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); }
+.branch.auto { border-color: var(--ok); }
+.branch .bn { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.switch.mini { font-weight: 400; font-size: 12px; gap: 6px; color: var(--muted); }
+.flow-link { display: inline-flex; align-items: center; gap: 6px; }
+.flow-edit { display: grid; gap: 6px; }
+.brows { display: grid; gap: 6px; }
+.brow { display: flex; align-items: center; gap: 10px; } .brow > input[data-b="name"] { flex: 1 1 auto; min-width: 0; font-family: var(--mono); }
+.brow label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+/* status filter (the source's own statuses) */
+.stf-row { padding: 8px 12px; border-bottom: 1px solid var(--line-soft); } .stf-row select { width: 100%; box-sizing: border-box; }
+
+/* refresh in progress: spinning icon, dimmed list, sliding bar */
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+.btn.busy svg { animation: spin .8s linear infinite; }
+.pp-left { position: relative; } .pp-left.reading .pp-list { opacity: .5; transition: opacity .15s; }
+.pp-left.reading::before { content: ""; position: absolute; top: 0; left: 0; width: 30%; height: 2px; background: var(--primary); z-index: 3; animation: slide 1.1s ease-in-out infinite; }
+.pp-env.reading { opacity: .6; }
+@media (prefers-reduced-motion: reduce) { .btn.busy svg, .pp-left.reading::before { animation: none; } }
+
+/* progress: inline spinner, "doing something" lines and live (running) runs */
+.spin { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; flex: none; }
+.req-sent.busy { color: var(--run); font-weight: 500; }
+.btn .spin { margin-right: 2px; }
+.ev.live .dot { background: rgba(122, 184, 245, .15); color: var(--run); } .ev.live .dot .spin { width: 13px; height: 13px; }
+.live-tag { color: var(--run); font-weight: 600; animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+.rn.live { background: rgba(122, 184, 245, .06); } .pill .spin { width: 9px; height: 9px; border-width: 1.5px; margin-right: 2px; vertical-align: -1px; }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2.4s; } .live-tag { animation: none; } }
+
+/* epics: collapsible parents with their tasks nested */
+.th.epic .t { display: flex; align-items: center; gap: 4px; font-weight: 600; }
+.chev { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 0 2px; display: inline-flex; } .chev:hover { color: var(--text); }
+.chev svg { width: 14px; height: 14px; transition: transform .15s; transform: rotate(-90deg); } .chev.open svg { transform: none; }
+.kids { margin: 0 0 4px 14px; padding-left: 8px; border-left: 2px solid var(--line); display: grid; gap: 2px; }
+.th.kid { padding: 6px 8px; } .th.kid .t { font-weight: 400; font-size: 13px; } .kid-none { padding: 4px 8px; }
+.prog { display: inline-flex; align-items: center; gap: 6px; } .prog .bar { width: 56px; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; display: inline-block; }
+.prog .bar span { display: block; height: 100%; background: var(--ok); }
+.epic-head .uh { position: static; border-bottom: 0; }

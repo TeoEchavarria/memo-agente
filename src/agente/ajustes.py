@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import catalogo as CT, consulta, declaracion, proyectos, secretos
+from . import catalogo as CT, consulta, declaracion, entrega, proyectos, repos, secretos
 from . import jobs as J
 from . import github
 from .hilos import Hilos
@@ -87,7 +87,7 @@ def lista_proyectos(d: Path, semillas: Path) -> dict:
 
 _OAUTH: dict = {}                      # state del login de Google -> vence (memoria: el login dura segundos)
 ESTADOS_TAREA = {"nueva": "New", "respondida": "Answered", "espera_usuario": "Waiting for you", "necesita_ok": "Needs approval",
-                 "aprobada": "Approved", "rechazada": "Rejected", "hecha": "Done", "ya_esta": "Already done"}
+                 "aprobada": "Approved", "rechazada": "Rejected", "hecha": "Done", "ya_esta": "Already done", "fuera": "Not started"}
 
 
 def _cfg_fuentes(d: Path, env: dict, semillas: Path):
@@ -100,7 +100,9 @@ def _estado_fuente(f, sincronizar: bool) -> tuple[dict, list]:
     """Lee las tareas de una fuente. Nunca lanza: un fallo se devuelve como `error` de esa fuente."""
     info = {"id": f.id, "type": f.tipo, "label": f.etiqueta or f.tipo, "connected": True, "synced": False, "error": None}
     try:
-        items = f.tareas(sincronizar).get("items", [])
+        res = f.tareas(sincronizar)
+        items = res.get("items", [])
+        info["states"] = list(res.get("estados") or [])                  # los estados propios de esta fuente (Backlog, Ready... / To Do...); vacio en Google
         info["synced"] = sincronizar
         return info, items
     except httpx.HTTPStatusError as e:
@@ -114,6 +116,21 @@ def _estado_fuente(f, sincronizar: bool) -> tuple[dict, list]:
     except Exception as e:  # noqa: BLE001 - ErrorFuente, TopeAgotado, etc.: se muestran, no tumban la pantalla
         info["error"] = str(e)[:240]
     return info, []
+
+
+_ULTIMO_SYNC = {"t": 0.0}
+
+
+def _pedir_sync(d: Path) -> None:
+    """Un Refresh lee las fuentes EN VIVO (lo ves ya) y ademas le pide al agente que las guarde en su almacen: si no, a los 15 s la pantalla volveria a
+    leer el almacen, que no las tiene. Como mucho una peticion cada 10 s (varias pestanas o clics seguidos no llenan la carpeta)."""
+    if time.time() - _ULTIMO_SYNC["t"] < 10:
+        return
+    _ULTIMO_SYNC["t"] = time.time()
+    try:
+        declaracion.pedir_sincronizacion(d)
+    except OSError:
+        pass
 
 
 def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> dict:
@@ -130,6 +147,8 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
     except (OSError, ValueError):
         pass
     ps = proyectos.cargar_proyectos(semillas, d)
+    if sincronizar:
+        _pedir_sync(d)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
@@ -143,7 +162,8 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
-                                 "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400],
+                                 "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""),
+                                 "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else ""})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
@@ -156,7 +176,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
     return out
 
 
-ACCIONES = ("answer", "approve", "reject", "validate", "changes")
+ACCIONES = ("answer", "approve", "reject", "validate", "changes", "start")
 
 
 def _estado_solicitud(t: dict, max_fallos: int) -> str:
@@ -166,6 +186,8 @@ def _estado_solicitud(t: dict, max_fallos: int) -> str:
         return {"validacion": "validate", "pregunta": "answer", "aprobacion": "approve"}[aw]
     if t.get("failures", 0) >= max_fallos:
         return "failed"
+    if t.get("state") == "fuera":
+        return "idle"                                              # esta en el tablero pero nadie lo mando al agente
     return "done" if t.get("state") in ("hecha", "ya_esta") else "working"
 
 
@@ -180,6 +202,27 @@ def _prs(urls: list, ficha: dict) -> list[dict]:
     return out
 
 
+_CACHE_PR: dict = {}          # url -> (cuando, estado): GitHub se consulta a lo mas una vez por minuto por PR (lo ya mergeado/cerrado, por una hora)
+
+
+def _token_github(d: Path, env: dict, proyecto: str) -> str:
+    return secretos.token_proyecto(d, proyecto) or (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
+
+
+def _estado_prs(d: Path, env: dict, proyecto: str, prs: list[dict]) -> None:
+    """Pone `state` (open | draft | merged | closed | "") a cada PR, mirando GitHub en vivo (con cache). Sin token queda vacio."""
+    tk = _token_github(d, env, proyecto)
+    ahora = time.time()
+    for p in prs:
+        c = _CACHE_PR.get(p["url"])
+        if c and ahora - c[0] < (3600 if c[1] in ("merged", "closed") else 45):
+            p["state"], p["base"], p["head"] = c[1], c[2], c[3]
+            continue
+        info = entrega.info_pr(p["url"], tk) if tk else {"state": "", "base": "", "head": ""}
+        p["state"], p["base"], p["head"] = info["state"], info["base"], info.get("head", "")
+        _CACHE_PR[p["url"]] = (ahora, p["state"], p["base"], p["head"])
+
+
 def _etiqueta(url: str) -> str:
     """ID corto y legible del ticket a partir de su enlace: `#12` (issue/PR de GitHub), `ADO-123` (Azure DevOps); vacio si no se reconoce."""
     m = re.search(r"/(?:issues|pull)/(\d+)\b", url) or None
@@ -189,12 +232,27 @@ def _etiqueta(url: str) -> str:
     return "ADO-" + m.group(1) if m else ""
 
 
+def _ligar_epicas(out: list[dict]) -> None:
+    """Pone a cada solicitud su epica (`parent`: el `id` de la solicitud padre, si el tablero la tiene entre sus items), sus `children` y si es `epic`.
+    Una epica puede tener mas hijos en el tablero (`children_total`) que solicitudes aqui (lo ya hecho que el agente no conocio)."""
+    por_contenido = {r["content_id"]: r["id"] for r in out if r["content_id"]}
+    for r in out:
+        r["parent"] = por_contenido.get(r.pop("parent_content"))
+    hijos: dict = {}
+    for r in out:
+        if r["parent"]:
+            hijos.setdefault(r["parent"], []).append(r["id"])
+    for r in out:
+        r["children"] = hijos.get(r["id"], [])
+        r["epic"] = bool(r["children"]) or r["children_total"] > 0
+
+
 def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: bool = False) -> dict:
     """Las solicitudes de un proyecto ya combinadas (fuente + hilo + ficha), con las que esperan algo de ti primero. Solo lectura."""
     from .hilos import Hilos, limpiar_titulo
     act = actividad(d, env, semillas, sincronizar)
     hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
-    orden = {"validate": 0, "answer": 0, "approve": 0, "failed": 1, "working": 2, "done": 3}
+    orden = {"validate": 0, "merge": 0, "answer": 0, "approve": 0, "failed": 1, "working": 2, "idle": 3, "done": 4}
     out = []
     for t in act["tasks"]:
         if t["project"] != proyecto:
@@ -202,11 +260,18 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
         ficha = hilos.ficha(proyecto, t["id"]) or {}
         ms = hilos.leer(proyecto, t["id"])
         estado = _estado_solicitud(t, act["max_failures"])
+        prs = _prs(t["prs"], ficha)
+        if prs and estado in ("done", "validate"):
+            _estado_prs(d, env, proyecto, prs)
+            if estado == "done" and any(p["state"] in ("open", "draft") for p in prs):
+                estado = "merge"                                  # validado, pero el PR sigue abierto: falta aceptarlo
         out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
-                    "prs": _prs(t["prs"], ficha), "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
-                    "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]),
+                    "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
+                    "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"],
+                    "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
+    _ligar_epicas(out)
     out.sort(key=lambda r: (orden[r["state"]], -(_ts(r["updated"]))))
     return {"requests": out, "sources": act["sources"], "last_trigger": act["last_trigger"]}
 
@@ -239,6 +304,12 @@ def eventos_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, tope: in
                 kind = "delivery"
             elif de == "sistema" and texto.startswith("Waiting for the user to validate"):
                 kind = "waiting"
+            elif de == "sistema" and texto.startswith("Merged PR"):
+                kind = "merged"
+            elif de == "sistema" and texto.startswith("Promoted "):
+                kind = "promoted"
+            elif tipo == "aviso" and texto.startswith(("Auto-merge failed", "Auto-promotion")):
+                kind = "merge_failed"
             elif tipo == "cierre":
                 kind = "closed"
             primero = False
@@ -275,6 +346,134 @@ def solicitud_detalle(d: Path, env: dict, semillas: Path, proyecto: str, tid: st
     hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
     ms = hilos.leer(proyecto, tid, 200)
     return {"id": tid, "ficha": hilos.ficha(proyecto, tid), "messages": ms}
+
+
+def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
+    """Acepta los PR abiertos de una solicitud: saca el borrador, squash merge y borra la rama. Si la solicitud espera tu validacion, la valida tambien
+    (despues del merge, para que un merge rechazado no deje el hilo cerrado)."""
+    ps = proyectos.cargar_proyectos(semillas, d)
+    p = ps.get(proyecto)
+    if p is None:
+        raise Falta("Project not found.")
+    item = next((r for r in solicitudes(d, env, semillas, proyecto)["requests"] if r["id"] == tid), None)
+    if item is None:
+        raise Falta("Request not found.")
+    pendientes = [x for x in item["prs"] if x["state"] not in ("merged", "closed")]
+    if not pendientes:
+        raise ValueError("There is no open pull request to merge.")
+    por_repo = {r.repo.lower(): r for r in p.repos}
+    tk = _token_github(d, env, proyecto)
+    hechos, borradas = [], 0
+    for x in pendientes:
+        ref = entrega.partir_url(x["url"])
+        rp = por_repo.get(ref[0].lower()) if ref else None
+        if rp is None:
+            raise ValueError("That pull request does not belong to this project's repositories.")
+        try:
+            r = entrega.mergear(x["url"], ref[0], rp.rama_base, tk, rama_prod=rp.rama_prod, solo_claude=False, permitidas=tuple(b.nombre for b in rp.cadena))
+        except repos.ErrorGit as e:
+            raise ValueError((f"PR #{hechos[-1]} was merged, but " if hechos else "") + f"PR #{ref[1]} could not be merged. {e}") from None
+        _CACHE_PR.pop(x["url"], None)
+        hechos.append(ref[1])
+        borradas += bool(r["branch_deleted"])
+    validado, aviso = False, ""
+    if item["awaiting"] == "validacion":
+        try:
+            responder_solicitud(d, env, semillas, proyecto, tid, {"action": "validate"})
+            validado = True
+        except (ValueError, Falta) as e:
+            aviso = f"Merged, but the validation could not be written: {e}"
+    else:
+        try:
+            job_correr(d, semillas, "memo_agente")                 # el agente anota el merge en el hilo en su siguiente vuelta
+        except (ValueError, Falta):
+            pass
+    log.info("merged PR(s) %s of %s/%s", hechos, proyecto, tid)
+    return {"ok": True, "merged": hechos, "branches_deleted": borradas, "validated": validado, "warning": aviso}
+
+
+_CACHE_AHEAD: dict = {}
+
+
+def ambientes_proyecto(d: Path, env: dict, semillas: Path, proyecto: str) -> dict:
+    """La cadena de ramas de cada repo del proyecto, en orden (la primera recibe el trabajo del agente; cada una se promueve a la siguiente), con su
+    auto_merge y cuantos commits le faltan respecto a la anterior. Lee GitHub en vivo (cache de 45 s); sin token, `ahead` queda en null."""
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:                                                  # igual que requests y events: un proyecto sin datos es una lista vacia
+        return {"environments": []}
+    tk = _token_github(d, env, proyecto)
+    out = []
+    for r in p.repos:
+        cad, ramas = r.cadena, []
+        for i, b in enumerate(cad):
+            ahead = None
+            if i:
+                clave, ahora = (r.repo, cad[i - 1].nombre, b.nombre), time.time()
+                c = _CACHE_AHEAD.get(clave)
+                if not c or ahora - c[0] > 45:
+                    c = (ahora, entrega.adelantados(r.repo, b.nombre, cad[i - 1].nombre, tk))
+                    _CACHE_AHEAD[clave] = c
+                ahead = c[1]
+            ramas.append({"name": b.nombre, "auto_merge": b.auto_merge, "ahead": ahead})
+        out.append({"alias": r.alias, "repo": r.repo, "branches": ramas})
+    return {"environments": out}
+
+
+def promover_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
+    """Promueve una rama a la SIGUIENTE de la cadena (`to`; por defecto la segunda) en un repo del proyecto. Es la autorizacion de esa promocion:
+    ocurre por esta llamada o, si la rama de destino tiene auto_merge, tras un merge automatico, nunca por otra via."""
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:
+        raise Falta("Project not found.")
+    r = p.repo_por(str(cuerpo.get("repo") or p.alias_principal))
+    if r is None:
+        raise Falta("Repository not found in this project.")
+    cad = r.cadena
+    if len(cad) < 2:
+        raise ValueError("This repository has a single branch: add another one to the flow first.")
+    destino = str(cuerpo.get("to") or cad[1].nombre)
+    i = next((k for k, b in enumerate(cad) if b.nombre == destino and k > 0), None)
+    if i is None:
+        raise ValueError(f"{destino} is not a branch you can promote to in this flow.")
+    try:
+        res = entrega.promover(r.repo, cad[i - 1].nombre, destino, _token_github(d, env, proyecto))
+    except repos.ErrorGit as e:
+        raise ValueError(str(e)) from None
+    _CACHE_AHEAD.pop((r.repo, cad[i - 1].nombre, destino), None)
+    log.info("promoted %s %s -> %s", r.repo, cad[i - 1].nombre, destino)
+    return {"ok": True, **res, "from": cad[i - 1].nombre, "to": destino}
+
+
+def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
+    """Crea un thread nuevo del proyecto desde la interfaz: una tarea `[proyecto] #talla titulo` en la primera fuente que sabe crearlas (Google Tasks)
+    y pide una corrida para que el agente la tome en segundos."""
+    from . import fuentes as F
+    if proyecto not in proyectos.cargar_proyectos(semillas, d):
+        raise Falta("Project not found.")
+    titulo, texto, talla = (str(cuerpo.get(k) or "").strip() for k in ("title", "text", "size"))
+    titulo = " ".join(titulo.split())
+    if not 3 <= len(titulo) <= 140:
+        raise ValueError("The title must have between 3 and 140 characters.")
+    if len(texto) > 1500:
+        raise ValueError("The description must be at most 1500 characters.")
+    if talla and talla not in ("xs", "s", "m", "l"):
+        raise ValueError("The size must be one of: xs, s, m, l.")
+    lista = F.cargar(_cfg_fuentes(d, env, semillas)).lista
+    dueno = next((f for f in lista if f.tipo == "google_tasks"), None)
+    if dueno is None:
+        raise ValueError("Connect Google Tasks first: new threads are created there.")
+    try:
+        nueva = dueno.crear(f"[{proyecto}]" + (f" #{talla}" if talla else "") + " " + titulo, texto)
+    except F.ErrorFuente as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        raise ValueError(f"Could not reach {dueno.etiqueta or dueno.tipo}.") from None
+    try:
+        despierta = bool(job_correr(d, semillas, "memo_agent"))
+    except (ValueError, Falta):
+        despierta = False
+    log.info("thread created in %s", proyecto)
+    return {"ok": True, "id": nueva["id"], "woken": despierta}
 
 
 def responder_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
@@ -690,14 +889,23 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas)
-            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply)?)?", ruta)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply|/merge)?)?", ruta)
             if m:
                 if metodo == "GET" and not m.group(2):
                     return 200, solicitudes(d, env, semillas, m.group(1), parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
+                if metodo == "POST" and m.group(2) and m.group(3) == "/merge":
+                    return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2))
+                if metodo == "POST" and not m.group(2):
+                    return 200, crear_solicitud(d, env, semillas, m.group(1), self._cuerpo())
                 if metodo == "GET" and not m.group(3):
                     return 200, solicitud_detalle(d, env, semillas, m.group(1), m.group(2))
-                if metodo == "POST" and m.group(3):
+                if metodo == "POST" and m.group(3) == "/reply":
                     return 200, responder_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/(environments|promote)", ruta)
+            if m and m.group(2) == "environments" and metodo == "GET":
+                return 200, ambientes_proyecto(d, env, semillas, m.group(1))
+            if m and m.group(2) == "promote" and metodo == "POST":
+                return 200, promover_proyecto(d, env, semillas, m.group(1), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/events", ruta)
             if m and metodo == "GET":
                 return 200, eventos_proyecto(d, env, semillas, m.group(1))

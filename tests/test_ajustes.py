@@ -410,7 +410,7 @@ def test_lista_de_solicitudes_pone_primero_lo_que_espera_algo_de_ti(srv, monkeyp
     assert [x["state"] for x in r["requests"]][-1] == "done"                                          # lo terminado, al final
     a = estados["g-A1"]
     assert a["state"] == "validate" and a["title"] == "Categorias del reloj" and a["summary"] == "Migra Mercado a Otros"       # tema y resumen de la ficha
-    assert a["prs"] == [{"url": "https://github.com/u/fime/pull/3", "number": 3, "alias": "fime"}] and a["thread"]["messages"] == 2
+    assert a["prs"] == [{"url": "https://github.com/u/fime/pull/3", "number": 3, "alias": "fime", "state": "", "base": "", "head": ""}] and a["thread"]["messages"] == 2
     assert estados["g-C3"]["state"] == "answer" and estados["g-C3"]["question"] == "¿Cual archivo?"
     assert estados["g-B2"]["state"] == "done" and estados["g-B2"]["title"] == "Otra"                  # sin ficha: titulo limpio, sin etiquetas
     assert {r["requests"][0]["id"], r["requests"][1]["id"]} == {"g-A1", "g-C3"}
@@ -486,3 +486,161 @@ def test_las_ultimas_modificaciones_del_proyecto_salen_ordenadas_y_sin_ruido(srv
     entrega = next(e for e in ev if e["kind"] == "delivery")
     assert entrega["title"] == "Categorias del reloj" and entrega["prs"][0]["number"] == 3 and entrega["text"].startswith("Delivery")
     assert c.get("/projects/nada/events").json() == {"events": []}
+
+
+def test_crear_un_thread_desde_la_interfaz_lo_deja_en_la_lista_de_entrada_y_despierta_al_agente(srv, monkeypatch):
+    from agente.fuentes import google_tasks
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    llamadas = []
+
+    def falso(self, metodo, ruta, **kw):
+        llamadas.append((metodo, ruta, kw.get("json")))
+        if ruta == "/users/@me/lists":
+            return {"items": [{"id": "CL", "title": "CLAUDE"}]}
+        return {"id": "NEW1"}
+    monkeypatch.setattr(google_tasks.GoogleTasksFuente, "_req", falso)
+    r = c.post("/projects/fime/requests", json={"title": "  Arreglar   el footer ", "text": "Que no se corte en movil", "size": "s"}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "id": "g-NEW1", "woken": True}
+    post = [x for x in llamadas if x[0] == "POST"][0]
+    assert post[1] == "/lists/CL/tasks" and post[2] == {"title": "[fime] #s Arreglar el footer", "notes": "Que no se corte en movil"}     # la misma forma que escribirias en Google
+    assert len(list((d / "pedidos").glob("*.json"))) == 1
+    # defensas: cabecera de confirmacion, proyecto, titulo, talla y fuente
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo"}).status_code == 403
+    assert c.post("/projects/nada/requests", json={"title": "Hola mundo"}, headers=H).status_code == 404
+    assert c.post("/projects/fime/requests", json={"title": "ab"}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo", "size": "xl"}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo", "text": "x" * 1501}, headers=H).status_code == 400
+    assert len([x for x in llamadas if x[0] == "POST"]) == 1                                                  # ninguna de las rechazadas llego a Google
+
+
+def _con_github(monkeypatch, estados, mergeados=None, falla=None):
+    """Sin red: el estado de cada PR sale de `estados` y `mergear` solo anota lo que se pidio."""
+    from agente import repos
+    monkeypatch.setattr(ajustes, "_CACHE_PR", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "tk")
+    monkeypatch.setattr(ajustes.entrega, "info_pr", lambda url, tk, c=None: {"state": estados.get(url, ""), "base": "main", "head": "claude/x"})
+
+    def mergear(url, repo, base, tk, *a, **k):
+        if falla:
+            raise repos.ErrorGit(falla)
+        (mergeados if mergeados is not None else []).append((url, repo, base))
+        return {"merged": True, "already": False, "branch_deleted": True, "sha": "s"}
+    monkeypatch.setattr(ajustes.entrega, "mergear", mergear)
+
+
+def test_un_hilo_validado_con_el_pr_abierto_queda_listo_para_mergear(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    pr = "https://github.com/u/fime/pull/3"
+    g = d / "work" / "fuentes" / "google.json"
+    datos = json.loads(g.read_text())
+    datos["tareas"]["g-A1"].pop("pendiente")                                                       # ya lo validaste
+    g.write_text(json.dumps(datos))
+    _con_github(monkeypatch, {pr: "draft"})
+    a = {x["id"]: x for x in c.get("/projects/fime/requests").json()["requests"]}["g-A1"]
+    assert a["state"] == "merge" and a["prs"][0]["state"] == "draft"
+    assert c.get("/projects/fime/requests").json()["requests"][0]["id"] in ("g-A1", "g-C3")          # y sube entre lo que te necesita
+    _con_github(monkeypatch, {pr: "merged"})                                                       # ya mergeado: vuelve a ser Done
+    assert {x["id"]: x for x in c.get("/projects/fime/requests").json()["requests"]}["g-A1"]["state"] == "done"
+
+
+def test_aceptar_el_pr_hace_merge_y_valida_el_hilo_si_estaba_esperando(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    pr = "https://github.com/u/fime/pull/3"
+    hechos = []
+    _con_github(monkeypatch, {pr: "draft"}, hechos)
+    assert c.post("/projects/fime/requests/g-A1/merge", json={}).status_code == 403                  # exige la cabecera
+    r = c.post("/projects/fime/requests/g-A1/merge", json={}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "merged": [3], "branches_deleted": 1, "validated": True, "warning": ""}
+    assert hechos == [(pr, "u/fime", "main")]                                                       # solo su repo y la base del proyecto
+    patch = [x for x in llamadas if x[0] == "PATCH"][0]
+    assert patch[2]["title"].endswith("status : CLOSE")                                             # aceptar tambien valida
+    assert c.post("/projects/fime/requests/g-nope/merge", json={}, headers=H).status_code == 404
+    assert c.post("/projects/fime/requests/g-C3/merge", json={}, headers=H).status_code == 400        # sin PR abierto no hay nada que aceptar
+
+
+def test_si_github_rechaza_el_merge_el_hilo_no_se_valida(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    _con_github(monkeypatch, {"https://github.com/u/fime/pull/3": "draft"}, falla="GitHub did not merge it (409): Merge conflict")
+    r = c.post("/projects/fime/requests/g-A1/merge", json={}, headers=H)
+    assert r.status_code == 400 and "PR #3 could not be merged" in r.json()["detail"] and "conflict" in r.json()["detail"]
+    assert not [x for x in llamadas if x[0] == "PATCH"]                                              # nada se valido
+
+
+def test_el_proyecto_guarda_el_merge_automatico(srv):
+    c, d = srv()
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}], "auto_merge": True}, headers=H).json()["projects"][0]["auto_merge"] is True
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H).json()["projects"][0]["auto_merge"] is False
+
+
+def test_la_cadena_de_ramas_es_libre_con_auto_merge_por_rama_y_promover_exige_tu_autorizacion(srv, monkeypatch):
+    from agente import repos
+    c, d = srv()
+    cadena = [{"rama": "dev", "auto_merge": True}, {"rama": "staging", "auto_merge": False}, {"rama": "main", "auto_merge": False}]
+    p = c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": cadena}]}, headers=H).json()["projects"][0]
+    r0 = p["repos"][0]
+    assert r0["ramas"] == cadena and r0["rama_base"] == "dev" and r0["rama_prod"] == "main" and p["auto_merge"] is True       # compat: base = la primera, prod = la ultima
+    for malo, motivo in (([{"rama": "dev"}, {"rama": "dev"}], "only once"), ([{"rama": "-x"}], "Invalid branch"), ([{"rama": "a"}] * 0 + [{"rama": f"b{i}"} for i in range(7)], "between 1 and 6")):
+        r = c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": malo}]}, headers=H)
+        assert r.status_code == 400 and motivo in r.json()["detail"], (malo, r.text)
+    monkeypatch.setattr(ajustes, "_CACHE_AHEAD", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "tk")
+    pares = {}
+    monkeypatch.setattr(ajustes.entrega, "adelantados", lambda repo, prod, dev, tk, c=None: pares.setdefault((dev, prod), len(pares) + 3))
+    envs = c.get("/projects/fime/environments").json()["environments"]
+    assert envs == [{"alias": "fime", "repo": "u/fime", "branches": [{"name": "dev", "auto_merge": True, "ahead": None}, {"name": "staging", "auto_merge": False, "ahead": 3},
+                                                                       {"name": "main", "auto_merge": False, "ahead": 4}]}]
+    assert list(pares) == [("dev", "staging"), ("staging", "main")]                                                 # cada rama se compara con la anterior
+    llamadas = []
+    monkeypatch.setattr(ajustes.entrega, "promover", lambda repo, a, b, tk, *x, **k: llamadas.append((repo, a, b)) or {"number": 9, "url": "u", "merged": True})
+    assert c.post("/projects/fime/promote", json={"to": "main"}).status_code == 403                                      # sin la cabecera no hay promocion
+    r = c.post("/projects/fime/promote", json={"to": "main"}, headers=H)
+    assert r.status_code == 200 and r.json()["from"] == "staging" and r.json()["to"] == "main" and llamadas == [("u/fime", "staging", "main")]
+    assert c.post("/projects/fime/promote", json={}, headers=H).json()["to"] == "staging"                                 # por defecto: el siguiente a la entrada
+    assert c.post("/projects/fime/promote", json={"to": "dev"}, headers=H).status_code == 400                             # no se "promueve" a la rama de entrada
+    assert c.post("/projects/fime/promote", json={"to": "otra"}, headers=H).status_code == 400
+    assert c.post("/projects/nada/promote", json={}, headers=H).status_code == 404
+    monkeypatch.setattr(ajustes.entrega, "promover", lambda *a, **k: (_ for _ in ()).throw(repos.ErrorGit("Nothing to promote: main already has everything in staging.")))
+    assert "Nothing to promote" in c.post("/projects/fime/promote", json={"to": "main"}, headers=H).json()["detail"]
+    # el formato anterior (rama_base + rama_prod + auto_merge del proyecto) sigue valiendo y se lee como cadena
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "rama_base": "dev", "rama_prod": "main"}], "auto_merge": True}, headers=H)
+    assert c.get("/projects").json()["projects"][0]["repos"][0]["ramas"] == [{"rama": "dev", "auto_merge": True}, {"rama": "main", "auto_merge": False}]
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)                                              # una sola rama: sin promocion
+    assert c.post("/projects/fime/promote", json={}, headers=H).status_code == 400
+    assert c.get("/projects/nada/environments").json() == {"environments": []}
+
+
+def test_un_item_del_tablero_que_nadie_mando_al_agente_es_idle_y_se_puede_enviar(srv):
+    assert ajustes._estado_solicitud({"state": "fuera", "failures": 0}, 2) == "idle" and "start" in ajustes.ACCIONES
+
+
+def test_un_refresh_pide_al_agente_que_guarde_las_fuentes_como_mucho_cada_10_segundos(srv, monkeypatch):
+    c, d = srv()
+    monkeypatch.setattr(ajustes, "_ULTIMO_SYNC", {"t": 0.0})
+    c.get("/projects/fime/requests")                                                       # leer lo guardado no pide nada
+    assert not (d / "pedidos").exists() or not list((d / "pedidos").glob("*.json"))
+    c.get("/projects/fime/requests?sync=1")
+    c.get("/projects/fime/requests?sync=1")                                                # clics seguidos: una sola peticion
+    pedidos = [json.loads(p.read_text()) for p in (d / "pedidos").glob("*.json")]
+    assert pedidos == [{"sync": True}]
+    monkeypatch.setattr(ajustes, "_ULTIMO_SYNC", {"t": 0.0})                                # pasados 10 s vuelve a pedirse
+    c.get("/projects/fime/requests?sync=1")
+    assert len(list((d / "pedidos").glob("*.json"))) == 2
+
+
+def test_las_epicas_agrupan_a_sus_tareas_por_el_id_del_contenido():
+    pedidos = [{"id": "gh-e", "content_id": "I_e", "parent_content": "", "children_total": 3, "children_done": 1},
+               {"id": "gh-1", "content_id": "I_1", "parent_content": "I_e", "children_total": 0, "children_done": 0},
+               {"id": "gh-2", "content_id": "I_2", "parent_content": "I_e", "children_total": 0, "children_done": 0},
+               {"id": "gh-suelto", "content_id": "I_s", "parent_content": "", "children_total": 0, "children_done": 0},
+               {"id": "g-google", "content_id": "", "parent_content": "", "children_total": 0, "children_done": 0},
+               {"id": "gh-huerfano", "content_id": "I_h", "parent_content": "I_que_no_esta", "children_total": 0, "children_done": 0}]
+    ajustes._ligar_epicas(pedidos)
+    por = {r["id"]: r for r in pedidos}
+    assert por["gh-e"]["epic"] and por["gh-e"]["children"] == ["gh-1", "gh-2"] and por["gh-e"]["parent"] is None
+    assert por["gh-1"]["parent"] == "gh-e" and not por["gh-1"]["epic"]
+    assert not por["gh-suelto"]["epic"] and not por["g-google"]["epic"] and por["g-google"]["parent"] is None            # sin tablero no hay epicas
+    assert por["gh-huerfano"]["parent"] is None                                                                          # el padre no esta entre los items: queda suelto

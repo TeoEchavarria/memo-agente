@@ -60,3 +60,40 @@ Cada mensaje del hilo tiene un titular de una frase (`resumen`) y, al abrirlo, e
 - `POST …/requests/<tid>/reply` con `{action: answer|approve|reject|validate|changes, text}` escribe la respuesta en la fuente (Google Tasks, tablero o Memo) y pide una corrida al agente, que la atiende en segundos. Requiere la cabecera `X-Requested-With: memo-agente` y no funciona en modo solo lectura.
 - La ficha (`tipo: ficha` en el hilo) es para la pantalla: no entra en el contexto del agente.
 - Al entrar a un proyecto se abre la pestaña **Activity**: `GET /api/settings/projects/<id>/events` junta lo último que pasó (petición, pregunta, respuesta, entrega, espera de validación, cierre y runs), más reciente primero; pulsar un evento salta a su ticket.
+- **Crear threads desde la pantalla**: el botón *New* de Threads hace `POST /api/settings/projects/<id>/requests` con `{title, text, size}` y crea la tarea `[proyecto] #talla título` en la lista de entrada de Google Tasks (la primera fuente que sabe crearlas); el agente la toma en segundos. Cabecera `X-Requested-With` obligatoria.
+- La imagen incluye `pytest` (`requirements-dev.txt`) para que el agente valide su propio repo (proyecto `memo-agente`: `env PYTHONPATH=src python -m pytest tests -q -p no:cacheprovider`).
+- **Aceptar el PR desde la pantalla**: un hilo validado con el PR aún abierto sale como *Ready to merge*, y *Merge PR* (con confirmación) hace `POST …/requests/<tid>/merge`: saca el borrador, squash merge del commit revisado y borra la rama `claude/*`. Solo mergea PR del repo del proyecto, de una rama `claude/*` y hacia la rama base; si el hilo esperaba tu validación, la valida también (después del merge). El estado de cada PR se lee en vivo de GitHub (con caché de 45 s).
+- **Ramas y auto-merge por rama** (por repo, en *Edit project → Branch flow*): una **cadena ordenada de ramas, las que necesites** (`dev → staging → main`, `feature → release → master`, una sola…). La primera recibe el trabajo del agente; cada una se promueve a la siguiente. **Cada rama tiene su propio *auto-merge*** (también como interruptor en la franja de ramas de la cabecera del proyecto, un clic y se guarda): lo que llega a esa rama entra sin preguntarte. En la primera, tras **validar el hilo** el agente mergea el PR (squash) y lo anota (*Merged · PR #n*); en las siguientes, tras un merge automático el agente **promueve en cascada** (merge commit, sin borrar la rama de origen: *Promoted · dev → staging*) y **se detiene en la primera rama sin auto-merge**, que queda esperando tu autorización. Un PR dirigido a una rama que no sea la de entrada nunca se mergea solo (*Needs your OK*). Si GitHub rechaza un merge o una promoción, el hilo igual se cierra y queda un aviso.
+- **Promover a mano**: la franja muestra, entre cada par de ramas, cuántos commits faltan y **Promote** (con confirmación) → `POST /api/settings/projects/<id>/promote` `{repo, to}` abre el PR *origen → destino* (o reutiliza el abierto) y lo mergea con merge commit. `GET …/environments` devuelve la cadena de cada repo con su `auto_merge` y `ahead`. *Merge PR* manual acepta cualquier rama del propio repo hacia cualquiera de las ramas de la cadena; el automático solo mergea ramas `claude/*`. Formato anterior (`rama_base` + `rama_prod` + `auto_merge`) se sigue leyendo como cadena.
+
+## GitHub Projects de ejemplo (memo-agente)
+Tablero real para ver la integración completa: <https://github.com/users/TeoEchavarria/projects/5> (usuario `TeoEchavarria`, proyecto n.º 5), enlazado al repo. El campo
+`Status` tiene `Backlog · Ready · In progress · Needs info · In review · Done` (se editó por GraphQL `updateProjectV2Field`). Tres épicas (VS Code, reporte de bugs, equipos)
+con 13 tickets hijos como **sub-issues nativos**; son tickets de *investigar y proponer* (documento `docs/propuestas/<tema>.md` + comentario «qué se debería cambiar»), no de construir.
+Solo A1 (VS Code) y C1 (equipos) están en `Ready`; el agente toma únicamente `Ready`, el resto espera en `Backlog`.
+
+- **Conectar**: *Connections → Task sources → Add source → GitHub Projects*, owner `TeoEchavarria`, número `5`, proyecto `memo-agente`. Hace falta un token con el scope **`project`** en
+  *Connections → GitHub Projects* (el token general de GitHub suele no tenerlo y la tarjeta lo dice: *Resource not accessible by personal access token*). Con `gh`: `gh auth token | pbcopy`
+  y pégalo ahí.
+- **Ciclo**: el agente toma el item en `Ready` → trabaja (rama `claude/…`, PR hacia la rama de entrada `dev`) → deja **un comentario en el issue** con la marca `<!-- memo-agente -->`
+  y mueve la tarjeta a `In review` (o a `Needs info` si pregunta) → **tu respuesta es un comentario nuevo** después del suyo (o *Request changes* desde la interfaz, que comenta por ti)
+  → en su siguiente vuelta lo lee y ajusta. Al validar el hilo y con auto-merge en `dev`, el PR entra solo; promover a `main` pide tu autorización.
+- **Límites conocidos**: los items *draft* no admiten comentarios; `In review` no distingue «PR sin validar» de «PR validado» (la validación vive en el hilo/interfaz); el `assignee` y
+  las etiquetas del issue todavía no se leen (alimenta los tickets C2–C4).
+
+### Los threads usan los estados de cada fuente
+Un thread muestra el **estado propio de su fuente**, no uno genérico: en **GitHub Projects**, los del campo de estado del proyecto (`Backlog`, `Ready`, `In progress`, `Needs info`, `In review`, `Done`…, leídos
+del tablero y en su orden); en **Azure DevOps**, los de la configuración de la fuente (`To Do`, …); en **Google Tasks**, las etapas del flujo (New, Waiting for you…). Cambian según la conexión.
+Threads lista **todo el tablero** (no solo `Ready`) con un filtro por esos estados y su conteo; lo que te necesita a ti (validar, responder, mergear) sigue destacado con su etiqueta. El agente
+solo **trabaja** lo que está en el estado `listo` (`Ready`). Un item que aún no está ahí lleva el botón **Send to agent** (`POST …/requests/<id>/reply` `{action: "start"}`), que lo mueve a `Ready` en
+el tablero; mover la tarjeta a mano en GitHub tiene el mismo efecto en la siguiente lectura. Lo ya hecho (`Done`) que el agente nunca conoció no se importa.
+
+### Cuándo se actualiza lo que ves
+Threads sale del **almacén local** de cada fuente (`/work/fuentes/<id>.json`), no de una lectura en vivo. El agente lo pone al día **en cada vuelta (cada 180 s) sin correr el job ni gastar tokens**: lee
+Google Tasks / GitHub Projects / Azure DevOps y aplica lo que ya hiciste (validar, responder, mover a `Ready`). El job (que sí gasta) corre por su horario o con *Run now*. *Refresh* lee las fuentes en
+vivo para que lo veas ya **y** le pide al agente que las guarde (un pedido `{"sync": true}` en `/ajustes/pedidos`, como mucho uno cada 10 s), así lo que ves no desaparece a los 15 s.
+
+### Épicas y tareas (GitHub Projects)
+Los sub-issues de GitHub se leen como jerarquía: Threads lista **las épicas** (y lo que no tiene épica) y **dentro de cada una sus tareas**, con su progreso (`hechos/total` según GitHub). Elegir una épica la
+despliega y el panel derecho muestra la épica y las tareas que contiene; elegir una tarea muestra solo esa; sin elección, lo que te necesita o está en marcha. El filtro por estado deja las épicas que tienen tareas en
+ese estado. Azure DevOps y Google Tasks no tienen jerarquía en esta versión: sus items salen planos.

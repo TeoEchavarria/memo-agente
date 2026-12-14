@@ -358,6 +358,17 @@ class GoogleTasksFuente(Fuente):
         return n
 
     # ------------------------------------------------------------ responder desde la interfaz
+    def crear(self, titulo: str, notas: str = "") -> dict:
+        """Una tarea nueva en la lista de entrada (CLAUDE): el agente la toma en su siguiente vuelta, igual que si la hubieras escrito en Google Tasks."""
+        titulo = " ".join(str(titulo).split())[:200]
+        if not titulo:
+            raise ValueError("Write a title.")
+        lista = self._buscar_lista(self.lista)
+        if lista is None:
+            raise ErrorFuente(f"The Google Tasks list {self.lista} does not exist.")
+        nueva = self._req("POST", f"/lists/{lista['id']}/tasks", json={"title": titulo, "notes": str(notas or "").strip()[:1500]})
+        return {"id": PREFIJO + nueva["id"]}
+
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """Escribe en Google lo que el resolver del agente ya sabe leer: no hay una segunda via. El agente lo recoge en su siguiente vuelta."""
         if accion not in ("answer", "approve", "reject", "validate", "changes"):

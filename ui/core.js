@@ -169,9 +169,10 @@ function openForm({ title, html, submit = "Save", wide = false, xl = false, onSu
   extra.forEach((x, i) => $(`[data-extra="${i}"]`, dlg).addEventListener("click", async () => { err.hidden = true; try { await x.onClick(form, close); } catch (e) { fail(e); } }));
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const btn = $("button[type=submit]", dlg);
+    const btn = $("button[type=submit]", dlg), etiqueta = btn.innerHTML;
     btn.disabled = true; err.hidden = true;
-    try { await onSubmit(form, close); } catch (e) { fail(e); } finally { btn.disabled = false; }
+    btn.innerHTML = `<span class="spin" aria-hidden="true"></span> ${etiqueta.replace(/[.…]+$/, "")}…`;        // se ve que esta trabajando
+    try { await onSubmit(form, close); } catch (e) { fail(e); } finally { btn.disabled = false; btn.innerHTML = etiqueta; }
   });
   dlg.showModal();
   const first = $("input:not([type=hidden]):not([disabled]), textarea, select", dlg);

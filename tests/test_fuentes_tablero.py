@@ -241,3 +241,75 @@ def test_un_item_que_deja_de_aparecer_no_se_borra_ni_se_trabaja(gh):
     p.items[b] = {"id": b, "estado": "Ready", "content": {"__typename": "Issue", "id": "I_b", "title": "Nueva sin tocar", "body": "", "url": "u",
                                                          "repository": {"nameWithOwner": "u/fime"}, "comments": {"nodes": []}}}
     assert [x["titulo"] for x in f.pendientes()] == ["[fime] Nueva sin tocar"]     # si vuelve, se retoma
+
+
+# ------------------------------------------------------------------ todo el tablero, con los estados propios de la fuente
+def _con_backlog(p):
+    p.opciones = {"Backlog": "o0", **p.opciones}                      # el campo de estado del proyecto tambien tiene Backlog
+
+
+def test_todo_el_tablero_se_guarda_con_su_estado_nativo_y_solo_lo_listo_lo_trabaja_el_agente(gh):
+    p, f = gh
+    _con_backlog(p)
+    p.item("[fime] Ya en la bandeja", estado="Ready")
+    p.item("[fime] Idea para luego", estado="Backlog")
+    p.item("[fime] Se esta trabajando", estado="In progress")
+    p.item("[fime] Viejo", estado="Done")                                 # lo hecho que el agente nunca conocio no se importa
+    assert f.sincronizar()["nuevas"] == 1
+    ts = {t["titulo"]: t for t in f.almacen.tareas().values()}
+    assert {k: v["estado"] for k, v in ts.items()} == {"[fime] Ya en la bandeja": "nueva", "[fime] Idea para luego": "fuera", "[fime] Se esta trabajando": "fuera"}
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Ya en la bandeja"]                   # el Backlog se ve, no se trabaja
+    res = f.tareas()
+    assert {i["titulo"]: i["nativo"] for i in res["items"]} == {"[fime] Ya en la bandeja": "Ready", "[fime] Idea para luego": "Backlog", "[fime] Se esta trabajando": "In progress"}
+    assert res["estados"] == ["Backlog", "Ready", "In progress", "Needs info", "In review", "Done"]    # los estados reales del tablero, en su orden
+
+
+def test_mover_un_item_a_listo_en_el_tablero_lo_pasa_al_agente_en_la_siguiente_lectura(gh):
+    p, f = gh
+    _con_backlog(p)
+    i = p.item("[fime] Idea", estado="Backlog")
+    f.sincronizar()
+    assert f.pendientes() == []
+    p.items[i]["estado"] = "Ready"                                       # lo arrastras en GitHub
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Idea"]
+
+
+def test_mandar_un_item_al_agente_desde_la_interfaz_lo_mueve_a_listo(gh):
+    p, f = gh
+    _con_backlog(p)
+    i = p.item("[fime] Idea", estado="Backlog")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    assert f.responder(tid, "start") == {"ok": True} and p.items[i]["estado"] == "Ready"              # se movio de verdad en el tablero
+    assert f.almacen.get(tid)["estado"] == "nueva" and f.tareas()["items"][0]["nativo"] == "Ready"
+    with pytest.raises(ValueError, match="not been started"):
+        f.responder(tid, "start")                                        # ya no esta fuera: no se manda dos veces
+
+
+def test_la_vista_en_vivo_de_la_interfaz_tambien_trae_todo_el_tablero(gh, monkeypatch):
+    p, f = gh
+    _con_backlog(p)
+    p.item("[fime] Idea", estado="Backlog")
+    p.item("[fime] Lista", estado="Ready")
+    p.item("[fime] Vieja", estado="Done")
+    monkeypatch.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
+    res = f.tareas(sincronizar=True)
+    assert {i["titulo"]: (i["estado"], i["nativo"]) for i in res["items"]} == {"[fime] Idea": ("fuera", "Backlog"), "[fime] Lista": ("nueva", "Ready")}
+    assert res["estados"][0] == "Backlog"
+
+
+def test_las_epicas_y_sus_tareas_se_guardan_con_su_jerarquia(gh):
+    p, f = gh
+    _con_backlog(p)
+    epica = p.item("[fime] Epica", estado="Backlog")
+    a = p.item("[fime] Tarea A", estado="Backlog")
+    b = p.item("[fime] Tarea B", estado="Ready")
+    p.items[epica]["content"]["subIssuesSummary"] = {"total": 3, "completed": 1}                      # una tercera ya esta hecha y no se importa
+    for hijo in (a, b):
+        p.items[hijo]["content"]["parent"] = {"id": p.items[epica]["content"]["id"]}
+    f.sincronizar()
+    filas = {t["titulo"]: t for t in f.tareas()["items"]}
+    e, ta = filas["[fime] Epica"], filas["[fime] Tarea A"]
+    assert e["contenido"] == p.items[epica]["content"]["id"] and e["hijos"] == 3 and e["hijos_hechos"] == 1 and e["padre"] == ""
+    assert ta["padre"] == e["contenido"] and ta["hijos"] == 0                                           # el hijo apunta al id del contenido de la epica
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea B"]                                  # la epica en Backlog no se trabaja

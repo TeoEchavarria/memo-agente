@@ -48,6 +48,15 @@ class FuenteTablero(Fuente):
     def _comentarios(self, key: str) -> list[dict]:
         return []
 
+    @staticmethod
+    def _jerarquia(it: dict) -> dict:
+        """Epica (padre) e hijos del item, si el tablero los tiene (GitHub: sub-issues). `contenido` es el id del propio item para que sus hijos lo encuentren."""
+        return {"contenido": it.get("contenido") or "", "padre": it.get("padre") or "", "hijos": int(it.get("hijos") or 0), "hijos_hechos": int(it.get("hijos_hechos") or 0)}
+
+    def _lista_estados(self) -> list[str]:
+        """Los estados que tiene ESTE tablero, en orden (lo que la pantalla ofrece para filtrar). Cada adaptador puede dar los reales del tablero."""
+        return list(dict.fromkeys(v for v in self.estados.values() if v))
+
     def _configurado(self) -> str | None:
         """None si todo esta; si no, el motivo para mostrar en la tarjeta."""
         return None
@@ -91,15 +100,23 @@ class FuenteTablero(Fuente):
             loc = self.almacen.get(tid)
             titulo = self._titulo(it)
             if loc is None:
-                if nombre == listo:
+                if nombre == listo or nombre != hecho:                      # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
-                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, visto=lectura)
-                    nuevas += 1
+                                       estado="nueva" if nombre == listo else "fuera", resumen="", accion=None, estado_tablero=nombre,
+                                       estado_nombre=(it.get("estado") or "").strip(), visto=lectura, **self._jerarquia(it))
+                    nuevas += nombre == listo
                 continue
             cambios: dict = {}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
                 cambios["estado_tablero"] = nombre
+            if (it.get("estado") or "").strip() != loc.get("estado_nombre", ""):
+                cambios["estado_nombre"] = (it.get("estado") or "").strip()
+            jer = self._jerarquia(it)
+            if any(loc.get(k) != v for k, v in jer.items()):
+                cambios.update(jer)                                         # el item cambio de epica o gano/perdio hijos
+            if loc["estado"] == "fuera" and nombre == listo:
+                cambios["estado"] = "nueva"                                 # lo moviste a listo: el agente lo toma
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
@@ -118,7 +135,7 @@ class FuenteTablero(Fuente):
                   and t.get("actualizado", "") < corte]
         if viejas:
             self.almacen.quitar(viejas)
-        self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura))
+        self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura, estados=self._lista_estados()))
         return {"nuevas": nuevas, "descartadas": len(viejas)}
 
     def _leer_respuesta(self, t: dict, it: dict) -> None:
@@ -176,7 +193,7 @@ class FuenteTablero(Fuente):
             nuevo = self.estados.get(destino)
             if nuevo:
                 self._mover(t, nuevo)
-            self.almacen.poner(tarea_id, estado_tablero=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
+            self.almacen.poner(tarea_id, estado_tablero=(nuevo or self.estados["listo"]).lower(), estado_nombre=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
         except ErrorFuente as e:                                # el resultado ya quedo guardado; el tablero se reintenta en la proxima vuelta
             log.warning("no pude escribir en %s: %s", self.id, e)
         return {"estado": estado}
@@ -186,27 +203,35 @@ class FuenteTablero(Fuente):
             try:
                 self.sincronizar()
             except OSError:                                     # la interfaz monta /work de solo lectura: se lee el tablero en vivo
-                return {"items": self._vista_en_vivo()}
+                return {"items": self._vista_en_vivo(), "estados": self._lista_estados()}
         ts = list(self.almacen.tareas().values())
-        abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS), key=lambda x: x.get("creado", ""))
+        abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS or t["estado"] == "fuera"), key=lambda x: x.get("creado", ""))
         cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
-        return {"items": [self._fila(t) for t in abiertas + cerradas]}
+        return {"items": [self._fila(t) for t in abiertas + cerradas], "estados": self.almacen.meta().get("estados") or self._lista_estados()}
 
     @staticmethod
     def _fila(t: dict) -> dict:
         awaiting = {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t["estado"]) or ("validacion" if t["estado"] == "hecha" and (t.get("entrega") or {}).get("prs") and not t.get("validada") else None)
         return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""), "awaiting": awaiting,
-                "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(t.get("resumen") or "")[:400] if awaiting == "pregunta" else "", "url": t.get("url") or ""}
+                "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(t.get("resumen") or "")[:400] if awaiting == "pregunta" else "", "url": t.get("url") or "",
+                "nativo": t.get("estado_nombre") or t.get("estado_tablero") or "",
+                "contenido": t.get("contenido") or "", "padre": t.get("padre") or "", "hijos": t.get("hijos", 0), "hijos_hechos": t.get("hijos_hechos", 0)}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""
-        if accion not in ("answer", "approve", "reject", "validate", "changes"):
+        if accion not in ("answer", "approve", "reject", "validate", "changes", "start"):
             raise ValueError("Unknown action.")
         t = self.almacen.get(tarea_id)
         if t is None:
             raise KeyError(tarea_id)
         texto = (texto or "").strip()[:1500]
+        if accion == "start":                                       # mandarlo al agente = moverlo al estado `listo` del tablero
+            if t["estado"] != "fuera":
+                raise ValueError("Only an item that has not been started can be sent to the agent.")
+            self._mover(t, self.estados["listo"])
+            self.almacen.poner(tarea_id, estado="nueva", estado_tablero=self.estados["listo"].lower(), estado_nombre=self.estados["listo"])
+            return {"ok": True}
         if accion == "validate":
             if not self.estados.get("hecho"):
                 raise ValueError("This board has no Done state configured.")
@@ -221,16 +246,21 @@ class FuenteTablero(Fuente):
         return {"ok": True}
 
     def _vista_en_vivo(self) -> list[dict]:
-        locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
+        """Sin poder escribir en /work: lo guardado mas lo que el tablero trae ahora (todo, salvo lo ya hecho que el agente no conoce)."""
+        locales, listo, hecho = self.almacen.tareas(), self.estados["listo"].lower(), self.estados["hecho"].lower()
         out = []
         for it in self._items():
             tid = self._tid(it["key"])
             loc = locales.get(tid)
+            nombre = (it.get("estado") or "").strip()
             if loc:
-                out.append(self._fila(loc))
-            elif (it.get("estado") or "").strip().lower() == listo:
-                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": "",
-                            "awaiting": None, "prs": [], "pregunta": ""})
+                fila = self._fila(loc)
+                fila["nativo"] = nombre or fila["nativo"]               # el estado de ahora en el tablero, no el de la ultima vuelta del agente
+                fila.update(self._jerarquia(it))
+                out.append(fila)
+            elif nombre.lower() != hecho:
+                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva" if nombre.lower() == listo else "fuera", "intentos": 0, "ultima_corrida": None,
+                            "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it)})
         return out
 
     def estado(self) -> dict:

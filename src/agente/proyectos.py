@@ -22,12 +22,43 @@ _TALLA = re.compile(r"(?:^|\s)#(xs|s|m|l)\b", re.I)
 TALLA_DEFECTO = "xs"      # sin proyecto ni talla se conserva el comportamiento de siempre (una pasada directa)
 
 
+MAX_RAMAS = 6
+
+
+@dataclass(frozen=True)
+class Rama:
+    """Un ambiente del repo. El orden de la cadena es el camino del cambio: la primera recibe el trabajo del agente y cada una promueve a la siguiente.
+    `auto_merge`: lo que llega a ESTA rama entra sin preguntarte (en la primera, tras validar el hilo; en las demas, la promocion desde la anterior)."""
+    nombre: str
+    auto_merge: bool = False
+
+
+def _cadena(x: dict, auto_primera: bool = False) -> tuple[Rama, ...]:
+    """Las ramas de un repo: `ramas: [{rama, auto_merge}]` o, en el formato anterior, `rama_base` (+ `rama_prod`) con el auto_merge del proyecto en la primera."""
+    crudo = x.get("ramas")
+    if isinstance(crudo, list) and crudo:
+        return tuple(Rama(str(r.get("rama") or "").strip(), bool(r.get("auto_merge", False))) for r in crudo if isinstance(r, dict))
+    base = str(x.get("rama_base") or "main").strip()
+    prod = str(x.get("rama_prod") or "").strip()
+    return (Rama(base, auto_primera), *((Rama(prod, False),) if prod else ()))
+
+
+def _con_cadena(ramas: tuple[Rama, ...]) -> dict:
+    return {"rama_base": ramas[0].nombre, "rama_prod": ramas[-1].nombre if len(ramas) > 1 else ""}
+
+
 @dataclass(frozen=True)
 class Repo:
     alias: str                          # nombre corto dentro del proyecto: `[proyecto][alias]`
     repo: str                           # owner/name en GitHub
     rama_base: str = "main"
     validar: tuple[str, ...] = ()       # comandos deterministas de ESTE repo
+    rama_prod: str = ""                 # la ULTIMA rama de la cadena (produccion) si hay mas de una; vacia si el repo tiene un solo ambiente
+    ramas: tuple[Rama, ...] = ()        # la cadena completa y su auto_merge por rama (siempre llena tras cargar/validar)
+
+    @property
+    def cadena(self) -> tuple[Rama, ...]:
+        return self.ramas or (Rama(self.rama_base), *((Rama(self.rama_prod),) if self.rama_prod else ()))
 
 
 @dataclass(frozen=True)
@@ -42,7 +73,10 @@ class Proyecto:
     ambientes: tuple[str, ...] = ()
     max_agentes: int = 1
     memoria: bool = False
+    auto_merge: bool = False            # al validar el hilo, el PR se mergea solo (squash). Sin esto, mergear es un paso manual desde la interfaz
     validar: tuple[str, ...] = ()       # comandos deterministas (tests, linter) que corren en el worktree antes de entregar
+    rama_prod: str = ""                 # ultima rama de la cadena del repo principal (ver Repo.rama_prod)
+    ramas: tuple[Rama, ...] = ()        # cadena de ramas del repo principal
     alias: str = ""                     # alias del repo principal (por defecto, el id del proyecto)
     otros: tuple[Repo, ...] = ()
     carpeta: str = ""                   # carpeta del clon en /work/repos (vacia = el id; los repos no principales: `<id>--<alias>`)
@@ -53,7 +87,7 @@ class Proyecto:
 
     @property
     def repos(self) -> tuple[Repo, ...]:
-        return (Repo(self.alias_principal, self.repo, self.rama_base, self.validar), *self.otros)
+        return (Repo(self.alias_principal, self.repo, self.rama_base, self.validar, self.rama_prod, self.ramas), *self.otros)
 
     def repo_por(self, nombre: str) -> Repo | None:
         """Busca por alias, por `owner/name` o por el nombre del repo (`fime-backend`)."""
@@ -62,7 +96,7 @@ class Proyecto:
 
     def vista(self, r: Repo) -> "Proyecto":
         principal = r.alias == self.alias_principal
-        return replace(self, repo=r.repo, rama_base=r.rama_base, validar=r.validar, alias=r.alias, otros=(),
+        return replace(self, repo=r.repo, rama_base=r.rama_base, validar=r.validar, rama_prod=r.rama_prod, ramas=r.ramas, auto_merge=r.cadena[0].auto_merge, alias=r.alias, otros=(),
                        carpeta=self.id if principal else f"{self.id}--{r.alias}")
 
 
@@ -110,12 +144,13 @@ def cargar_tallas(config_dir: Path) -> dict[str, Talla]:
     return out
 
 
-def _repo_de(d: dict, alias: str) -> Repo | None:
+def _repo_de(d: dict, alias: str, auto_primera: bool = False) -> Repo | None:
     repo = str(d.get("repo", ""))
     alias = str(d.get("alias") or alias).lower()
     if not REPO.fullmatch(repo) or not ALIAS.fullmatch(alias):
         return None
-    return Repo(alias, repo, str(d.get("rama_base") or "main"), tuple(str(c) for c in d.get("validar", ()) if str(c).strip())[:10])
+    ramas = tuple(r for r in _cadena(d, auto_primera) if _RAMA.fullmatch(r.nombre))[:MAX_RAMAS] or (Rama("main"),)
+    return Repo(alias, repo, ramas[0].nombre, tuple(str(c) for c in d.get("validar", ()) if str(c).strip())[:10], _con_cadena(ramas)["rama_prod"], ramas)
 
 
 def _alias_por_defecto(repo: str, pid: str) -> str:
@@ -132,12 +167,12 @@ def _proyecto(d: dict) -> Proyecto | None:
         return None
     lista = d.get("repos")
     if isinstance(lista, list) and lista:                    # formato nuevo: el primero es el principal
-        rs = [_repo_de(x, pid if i == 0 else _alias_por_defecto(str(x.get("repo", "")), pid)) for i, x in enumerate(lista[:MAX_REPOS]) if isinstance(x, dict)]
+        rs = [_repo_de(x, pid if i == 0 else _alias_por_defecto(str(x.get("repo", "")), pid), bool(d.get("auto_merge", False)) and i == 0) for i, x in enumerate(lista[:MAX_REPOS]) if isinstance(x, dict)]
         if not rs or rs[0] is None or len({r.alias for r in rs if r}) != len([r for r in rs if r]):
             return None
         rs = [r for r in rs if r]
     else:                                                    # formato anterior: un solo repo plano
-        r0 = _repo_de(d, pid)
+        r0 = _repo_de(d, pid, bool(d.get("auto_merge", False)))
         if r0 is None:
             return None
         rs = [r0]
@@ -145,7 +180,7 @@ def _proyecto(d: dict) -> Proyecto | None:
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_talla_valida(d.get("talla"), "xs"),
                     talla_minima=_talla_valida(d.get("talla_minima"), "xs"), ambientes=tuple(str(a) for a in d.get("ambientes", ())),
                     max_agentes=max(1, min(8, int(d.get("max_agentes", 1)))), memoria=bool(d.get("memoria", False)),
-                    validar=p0.validar, alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
+                    auto_merge=p0.cadena[0].auto_merge, validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas, alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
 
 
 def cargar_proyectos(config_dir: Path, ajustes_dir: Path) -> dict[str, Proyecto]:
@@ -215,11 +250,12 @@ def subir_talla(actual: str, razon_riesgo: bool = False) -> str:
 def _a_dict(p: Proyecto) -> dict:
     """`repos` es el formato canonico; `repo`/`rama_base`/`validar` (los del principal) se repiten por compatibilidad."""
     return {"id": p.id, "repo": p.repo, "rama_base": p.rama_base, "talla": p.talla, "talla_minima": p.talla_minima,
-            "ambientes": list(p.ambientes), "max_agentes": p.max_agentes, "memoria": p.memoria, "validar": list(p.validar),
-            "repos": [{"alias": r.alias, "repo": r.repo, "rama_base": r.rama_base, "validar": list(r.validar)} for r in p.repos]}
+            "ambientes": list(p.ambientes), "max_agentes": p.max_agentes, "memoria": p.memoria, "auto_merge": p.auto_merge, "validar": list(p.validar),
+            "repos": [{"alias": r.alias, "repo": r.repo, "rama_base": r.rama_base, "rama_prod": r.rama_prod, "validar": list(r.validar),
+                       "ramas": [{"rama": b.nombre, "auto_merge": b.auto_merge} for b in r.cadena]} for r in p.repos]}
 
 
-def _validar_repo(x, alias: str) -> Repo:
+def _validar_repo(x, alias: str, auto_primera: bool = False) -> Repo:
     if not isinstance(x, dict):
         raise ValueError("Invalid repository entry.")
     repo = str(x.get("repo", "")).strip()
@@ -228,13 +264,18 @@ def _validar_repo(x, alias: str) -> Repo:
     al = str(x.get("alias") or alias).strip().lower()
     if not ALIAS.fullmatch(al):
         raise ValueError("The repository alias must be lowercase letters, digits, - or _, starting with a letter.")
-    rama = str(x.get("rama_base") or "main").strip()
-    if not _RAMA.fullmatch(rama) or ".." in rama or rama.startswith(("-", "/")):
-        raise ValueError("Invalid base branch.")
+    ramas = _cadena(x, auto_primera)
+    if not 1 <= len(ramas) <= MAX_RAMAS:
+        raise ValueError(f"A repository needs between 1 and {MAX_RAMAS} branches.")
+    for b in ramas:
+        if not _RAMA.fullmatch(b.nombre) or ".." in b.nombre or b.nombre.startswith(("-", "/")):
+            raise ValueError(f"Invalid branch name: {b.nombre or '(empty)'}.")
+    if len({b.nombre for b in ramas}) != len(ramas):
+        raise ValueError("Each branch can appear only once in the flow.")
     cmds = x.get("validar") or []
     if not isinstance(cmds, list) or len(cmds) > 10 or not all(isinstance(c, str) and 0 < len(c.strip()) <= 300 and "\n" not in c for c in cmds):
         raise ValueError("Validation commands must be a list of up to 10 one-line commands.")
-    return Repo(al, repo, rama, tuple(c.strip() for c in cmds))
+    return Repo(al, repo, ramas[0].nombre, tuple(c.strip() for c in cmds), _con_cadena(ramas)["rama_prod"], ramas)
 
 
 def validar(pid: str, cuerpo: dict) -> Proyecto:
@@ -247,9 +288,10 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
     if isinstance(crudo, list) and crudo:
         if len(crudo) > MAX_REPOS:
             raise ValueError(f"A project can have up to {MAX_REPOS} repositories.")
-        rs = [_validar_repo(x, pid if i == 0 else _alias_por_defecto(str(x.get("repo", "")) if isinstance(x, dict) else "", pid)) for i, x in enumerate(crudo)]
+        rs = [_validar_repo(x, pid if i == 0 else _alias_por_defecto(str(x.get("repo", "")) if isinstance(x, dict) else "", pid), bool(cuerpo.get("auto_merge", False)) and i == 0)
+              for i, x in enumerate(crudo)]
     else:
-        rs = [_validar_repo(cuerpo, pid)]
+        rs = [_validar_repo(cuerpo, pid, bool(cuerpo.get("auto_merge", False)))]
     if len({r.alias for r in rs}) != len(rs):
         raise ValueError("Each repository needs a different alias.")
     for k in ("talla", "talla_minima"):
@@ -268,7 +310,7 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
     minima = str(cuerpo.get("talla_minima") or "xs").lower()
     p0 = rs[0]
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_mayor(talla, minima), talla_minima=minima,
-                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), validar=p0.validar,
+                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
                     alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
 
 
