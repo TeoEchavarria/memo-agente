@@ -33,6 +33,7 @@ class FuenteTablero(Fuente):
         self.id = str(spec.get("id") or self.tipo[:3])
         self.estados = {**ESTADOS_DEFECTO, **{k: str(v) for k, v in (spec.get("estados") or {}).items() if k in ESTADOS_DEFECTO}}
         self.almacen = Almacen(cfg.workdir, self.id)
+        self.al_validar = None                  # callback al validar (cerrar el hilo, mergear): lo pone `fuentes.construir`
 
     # --- transporte (lo implementa cada adaptador)
     def _items(self) -> list[dict]:
@@ -117,6 +118,10 @@ class FuenteTablero(Fuente):
                 cambios.update(jer)                                         # el item cambio de epica o gano/perdio hijos
             if loc["estado"] == "fuera" and nombre == listo:
                 cambios["estado"] = "nueva"                                 # lo moviste a listo: el agente lo toma
+            validar_ahora = False
+            if nombre == hecho and (loc.get("entrega") or {}).get("prs") and not loc.get("validada"):
+                cambios["validada"] = ahora()                       # moviste la tarjeta a Done teniendo un PR entregado: eso ES validar (desde aqui o desde la interfaz)
+                validar_ahora = True
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
@@ -125,6 +130,11 @@ class FuenteTablero(Fuente):
                 cambios["titulo"] = titulo
             if cambios:
                 self.almacen.poner(tid, **cambios)
+            if validar_ahora and self.al_validar:                   # cierra el hilo y mergea segun las ramas del proyecto
+                try:
+                    self.al_validar(self.almacen.get(tid))
+                except Exception as e:  # noqa: BLE001 - la validacion ya quedo anotada; no debe romper la lectura del tablero
+                    log.warning("no pude cerrar el hilo de %s: %s", tid, e)
             if loc["estado"] in ("espera_usuario", "necesita_ok"):
                 self._leer_respuesta(self.almacen.get(tid), it)
         self.almacen.marcar([i for i in vistos if self.almacen.get(i)], visto=lectura)
@@ -187,7 +197,8 @@ class FuenteTablero(Fuente):
                            accion=cuerpo.get("accion") if estado == "necesita_ok" else None)
         t = self.almacen.get(tarea_id)
         extra = "\n\nReply SI or NO in a comment." if estado == "necesita_ok" else ("\n\nAnswer in a comment." if estado == "espera_usuario" else "")
-        destino = {"hecha": "revision", "ya_esta": "hecho", "espera_usuario": "pregunta", "necesita_ok": "pregunta"}[estado]
+        auto = bool(cuerpo.get("auto_validar")) and estado == "hecha" and bool(prs) and bool(self.estados.get("hecho"))      # el proyecto confia en los cambios
+        destino = "hecho" if auto else {"hecha": "revision", "ya_esta": "hecho", "espera_usuario": "pregunta", "necesita_ok": "pregunta"}[estado]
         try:
             self._comentar(t, f"{self.marca}\n**[{estado}]** {mensaje}{extra}")
             nuevo = self.estados.get(destino)
@@ -196,6 +207,13 @@ class FuenteTablero(Fuente):
             self.almacen.poner(tarea_id, estado_tablero=(nuevo or self.estados["listo"]).lower(), estado_nombre=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
         except ErrorFuente as e:                                # el resultado ya quedo guardado; el tablero se reintenta en la proxima vuelta
             log.warning("no pude escribir en %s: %s", self.id, e)
+        if auto:                                                # validada sin esperarte: se anota y se cierra el hilo (que mergea segun las ramas del proyecto)
+            self.almacen.poner(tarea_id, validada=ahora(), auto_validada=True)
+            if self.al_validar:
+                try:
+                    self.al_validar(self.almacen.get(tarea_id))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("no pude cerrar el hilo de %s: %s", tarea_id, e)
         return {"estado": estado}
 
     def tareas(self, sincronizar: bool = False) -> dict:
@@ -230,13 +248,19 @@ class FuenteTablero(Fuente):
             if t["estado"] != "fuera":
                 raise ValueError("Only an item that has not been started can be sent to the agent.")
             self._mover(t, self.estados["listo"])
-            self.almacen.poner(tarea_id, estado="nueva", estado_tablero=self.estados["listo"].lower(), estado_nombre=self.estados["listo"])
+            try:
+                self.almacen.poner(tarea_id, estado="nueva", estado_tablero=self.estados["listo"].lower(), estado_nombre=self.estados["listo"])
+            except OSError:                                         # la interfaz monta /work de solo lectura: el agente lo ve en la tarjeta al sincronizar
+                pass
             return {"ok": True}
         if accion == "validate":
             if not self.estados.get("hecho"):
                 raise ValueError("This board has no Done state configured.")
             self._mover(t, self.estados["hecho"])
-            self.almacen.poner(tarea_id, validada=ahora())
+            try:
+                self.almacen.poner(tarea_id, validada=ahora())
+            except OSError:                                         # /work es de solo lectura en la interfaz: no pasa nada, la tarjeta ya esta en Done y el agente
+                pass                                                # lo reconoce al sincronizar (Done + PR entregado sin validar = validado)
             return {"ok": True}
         if accion in ("approve", "reject"):
             texto = ("SI" if accion == "approve" else "NO") + (f" {texto}" if texto else "")

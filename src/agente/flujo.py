@@ -237,7 +237,10 @@ def cerrar_validada(cfg, t: dict) -> bool:
         return False
     e = t.get("entrega") or {}
     hilos, tid = Hilos(cfg.hilos_dir), str(t["id"])
-    hilos.anadir(sol.proyecto.id, tid, "usuario", "Validated by the user.", "respuesta")
+    if t.get("auto_validada"):
+        hilos.anadir(sol.proyecto.id, tid, "sistema", "Auto-validated: the checks passed and the project trusts the agent's changes.", "hito", resumen="Auto-validated · checks passed")
+    else:
+        hilos.anadir(sol.proyecto.id, tid, "usuario", "Validated by the user.", "respuesta")
     _anotar_merge(cfg, sol.proyecto, hilos, tid, e.get("prs") or [])
     return hilos.cerrar(sol.proyecto.id, tid, e.get("resumen") or t.get("resumen", ""), {"pr": ", ".join(e.get("prs") or [])}, titular=e.get("titular", ""))
 
@@ -281,10 +284,11 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     def restante() -> float:
         return max(0.05, usd_max - out["usd"])
 
-    def responder(estado: str, mensaje: str, avance: bool, prs: list | None = None, hilo_resumen: str = "", hilo_titular: str = "") -> dict:
+    def responder(estado: str, mensaje: str, avance: bool, prs: list | None = None, hilo_resumen: str = "", hilo_titular: str = "", auto_validar: bool = False) -> dict:
         try:
             api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id,
-                                    **({"prs": prs, "hilo_resumen": hilo_resumen[:1800], "hilo_titular": hilo_titular[:140]} if prs else {})})
+                                    **({"prs": prs, "hilo_resumen": hilo_resumen[:1800], "hilo_titular": hilo_titular[:140]} if prs else {}),
+                                    **({"auto_validar": True} if prs and auto_validar else {})})
         except Exception as e:  # noqa: BLE001
             out["error"] = f"no pude reportar el resultado: {e}"
         return out
@@ -433,13 +437,15 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
         {f"pr {e['alias']}": e["pr"] or e["rama"] for e in entregados}
     valida = bool(prs_urls) and bool(getattr(api, "cierra_hilo_al_validar", False))      # la fuente crea una tarea de validar: el hilo sigue abierto hasta que confirmes
     interno = _resumen_interno(sol, entregados, supuestos, sondeos, plan)
-    ficha = _ficha(sol, entregados, supuestos, plan, "validacion" if valida else "hecha")
+    auto = bool(prs_urls) and bool(p.auto_validate)                                   # el proyecto confia en los cambios: se valida solo
+    ficha = _ficha(sol, entregados, supuestos, plan, "validacion" if valida and not auto else "hecha")
     if valida:
         abrir_hilo(tema=ficha["tema"])
         for e in entregados:
             hilos.anadir(p.id, tid, "entrega", f"[{e['alias']}] {e['pr'] or e['rama']} | branch {e['rama']} | files: {', '.join(e.get('archivos', [])[:15]) or '-'} | checks: {e['checks'][:300]}", "hito")
             hilos.anadir(p.id, tid, "entrega", "PR description:\n" + e["cuerpo"], "hito")
-        hilos.anadir(p.id, tid, "sistema", "Waiting for the user to validate. Internal notes for the next run:\n" + interno, "hito")
+        hilos.anadir(p.id, tid, "sistema", ("Auto-validate is on: the checks passed, so this is validated without waiting. Internal notes for the next run:\n" if auto
+                                            else "Waiting for the user to validate. Internal notes for the next run:\n") + interno, "hito")
         hilos.poner_ficha(p.id, tid, ficha)
     elif con_hilo():
         hilos.anadir(p.id, tid, "entrega", interno, "hito")
@@ -462,7 +468,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     eventos.emitir("resultado", f"hecha: {mensaje_agente[:200]}", **ev)
     for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
         m.unlink(missing_ok=True)
-    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"])
+    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"], auto_validar=auto)
 
 
 def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla, talla_k, tallas, con_hilo, gasto, restante, responder, fallo,

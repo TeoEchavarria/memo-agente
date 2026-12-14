@@ -434,9 +434,10 @@ def test_responder_desde_la_interfaz_escribe_en_la_fuente_y_despierta_al_agente(
     patch = [x for x in llamadas if x[0] == "PATCH"][0]
     assert patch[1].endswith("/lists/NA/tasks/P1") and patch[2]["title"] == "[fime] [fime] 3 status : CLOSE" and patch[2]["status"] == "completed"
     pedidos = list((d / "pedidos").glob("*.json"))
-    assert len(pedidos) == 1 and json.loads(pedidos[0].read_text())["job"] == "memo_agent"             # el agente lo aplica en segundos, no en minutos
+    assert len(pedidos) == 1 and json.loads(pedidos[0].read_text()) == {"sync": True}                  # validar solo se reconoce: pide sincronizar, no gasta una corrida
     llamadas.clear()
     assert c.post("/projects/fime/requests/g-C3/reply", json={"action": "answer", "text": "Categorias.kt"}, headers=H).status_code == 200
+    assert any(json.loads(p.read_text()).get("job") == "memo_agent" for p in (d / "pedidos").glob("*.json"))     # responder si despierta al agente para que trabaje
     assert [x for x in llamadas if x[0] == "PATCH"][0][2]["notes"].endswith("--- Tu respuesta ---\nCategorias.kt")
 
 
@@ -644,3 +645,10 @@ def test_las_epicas_agrupan_a_sus_tareas_por_el_id_del_contenido():
     assert por["gh-1"]["parent"] == "gh-e" and not por["gh-1"]["epic"]
     assert not por["gh-suelto"]["epic"] and not por["g-google"]["epic"] and por["g-google"]["parent"] is None            # sin tablero no hay epicas
     assert por["gh-huerfano"]["parent"] is None                                                                          # el padre no esta entre los items: queda suelto
+
+
+def test_el_proyecto_guarda_auto_validate_y_lo_conserva_al_guardar_otras_cosas(srv):
+    c, d = srv()
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}], "auto_validate": True}, headers=H).json()["projects"][0]["auto_validate"] is True
+    assert c.get("/projects").json()["projects"][0]["auto_validate"] is True                                  # sobrevive a recargar
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H).json()["projects"][0]["auto_validate"] is False       # apagado por defecto

@@ -238,7 +238,16 @@ class GoogleTasksFuente(Fuente):
             if estado == "hecha" and prs:
                 self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or resumen_de(mensaje))[:1800],
                                                       "titular": str(cuerpo.get("hilo_titular") or "")[:140]})                                      # hay algo que revisar: la tarea de CLAUDE sale y nace una de VALIDAR
-                if self._crear_pendiente(t, "validacion", mensaje, prs=prs):
+                if cuerpo.get("auto_validar"):                       # el proyecto confia en los cambios: sin tarea de validar, se da por validada ya
+                    self._cerrar_pendiente(t)
+                    self._borrar_original(t)
+                    self.almacen.poner(tarea_id, validada=ahora(), auto_validada=True)
+                    if self.al_validar:
+                        try:
+                            self.al_validar(self.almacen.get(tarea_id))
+                        except Exception as e:  # noqa: BLE001 - la validacion ya quedo anotada; cerrar el hilo no debe tumbar el resultado
+                            log.warning("no pude cerrar el hilo de %s: %s", tarea_id, e)
+                elif self._crear_pendiente(t, "validacion", mensaje, prs=prs):
                     self._borrar_original(self.almacen.get(tarea_id))
                 else:
                     self._cerrar_pendiente(t)

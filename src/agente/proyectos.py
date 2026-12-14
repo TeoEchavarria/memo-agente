@@ -74,6 +74,7 @@ class Proyecto:
     max_agentes: int = 1
     memoria: bool = False
     auto_merge: bool = False            # al validar el hilo, el PR se mergea solo (squash). Sin esto, mergear es un paso manual desde la interfaz
+    auto_validate: bool = False         # el PR que entrega el agente se da por validado sin esperarte (si pasaron las comprobaciones, que es lo que permite abrir el PR)
     validar: tuple[str, ...] = ()       # comandos deterministas (tests, linter) que corren en el worktree antes de entregar
     rama_prod: str = ""                 # ultima rama de la cadena del repo principal (ver Repo.rama_prod)
     ramas: tuple[Rama, ...] = ()        # cadena de ramas del repo principal
@@ -180,7 +181,8 @@ def _proyecto(d: dict) -> Proyecto | None:
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_talla_valida(d.get("talla"), "xs"),
                     talla_minima=_talla_valida(d.get("talla_minima"), "xs"), ambientes=tuple(str(a) for a in d.get("ambientes", ())),
                     max_agentes=max(1, min(8, int(d.get("max_agentes", 1)))), memoria=bool(d.get("memoria", False)),
-                    auto_merge=p0.cadena[0].auto_merge, validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas, alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
+                    auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(d.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
+                    alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
 
 
 def cargar_proyectos(config_dir: Path, ajustes_dir: Path) -> dict[str, Proyecto]:
@@ -250,7 +252,7 @@ def subir_talla(actual: str, razon_riesgo: bool = False) -> str:
 def _a_dict(p: Proyecto) -> dict:
     """`repos` es el formato canonico; `repo`/`rama_base`/`validar` (los del principal) se repiten por compatibilidad."""
     return {"id": p.id, "repo": p.repo, "rama_base": p.rama_base, "talla": p.talla, "talla_minima": p.talla_minima,
-            "ambientes": list(p.ambientes), "max_agentes": p.max_agentes, "memoria": p.memoria, "auto_merge": p.auto_merge, "validar": list(p.validar),
+            "ambientes": list(p.ambientes), "max_agentes": p.max_agentes, "memoria": p.memoria, "auto_merge": p.auto_merge, "auto_validate": p.auto_validate, "validar": list(p.validar),
             "repos": [{"alias": r.alias, "repo": r.repo, "rama_base": r.rama_base, "rama_prod": r.rama_prod, "validar": list(r.validar),
                        "ramas": [{"rama": b.nombre, "auto_merge": b.auto_merge} for b in r.cadena]} for r in p.repos]}
 
@@ -310,7 +312,7 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
     minima = str(cuerpo.get("talla_minima") or "xs").lower()
     p0 = rs[0]
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_mayor(talla, minima), talla_minima=minima,
-                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
+                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(cuerpo.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
                     alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
 
 

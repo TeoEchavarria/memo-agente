@@ -313,3 +313,60 @@ def test_las_epicas_y_sus_tareas_se_guardan_con_su_jerarquia(gh):
     assert e["contenido"] == p.items[epica]["content"]["id"] and e["hijos"] == 3 and e["hijos_hechos"] == 1 and e["padre"] == ""
     assert ta["padre"] == e["contenido"] and ta["hijos"] == 0                                           # el hijo apunta al id del contenido de la epica
     assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea B"]                                  # la epica en Backlog no se trabaja
+
+
+def test_con_auto_validar_la_tarjeta_va_directa_a_done_y_se_cierra_el_hilo(gh):
+    p, f = gh
+    cerradas = []
+    f.al_validar = lambda t: cerradas.append(t)
+    i = p.item("[fime] Hacer algo", estado="Ready")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    pr = "https://github.com/u/fime/pull/9"
+    f.resultado(tid, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": [pr], "auto_validar": True})
+    assert p.items[i]["estado"] == "Done"                                          # sin pasar por In review: nadie tiene que validar
+    t = f.almacen.get(tid)
+    assert t["auto_validada"] is True and t["validada"] and len(cerradas) == 1
+    assert [c["body"] for c in p.items[i]["content"]["comments"]["nodes"]][0].startswith("<!-- memo-agente -->")        # el resultado queda comentado
+    # sin auto_validar (o sin PR) todo sigue como antes: In review
+    j = p.item("[fime] Otra", estado="Ready")
+    f.sincronizar()
+    otra = next(k for k, v in f.almacen.tareas().items() if v["titulo"] == "[fime] Otra")
+    f.resultado(otra, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": [pr]})
+    assert p.items[j]["estado"] == "In review" and not f.almacen.get(otra).get("auto_validada") and len(cerradas) == 1
+
+
+def test_validar_o_enviar_desde_la_interfaz_no_revienta_con_el_volumen_de_solo_lectura(gh, monkeypatch):
+    p, f = gh
+    _con_backlog(p)
+    i = p.item("[fime] Idea", estado="Backlog")
+    j = p.item("[fime] Entregada", estado="Ready")
+    f.sincronizar()
+    ids = {v["titulo"]: k for k, v in f.almacen.tareas().items()}
+    f.resultado(ids["[fime] Entregada"], {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": ["https://github.com/u/fime/pull/9"]})       # queda en In review
+    monkeypatch.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))                                 # como en el contenedor de la UI
+    assert f.responder(ids["[fime] Idea"], "start") == {"ok": True} and p.items[i]["estado"] == "Ready"                                               # la tarjeta se movio aunque no se pudo anotar
+    assert f.responder(ids["[fime] Entregada"], "validate") == {"ok": True} and p.items[j]["estado"] == "Done"
+
+
+def test_una_tarjeta_con_pr_movida_a_done_cuenta_como_validada_y_cierra_el_hilo_una_sola_vez(gh):
+    p, f = gh
+    cerradas = []
+    f.al_validar = lambda t: cerradas.append(t["id"])
+    j = p.item("[fime] Entregada", estado="Ready")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    f.resultado(tid, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": ["https://github.com/u/fime/pull/9"]})
+    f.sincronizar()
+    assert cerradas == [] and f.tareas()["items"][0]["awaiting"] == "validacion"                     # en In review sigue esperando
+    p.items[j]["estado"] = "Done"                                                                      # la arrastras (o lo hizo la interfaz)
+    f.sincronizar()
+    assert cerradas == [tid] and f.almacen.get(tid)["validada"] and f.tareas()["items"][0]["awaiting"] is None
+    f.sincronizar()
+    assert cerradas == [tid]                                                                           # ya validada: no se repite
+    # un item que nunca tuvo PR y se mueve a Done no cierra ningun hilo
+    k = p.item("[fime] Sin PR", estado="Ready")
+    f.sincronizar()
+    p.items[k]["estado"] = "Done"
+    f.sincronizar()
+    assert cerradas == [tid]

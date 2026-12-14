@@ -83,9 +83,12 @@ def construir(spec: dict, cfg, local: Local):
         return GoogleTasksFuente(cfg, spec, local, al_validar=_cerrar_hilo(cfg))
     if tipo == "github_projects":
         from .github_projects import GithubProjectsFuente
-        return GithubProjectsFuente(cfg, spec, local)
-    from .azure_devops import AzureDevopsFuente
-    return AzureDevopsFuente(cfg, spec, local)
+        f = GithubProjectsFuente(cfg, spec, local)
+    else:
+        from .azure_devops import AzureDevopsFuente
+        f = AzureDevopsFuente(cfg, spec, local)
+    f.al_validar = _cerrar_hilo(cfg)
+    return f
 
 
 def cargar(cfg) -> Fuentes:

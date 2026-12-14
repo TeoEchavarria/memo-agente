@@ -505,8 +505,12 @@ def responder_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: 
     except httpx.HTTPError:
         raise ValueError(f"Could not reach {dueno.etiqueta or dueno.tipo}.") from None
     try:
-        despierta = bool(job_correr(d, semillas, "memo_agent"))
-    except (ValueError, Falta):
+        if accion == "validate":                                    # validar solo hay que reconocerlo (sincronizar): no gasta una corrida del agente
+            declaracion.pedir_sincronizacion(d)
+            despierta = True
+        else:                                                       # responder/aprobar/pedir cambios/enviar al agente: el agente tiene que trabajar
+            despierta = bool(job_correr(d, semillas, "memo_agent"))
+    except (ValueError, Falta, OSError):
         despierta = False
     log.info("reply %s on %s/%s", accion, proyecto, tid)
     return {"ok": True, "woken": despierta}

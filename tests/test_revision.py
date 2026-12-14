@@ -386,3 +386,37 @@ def test_sincronizar_fuentes_sigue_con_las_demas_si_una_falla(monkeypatch, tmp_p
     monkeypatch.setattr(fuentes, "cargar", lambda cfg: type("F", (), {"lista": [Rota(), Memo(), Buena()]})())
     programador._sincronizar_fuentes(Config(memo_url="x", workdir=tmp_path / "w", ajustes_dir=tmp_path / "a"))
     assert vistas == ["buena"]
+
+
+# ------------------------------------------------------------------ auto-validate: "solo prompts, confio en los cambios"
+def _con_auto_validate(mundo, valor=True):
+    ruta = mundo["cfg"].ajustes_dir / "proyectos.json"
+    d = json.loads(ruta.read_text())
+    d["proyectos"][0]["auto_validate"] = valor
+    ruta.write_text(json.dumps(d))
+
+
+def test_con_auto_validate_la_entrega_se_marca_para_validarse_sola_y_el_hilo_lo_dice(mundo, monkeypatch):
+    from agente.hilos import Hilos
+    _con_auto_validate(mundo)
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")
+    cuerpo = api.resultados[0][1]
+    assert cuerpo["estado"] == "hecha" and cuerpo["prs"] and cuerpo["auto_validar"] is True
+    textos = [m["texto"] for m in Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")]
+    assert any("Auto-validate is on" in t for t in textos) and not any("Waiting for the user" in t for t in textos)
+
+
+def test_sin_auto_validate_nada_cambia(mundo, monkeypatch):
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")
+    assert "auto_validar" not in api.resultados[0][1]
+
+
+def test_cerrar_una_entrega_auto_validada_lo_deja_dicho_en_el_hilo(mundo):
+    from agente.hilos import Hilos
+    ok = flujo.cerrar_validada(mundo["cfg"], {"id": "T9", "titulo": "[fime] #xs Algo", "auto_validada": True, "entrega": {"prs": [], "resumen": "Hecho"}})
+    ms = [m["resumen"] for m in Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")]
+    assert ok and "Auto-validated · checks passed" in ms and not any("Your reply" in x for x in ms)

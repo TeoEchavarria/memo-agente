@@ -97,3 +97,11 @@ vivo para que lo veas ya **y** le pide al agente que las guarde (un pedido `{"sy
 Los sub-issues de GitHub se leen como jerarquía: Threads lista **las épicas** (y lo que no tiene épica) y **dentro de cada una sus tareas**, con su progreso (`hechos/total` según GitHub). Elegir una épica la
 despliega y el panel derecho muestra la épica y las tareas que contiene; elegir una tarea muestra solo esa; sin elección, lo que te necesita o está en marcha. El filtro por estado deja las épicas que tienen tareas en
 ese estado. Azure DevOps y Google Tasks no tienen jerarquía en esta versión: sus items salen planos.
+
+### Auto-validate (solo prompts)
+Interruptor **Auto-validate** del proyecto (junto a la franja de ramas): cuando el agente entrega un PR —y solo se abre PR si pasaron las comprobaciones (tests, secretos, archivos prohibidos, tamaño)— la entrega se da
+por **validada sin esperarte**: en Google Tasks no nace la tarea de validar; en un tablero la tarjeta va directa a `Done`. El hilo se cierra («Auto-validated · checks passed», los avisos quedan en el hilo) y el
+auto-merge por rama hace el resto: entra a la rama de entrada y promueve en cascada hasta la primera rama sin auto-merge, **nunca a producción sin tu autorización**. Apagado por defecto.
+
+En un tablero, **mover la tarjeta a `Done` teniendo un PR entregado cuenta como validar** (lo mismo da hacerlo en GitHub que con *Looks good* en la interfaz): el agente lo reconoce al sincronizar y cierra el hilo
+(y mergea si la rama tiene auto-merge). La interfaz no escribe en el almacén local (volumen de solo lectura), por eso validar solo mueve la tarjeta y pide sincronizar.

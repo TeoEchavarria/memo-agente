@@ -157,7 +157,9 @@ function techPanels(f, internal) {
   return out;
 }
 
+let PROJECT_SEQ = 0;                                                       // cada vez que se abre la pagina del proyecto; las anteriores dejan de tocar el DOM
 async function pageProject(id, query) {
+  const me = ++PROJECT_SEQ, gone = () => me !== PROJECT_SEQ || !document.getElementById("p-threads");   // navegaste a otra pantalla (o se abrio otra vez): nada de lo que siga debe escribir
   crumbs.innerHTML = `<a href="#/projects">Projects</a> / ${esc(id)}`;
   view.innerHTML = `<div class="pp-head"><h1>${esc(id)}</h1><span class="pp-meta" id="psub"></span><span class="muted small" id="note"></span><span class="sp"></span>
       <div class="seg" id="seg"><button type="button" data-tab="activity" class="on">Activity</button><button type="button" data-tab="threads">Threads</button><button type="button" data-tab="memory">Memory</button></div>
@@ -175,7 +177,8 @@ async function pageProject(id, query) {
     <div class="pp-pane" id="p-memory" hidden></div>`;
   const enc = encodeURIComponent, base = `/projects/${enc(id)}`;
   let data;
-  try { data = await S.get("/projects"); } catch (e) { $("#left").innerHTML = errorBox(e, "the workspace service"); return; }
+  try { data = await S.get("/projects"); } catch (e) { if (!gone()) $("#left").innerHTML = errorBox(e, "the workspace service"); return; }
+  if (gone()) return;
   let p = data.projects.find((x) => x.id === id);
   if (!p) { view.innerHTML = `<h1>${esc(id)}</h1>${empty("Project not found", '<a href="#/projects">Back to projects</a>')}`; return; }
   $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono" title="${esc(r.repo)}">${esc(r.alias)}</span>`).join(" ")} <span class="muted small">size ${esc(p.talla.toUpperCase())} · ${p.max_agentes} agent(s)</span>`;
@@ -185,10 +188,12 @@ async function pageProject(id, query) {
   const OPENEP = new Set();                                                 // epicas desplegadas en la lista
   const BUSY = new Map();                                                   // solicitud -> lo que se esta haciendo ("Merging…"): la tarjeta lo muestra con un spinner
   const bodyOf = (q, patch) => ({ repos: q.repos.map((r) => ({ repo: r.repo, alias: r.alias, ramas: r.ramas, validar: r.validar })), talla: q.talla, talla_minima: q.talla_minima,
-    max_agentes: q.max_agentes, ambientes: q.ambientes, memoria: q.memoria, ...patch });
+    max_agentes: q.max_agentes, ambientes: q.ambientes, memoria: q.memoria, auto_validate: q.auto_validate, ...patch });
   const renderEnv = () => {
+    if (gone()) return;
     const multi = ENVS.length > 1;
-    $("#envbar").innerHTML = ENVS.map((e) => {
+    const trust = `<label class="switch mini ${canWrite() ? "" : "off"}" title="When the agent delivers a pull request and its checks pass, it counts as validated: you only write prompts. Branches without auto-merge still ask you."><input type="checkbox" id="autovalidate" ${p.auto_validate ? "checked" : ""} ${canWrite() ? "" : "disabled"}><span class="knob"></span><span>Auto-validate</span></label>`;
+    $("#envbar").innerHTML = trust + ENVS.map((e) => {
       const chain = e.branches.map((b, i) => {
         const link = i ? `<span class="flow-link"><span class="muted">→</span>${b.ahead == null ? "" : `<span class="muted small">${b.ahead ? b.ahead + (b.ahead === 1 ? " commit" : " commits") : "up to date"}</span>`}${PROMOTING === e.alias + ":" + b.name ? `<span class="req-sent busy"><span class="spin" aria-hidden="true"></span> Promoting…</span>` : canWrite() && b.ahead !== 0 ? `<button type="button" class="btn small" data-promote="${esc(e.alias)}" data-to="${esc(b.name)}" title="Merge ${esc(e.branches[i - 1].name)} into ${esc(b.name)}">Promote</button>` : ""}<span class="muted">→</span></span>` : "";
         const tip = i ? `Changes promoted into ${b.name} ${b.auto_merge ? "merge by themselves" : "need your OK"}.` : `The agent's pull requests land here. ${b.auto_merge ? "After you validate a thread, its PR merges by itself." : "You merge each PR yourself."}`;
@@ -199,6 +204,7 @@ async function pageProject(id, query) {
   };
   const loadEnvs = async () => {
     try { ENVS = (await S.get(`${base}/environments`)).environments; } catch { ENVS = []; }
+    if (gone()) return;
     renderEnv();
   };
   const DET = {}, DETK = {}, SENT = new Set(), MK = new Map(), TAB = {}, DRAFT = {}, REPLY = new Set();
@@ -264,6 +270,7 @@ async function pageProject(id, query) {
   };
 
   const draw = (force) => {
+    if (gone()) return;
     if (!force && document.activeElement && document.activeElement.matches && document.activeElement.matches(".pp-right textarea")) return;   // no pisar lo que se esta escribiendo
     const L = $("#left"), R = $("#right"), ls = L.scrollTop, rs = R.scrollTop;
     const raices = roots();
@@ -299,6 +306,7 @@ async function pageProject(id, query) {
     }
     try {
       const r = await S.get(`${base}/requests${sync ? "?sync=1" : ""}`);
+      if (gone()) return;
       REQS = r.requests;
       SRC_STATES = [...new Set(r.sources.flatMap((s) => s.states || []))];
       const err = r.sources.find((s) => s.error);
@@ -306,9 +314,9 @@ async function pageProject(id, query) {
       $("#note").style.color = err || !r.sources.length ? "var(--bad)" : "";
       await ensureDetails();
       draw(!!sync);
-    } catch (e) { $("#left").innerHTML = errorBox(e, "the workspace service"); }
+    } catch (e) { if (!gone()) $("#left").innerHTML = errorBox(e, "the workspace service"); }
     finally {
-      if (sync) {                                                          // la lectura automatica de fondo no apaga la animacion de una manual en curso
+      if (sync && !gone()) {                                                          // la lectura automatica de fondo no apaga la animacion de una manual en curso
         btn.disabled = false;
         btn.classList.remove("busy");
         $("#refresh-t").textContent = "Refresh";
@@ -376,23 +384,26 @@ async function pageProject(id, query) {
   };
   const pane = {
     activity: async () => {
+      if (gone()) return;
       const el = $("#act-main");
       const corriendo = pane.runs($("#act-runs"));
       if (!el.dataset.ready) el.innerHTML = loading;
       try {
         const evs = (await S.get(`${base}/events`)).events;
+        if (gone()) return;
         let last = "";
         el.innerHTML = evs.length ? `<div class="act">${evs.map((e) => { const day = dayLabel(e.t), head = day !== last ? `<div class="act-day">${esc(day)}</div>` : ""; last = day; return head + eventHtml(e); }).join("")}</div>`
           : empty("Nothing has happened yet", "New requests, questions, deliveries and runs of this project appear here.");
         el.dataset.ready = "1";
         clearTimeout(FAST);                                                     // mientras algo corre se mira cada 4 s en vez de cada 15: se ve cuando termina
-        if (evs.some((x) => x.kind === "run" && x.state === "Running") || await corriendo) FAST = setTimeout(() => { if (CURTAB === "activity") pane.activity(); }, 4000);
-      } catch (e) { el.innerHTML = errorBox(e, "the workspace service"); }
+        if (evs.some((x) => x.kind === "run" && x.state === "Running") || await corriendo) FAST = setTimeout(() => { if (!gone() && CURTAB === "activity") pane.activity(); }, 4000);
+      } catch (e) { if (!gone()) el.innerHTML = errorBox(e, "the workspace service"); }
     },
     memory: async (el) => {
       el.innerHTML = loading;
       try {
         const ms = (await S.get(`${base}/threads/universal`)).messages;
+        if (gone()) return;
         el.innerHTML = ms.length ? `<p class="muted small">What the agent remembers about this project: one line per request you validated.</p><div class="msgs">${ms.map(msgHtml).join("")}</div>` : empty("Nothing yet", "Each request you validate adds one line here for the agent to remember.");
       } catch (e) { el.innerHTML = errorBox(e, "the workspace service"); }
     },
@@ -400,6 +411,7 @@ async function pageProject(id, query) {
       if (!el.dataset.ready) el.innerHTML = loading;
       try {
         const runs = (await S.get("/projects/activity")).runs.filter((r) => r.projects.includes(id));
+        if (gone()) return false;
         el.innerHTML = runs.length ? runs.map((r) => `<div class="rn ${r.state === "Running" ? "live" : ""}" data-run="${esc(r.id)}" role="button" tabindex="0"><div class="rt"><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${r.state === "Running" ? '<span class="spin" aria-hidden="true"></span> ' : ""}${esc(r.state)}</span>
           <span class="muted small">${esc(fmtAgo(parseFecha(r.start)))}${r.usd ? " · " + fmtUsd(r.usd) : ""}</span></div><div class="rl small">${esc(String(r.last_event || "").replace(/^[a-z_]+:\s+/, ""))}</div></div>`).join("") : empty("No runs yet", "");
         el.dataset.ready = "1";
@@ -408,6 +420,7 @@ async function pageProject(id, query) {
     },
   };
   const setTab = (name) => {
+    if (gone()) return;
     view.querySelectorAll("#seg button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     CURTAB = name;
     $("#p-activity").hidden = name !== "activity"; $("#p-threads").hidden = name !== "threads"; $("#p-memory").hidden = name !== "memory";
@@ -485,6 +498,16 @@ async function pageProject(id, query) {
     };
   }
   view.addEventListener("change", async (ev) => {
+    if (ev.target.id === "autovalidate") {
+      const on = ev.target.checked;
+      try {
+        const out = await S.put("/projects/" + encodeURIComponent(id), bodyOf(p, { auto_validate: on }));
+        p = out.projects.find((x) => x.id === id) || { ...p, auto_validate: on };
+        toast(on ? "Auto-validate on: deliveries whose checks pass count as validated." : "Auto-validate off: you validate each delivery.");
+      } catch (e) { ev.target.checked = !on; toast(e.message, "bad"); }
+      renderEnv();
+      return;
+    }
     const cb = ev.target.closest("[data-branch]");
     if (!cb) return;
     const on = cb.checked, i = Number(cb.dataset.i), repo = p.repos.find((r) => r.alias === cb.dataset.branch);
@@ -501,7 +524,9 @@ async function pageProject(id, query) {
   $("#closed").onchange = async (ev) => { SHOW_CLOSED = ev.target.checked; await load(false); draw(true); };
   $("#refresh").onclick = () => { load(true); if (CURTAB === "activity") pane.activity(); };
   await loadEnvs();
+  if (gone()) return;
   await load(false);
+  if (gone()) return;
   const quiero = new URLSearchParams(query || "").get("thread");              // un enlace (p. ej. desde Recent activity) abre directo ese hilo
   const hilo = quiero && byId(quiero);
   if (hilo) {
@@ -510,10 +535,11 @@ async function pageProject(id, query) {
     SEL = hilo.id;
     setTab("threads");
     await ensureDetails();
+    if (gone()) return;
     draw(true);
     setTimeout(() => { const el = document.querySelector(".up"); if (el && el.scrollIntoView) el.scrollIntoView({ block: "start" }); }, 0);
   } else pane.activity();
-  schedule(() => { load(false); loadEnvs(); if (CURTAB === "activity") pane.activity(); });
+  schedule(() => { if (gone()) return; load(false); loadEnvs(); if (CURTAB === "activity") pane.activity(); });
 }
 
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.
