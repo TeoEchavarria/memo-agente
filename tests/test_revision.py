@@ -153,3 +153,176 @@ def test_si_un_repo_falla_tras_entregar_otro_hay_un_solo_reporte_y_el_reintento_
     final = api2.resultados[-1][1]
     assert final["estado"] == "hecha" and "u/fime/pull/1" in final["mensaje"] and "u/fime-backend/pull/2" in final["mensaje"]
     assert not list((mundo["cfg"].espacio_dir / "T9").glob("entregado-*.json"))                              # al terminar se limpian las marcas
+
+
+# ------------------------------------------------------------------ hilo abierto hasta validar y PR con toda la informacion
+class ApiConValidacion(ApiFalsa):
+    cierra_hilo_al_validar = True                                                 # como la fuente de Google: crea una tarea de validar
+
+
+def test_la_entrega_deja_el_hilo_abierto_y_validar_lo_cierra_con_un_resumen_en_el_general(mundo, monkeypatch):
+    from agente.hilos import Hilos
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")                          # XS: sin hilo por talla, pero la tarea queda ABIERTA
+    cuerpo = api.resultados[0][1]
+    assert cuerpo["estado"] == "hecha" and cuerpo["prs"] == ["https://github.com/u/fime/pull/1"] and "branch claude/t9" in cuerpo["hilo_resumen"]
+    h = Hilos(mundo["cfg"].hilos_dir)
+    abierto = {x["id"]: x for x in h.listar("fime")}
+    assert abierto["T9"]["cerrado"] is False and "universal" not in abierto      # el del feature abierto; el general sin tocar
+    textos = [m["texto"] for m in h.leer("fime", "T9")]
+    assert any(t.startswith("PR description:") and "## What changed" in t for t in textos) and any("Waiting for the user to validate" in t for t in textos)
+    assert any("files: cambio.txt" in t for t in textos)                          # lo tecnico, para el agente
+    # el usuario valida (Open -> CLOSE): se cierra el hilo y el general recibe UN resumen
+    ok = flujo.cerrar_validada(mundo["cfg"], {"id": "T9", "titulo": "[fime] #xs Cambiar categorias", "entrega": {"prs": cuerpo["prs"], "resumen": cuerpo["hilo_resumen"]}})
+    assert ok and {x["id"]: x["cerrado"] for x in h.listar("fime")}["T9"] is True
+    uni = h.leer("fime", "universal")
+    assert len(uni) == 1 and "pull/1" in uni[0]["texto"] and "files: cambio.txt" in uni[0]["texto"]
+    assert flujo.cerrar_validada(mundo["cfg"], {"id": "X", "titulo": "Sin proyecto", "entrega": {}}) is False
+
+
+def test_sin_fuente_de_validacion_el_hilo_se_cierra_al_entregar_como_siempre(mundo, monkeypatch):
+    from agente.hilos import Hilos
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    correr(mundo, tarea("[fime] #m Cambiar categorias"))                           # ApiFalsa no crea tarea de validar
+    h = Hilos(mundo["cfg"].hilos_dir)
+    assert {x["id"]: x["cerrado"] for x in h.listar("fime")}["T9"] is True and len(h.leer("fime", "universal")) == 1
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    ids_antes = {x["id"] for x in h.listar("fime")}
+    correr(mundo, tarea("[fime] #xs Otra cosa", i="T10") if False else {**tarea("[fime] #xs Otra cosa"), "id": "T10"})
+    assert {x["id"] for x in h.listar("fime")} == ids_antes                        # XS sin validacion: sigue sin hilo
+
+
+def test_una_pregunta_en_talla_s_abre_el_hilo_de_la_tarea(mundo, monkeypatch):
+    from agente.hilos import Hilos
+    agente_falso(monkeypatch, {"decision": "preguntar", "resumen": "dos lecturas", "preguntas": ["¿Quieres 'Otros' o 'Otro'?"]}, [])
+    correr(mundo, tarea("[fime] #s Cambiar categorias"))
+    h = Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")
+    assert [m["tipo"] for m in h] == ["mensaje", "plan", "pregunta"]                # abierta: memoria para el agente aunque sea talla S
+
+
+def test_la_descripcion_del_pr_lleva_toda_la_informacion(mundo, monkeypatch):
+    agente_falso(monkeypatch, {"decision": "preguntar", "resumen": "x", "preguntas": ["¿Que hago? (recomendado): usar Otros"]}, [])
+    correr(mundo, tarea("[fime][backend] #s Cambiar categorias"))
+    (cuerpo,) = mundo["bodies"]
+    for seccion in ("## What changed", "## Decisions taken by default", "recomendado", "## Files changed", "`cambio.txt`", "## Automatic checks", "## Request",
+                    "Cambiar categorias", "`u/fime-backend`", "status : Open"):
+        assert seccion in cuerpo, seccion
+
+
+# ------------------------------------------------------------------ titulares, ficha y el resto de la pantalla
+def test_titulares_una_frase_por_mensaje_sin_perder_el_texto(tmp_path):
+    from agente.hilos import Hilos, frase
+    h = Hilos(tmp_path)
+    larga = "¿Dónde está el código de la app Fime (reloj)? 1) Ruta en este equipo 2) URL del repo (GitHub/GitLab) 3) Está en el otro equipo. " * 6
+    h.anadir("fime", "T1", "usuario", '[fime] [fime] #xs En la app del reloj, las categorias de "Mercado,Transporte" cambialo por "Otros,Personal".')
+    h.anadir("fime", "T1", "agente", larga, "pregunta")
+    h.anadir("fime", "T1", "usuario", "Ya sabes el repo: es TeoEchavarria/fime. Haz la opcion 2.", "respuesta")
+    h.anadir("fime", "T1", "entrega", "[fime] https://github.com/u/fime/pull/3 | branch claude/x | files: a.kt, b.kt | checks: ok", "hito")
+    h.anadir("fime", "T1", "sistema", "Waiting for the user to validate. Internal notes...", "hito")
+    h.anadir("fime", "T1", "valorador", "x", "plan", resumen="Plan escrito por el agente")
+    m = h.leer("fime", "T1")
+    assert [x["resumen"] for x in m] == ["Request · En la app del reloj, las categorias de \"Mercado,Transporte\" cambialo…", "Question · ¿Dónde está el código de la app Fime (reloj)?",
+                                         "Your reply · Ya sabes el repo: es TeoEchavarria/fime", "Delivery · PR #3 · 2 files", "Waiting for your validation", "Plan escrito por el agente"]
+    assert m[1]["texto"].startswith("¿Dónde está el código") and len(m[1]["texto"]) > 400                   # el titular reduce lo visible, no el contenido
+    assert frase("## Titulo\n\nUna frase corta. Otra frase.") == "Una frase corta" and len(frase("palabra " * 50, 40)) <= 41
+    assert frase("") == "" and frase("```codigo```") == ""
+
+
+def test_la_ficha_no_se_mezcla_con_los_mensajes_ni_con_el_contexto_del_agente(tmp_path):
+    from agente.hilos import Hilos
+    h = Hilos(tmp_path)
+    h.anadir("fime", "T1", "usuario", "pide algo")
+    h.poner_ficha("fime", "T1", {"v": 1, "tema": "Uno", "resumen": "primera"})
+    h.poner_ficha("fime", "T1", {"v": 1, "tema": "Dos", "resumen": "segunda", "avisos": ["a"]})
+    assert [m["tipo"] for m in h.leer("fime", "T1")] == ["mensaje"]                                        # leer() no la trae
+    assert h.ficha("fime", "T1")["tema"] == "Dos" and h.ficha("fime", "nada") is None                       # manda la ultima
+    assert "Dos" not in h.contexto("fime", "T1") and "segunda" not in h.contexto("fime", "T1")              # el agente no la ve
+    assert h.listar("fime")[0]["tema"] == "Dos" and h.listar("fime")[0]["mensajes"] == 1
+
+
+def test_los_mensajes_largos_no_se_cortan_a_media_frase_y_las_fechas_llevan_zona(tmp_path):
+    from agente.hilos import MAX_TEXTO, Hilos
+    h = Hilos(tmp_path)
+    m = h.anadir("fime", "T1", "agente", "palabra " * 700)
+    assert MAX_TEXTO == 6000 and len(m["texto"]) == 5600 and m["t"].endswith("+00:00")
+
+
+def test_cerrar_deja_un_titular_en_el_hilo_general(tmp_path):
+    from agente.hilos import UNIVERSAL, Hilos
+    h = Hilos(tmp_path)
+    h.cerrar("fime", "T1", "Largo resumen interno con detalles. Otra cosa.", {"pr": "http://pr/1"}, titular="Migra las categorias")
+    uni = h.leer("fime", UNIVERSAL)
+    assert uni[0]["resumen"] == "Migra las categorias" and "Largo resumen" in uni[0]["texto"] and "[pr: http://pr/1]" in uni[0]["texto"]
+    assert h.leer("fime", "T1")[-1]["resumen"] == "Closed · Migra las categorias"
+
+
+def test_la_ficha_del_flujo_trae_lo_estructurado_y_la_descripcion_del_pr_es_corta(mundo, monkeypatch):
+    from agente.hilos import Hilos
+
+    def a(cfg, pol, prompt, *, esquema, sistema, cwd, usd_max, timeout, env=None, mcp=None, herramientas=True, modo="preparar", skills_texto=""):
+        (cwd / "cambio.txt").write_text("x")
+        return Salida(datos={"estado": "hecha", "mensaje": "Listo.", "avance": True, "tema": "Categorias del reloj", "resumen": "Renombra dos bolsillos",
+                             "cambios": ["Migracion 12 a 13", "Marca Otros y Personal"], "avisos": ["No compile la migracion"], "supuestos": ["Renombrar es lo mas directo"],
+                             "verificar": "Instala encima y revisa el reloj"}, usd=0.1)
+
+    monkeypatch.setattr(flujo, "agente", a)
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")
+    ficha = Hilos(mundo["cfg"].hilos_dir).ficha("fime", "T9")
+    assert ficha["tema"] == "Categorias del reloj" and ficha["resumen"] == "Renombra dos bolsillos" and ficha["avisos"] == ["No compile la migracion"]
+    assert ficha["archivos"] == ["cambio.txt"] and {c["nombre"] for c in ficha["checks"]} >= {"changes", "secrets scan"} and all(c["ok"] for c in ficha["checks"])
+    assert ficha["prs"][0]["url"].endswith("/pull/1") and ficha["estado"] == "validacion"
+    cuerpo = mundo["bodies"][0]
+    for seccion in ("## Summary\nRenombra dos bolsillos", "- Migracion 12 a 13", "## Heads-up\n- ⚠ No compile la migracion", "## How to check", "- ✓ changes", "## Files changed"):
+        assert seccion in cuerpo, seccion
+    assert api.resultados[0][1]["hilo_titular"] == "Renombra dos bolsillos"
+    primero = Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")[0]
+    assert primero["resumen"] == "Request · Categorias del reloj"                                          # el titular de la peticion usa el tema del agente
+
+
+def test_cerrar_huerfanos_marca_como_fallidos_los_runs_que_quedaron_en_running(tmp_path):
+    cfg = Config(memo_url="", workdir=tmp_path / "w", ajustes_dir=tmp_path / "a")
+    cfg.workdir.mkdir()
+    (cfg.workdir / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "viejo", "inicio": "2026-12-11T15:00:00+00:00", "fin": None, "estado": "Running", "tareas": [
+            {"key": "a", "estado": "Succeeded"}, {"key": "b", "estado": "Running"}, {"key": "c", "estado": "Pending"}]},
+        {"id": "ok", "inicio": "2026-12-11T14:00:00+00:00", "fin": "2026-12-11T14:01:00+00:00", "estado": "Succeeded", "tareas": []}]}}}))
+    e = runner.Estado(cfg)
+    assert e.cerrar_huerfanos() == 1 and e.cerrar_huerfanos() == 0
+    viejo, ok = e.datos["jobs"]["memo_agent"]["runs"]
+    assert viejo["estado"] == "Failed" and viejo["fin"] and "Interrupted" in viejo["error"] and ok["estado"] == "Succeeded"
+    assert [f["estado"] for f in viejo["tareas"]] == ["Succeeded", "Failed", "Skipped"]
+    assert json.loads((cfg.workdir / "jobs-estado.json").read_text())["jobs"]["memo_agent"]["runs"][0]["estado"] == "Failed"      # y queda guardado
+
+
+def test_una_respuesta_desde_la_pantalla_despierta_al_agente_sin_esperar_la_vuelta(tmp_path, monkeypatch):
+    from agente import declaracion, programador
+    from test_runner import Api, montar
+    llamadas = []
+    monkeypatch.setattr(runner, "correr_job", lambda ctx, j, d, *a, **k: llamadas.append((j.clave, d)) or {"id": "1", "estado": "Succeeded", "usd": 0, "tokens": 0, "reintentar": False})
+    cfg, por, ctx = montar(tmp_path, """resources:
+  jobs:
+    memo_agent:
+      name: memo-agent
+      tasks: [{task_key: a, notebook_task: {notebook_path: ./p/a.md}}]
+""", {"p/a.md": "x"})
+    pasos = {"n": 0}
+
+    def dormir(s):
+        pasos["n"] += 1
+        if pasos["n"] == 3:
+            declaracion.pedir_corrida(cfg.ajustes_dir, "memo_agent")                 # llega la respuesta de la pantalla
+    programador.bucle_jobs(cfg, Api(), POL, dormir=dormir, vueltas=2, parar=lambda: pasos["n"] > 6)
+    assert llamadas == [("memo_agent", "manual")]
+    assert pasos["n"] <= 7                                                              # con poll_segundos=180 serian 36 pasos de 5 s por vuelta
+
+
+def test_el_login_de_los_runs_huerfanos_no_toca_los_vivos_si_no_es_el_bucle_permanente(tmp_path):
+    from agente import programador
+    from test_runner import Api, montar
+    cfg, por, ctx = montar(tmp_path, "resources:\n  jobs:\n    j:\n      name: j\n      tasks: [{task_key: a, notebook_task: {notebook_path: ./p/a.md}}]\n", {"p/a.md": "x"})
+    (cfg.workdir).mkdir(exist_ok=True)
+    (cfg.workdir / "jobs-estado.json").write_text(json.dumps({"jobs": {"j": {"runs": [{"id": "r", "inicio": "2026-12-11T15:00:00+00:00", "fin": None, "estado": "Running", "tareas": []}]}}}))
+    programador.bucle_jobs(cfg, Api(), POL, dormir=lambda s: None, vueltas=1)         # sin `parar` (pruebas / CLI): no se cierra nada
+    assert json.loads((cfg.workdir / "jobs-estado.json").read_text())["jobs"]["j"]["runs"][0]["estado"] == "Running"

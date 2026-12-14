@@ -38,6 +38,10 @@ class Fuente:
         """{connected: bool, error: str|None}: lo que muestra la tarjeta de la conexion."""
         return {"connected": True, "error": None}
 
+    def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
+        """Responde desde la interfaz: accion = answer | approve | reject | validate | changes. Escribe donde el agente ya sabe leer."""
+        raise ValueError("This source cannot be answered from here.")
+
     # --- presupuesto, horarios y "ejecutar ahora": compartidos por todas las fuentes directas
     def config(self) -> dict:
         return self.local.config()

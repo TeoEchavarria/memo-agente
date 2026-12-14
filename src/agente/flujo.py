@@ -15,7 +15,7 @@ import re
 from . import declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
 from .ejecutor import Salida, ejecutar
 from .esquemas import ESQUEMA_PLAN, ESQUEMA_RESULTADO
-from .hilos import Hilos
+from .hilos import Hilos, frase, limpiar_titulo
 
 log = logging.getLogger("agente.flujo")
 ORDEN = proyectos.ORDEN
@@ -74,6 +74,7 @@ def prompt_plan(t: dict, sol, contexto: str, ya_pregunto: int, sondeo: str = "")
             "- For `paralelo` give `subtareas` (id, objetivo, archivos, repo): the files or folders each part will touch and the repository alias; "
             "parts that touch the same file will be run in order, so declare honestly.\n"
             + ("- `repos`: the aliases of the repositories this change touches (the project has several).\n" if len(p.repos) > 1 else "")
+            + "- `tema`: the request's topic in at most 50 characters. `resumen`: at most two sentences.\n"
             + "- riesgo and talla_sugerida: suggest a bigger size only if the change is riskier than the current one suggests.\n"
             + ("- You already asked questions in this thread: do NOT ask again unless something critical is still missing.\n" if ya_pregunto else "")
             + f"\nPROJECT: {p.id}. Repositories: {repos_txt}. Current size: {sol.talla.upper()}.\n"
@@ -91,6 +92,9 @@ def prompt_agente(t: dict, sol, plan: dict | None, contexto: str, nota_mem: str,
          "Never touch secrets, .env files or CI workflows. Reply in the language of the request.\n"
          + ("This task is APPROVED: carry out exactly the `accion_propuesta` of the request.\n" if sol_estado(t) == "aprobada" else "")
          + ("This task was REJECTED: do not carry out the action; read the note and propose something else or close it.\n" if sol_estado(t) == "rechazada" else "")
+         + "REPLY BRIEFLY and fill the structured fields: `tema` (the request's topic in at most 50 characters, e.g. 'Categorias del reloj'), `resumen` (ONE sentence for a person: what changed), "
+         "`cambios` (at most 4 short bullets), `avisos` (what the person must know because you could not verify it, e.g. 'not compiled or tested'), `supuestos` (choices you made on your own) "
+         "and `verificar` (one line on how to check it). Keep `mensaje` under 600 characters: the detail lives in the pull request.\n"
          + "PREFER FINISHING. The result is a draft pull request, which is reversible: make the best choice, finish, and state your assumptions in your reply. "
          "Use `espera_usuario` only if you cannot make any progress at all, and `necesita_ok` only for an action that leaves the machine.\n"
          + _otros_repos(sol, v)
@@ -109,6 +113,85 @@ def prompt_agente(t: dict, sol, plan: dict | None, contexto: str, nota_mem: str,
     if feedback:
         s += f"\nYOUR PREVIOUS ATTEMPT FAILED THE AUTOMATIC CHECKS. Fix exactly this by editing the files:\n{feedback}\n"
     return s
+
+
+def _viñetas(items: list, marca: str = "-") -> str:
+    return "\n".join(f"{marca} {x}" for x in items if str(x).strip())
+
+
+def _cuerpo_pr(sol, v, mensaje: str, archivos: list, checks: str, supuestos: list | None, rama: str, datos: dict | None = None,
+               comprobaciones: list | None = None) -> str:
+    """La descripcion del PR lleva TODA la informacion (la tarea de validar solo trae el enlace), en secciones cortas: resumen, que cambio, avisos,
+    decisiones, como verificarlo, archivos y comprobaciones."""
+    d = datos or {}
+    cambios = [c for c in d.get("cambios") or [] if str(c).strip()]
+    partes = []
+    if d.get("resumen"):
+        partes.append(f"## Summary\n{d['resumen'].strip()}")
+    partes.append("## What changed\n" + (_viñetas(cambios) if cambios else mensaje.strip()))
+    if d.get("avisos"):
+        partes.append("## Heads-up\n" + _viñetas(d["avisos"], "- ⚠"))
+    decisiones = list(d.get("supuestos") or []) + [q for q in (supuestos or []) if q not in (d.get("supuestos") or [])]
+    if decisiones:
+        partes.append("## Decisions taken by default\nApplied instead of asking:\n" + _viñetas(decisiones))
+    if d.get("verificar"):
+        partes.append(f"## How to check\n{d['verificar'].strip()}")
+    lista = "\n".join(f"- `{a}`" for a in archivos[:40]) + (f"\n- ... and {len(archivos) - 40} more" if len(archivos) > 40 else "")
+    partes.append(f"## Files changed\n{lista or '- (none)'}")
+    partes.append("## Automatic checks\n" + (_viñetas([f"{'✓' if c.get('ok') else '✗'} {c.get('nombre')}" + (f": {c['detalle']}" if c.get("detalle") and not c.get("ok") else "")
+                                                    for c in comprobaciones], "-") if comprobaciones else checks))
+    partes.append(f"## Request\n> {sol.titulo}\n\nRepository `{v.repo}` (alias `{v.alias}`), branch `{rama}`.")
+    partes.append("Opened as a draft by memo-agente. Nothing is merged or deployed without your review. To confirm it, change `status : Open` to `CLOSE` in the validation task.")
+    return "\n\n".join(partes)
+
+
+def _ficha(sol, entregados: list, supuestos: list | None, plan: dict | None, estado: str) -> dict:
+    """Resumen ESTRUCTURADO de la solicitud para la pantalla (la prosa queda como detalle). Lo que el agente no llene se completa con lo determinista."""
+    multi = len(entregados) > 1
+    datos = [e.get("datos") or {} for e in entregados]
+    tema = next((d["tema"] for d in datos if d.get("tema")), "") or (plan or {}).get("tema") or frase(limpiar_titulo(sol.titulo), 50)
+    resumen = (next((d["resumen"] for d in datos if d.get("resumen")), "") or frase(entregados[0]["mensaje"], 120)) if entregados else ""
+    unir = lambda k: [x for d in datos for x in (d.get(k) or [])]  # noqa: E731
+    pref = lambda e, x: f"{e['alias']}/{x}" if multi else x  # noqa: E731
+    checks = [{"nombre": (f"{e['alias']}: " if multi else "") + c["nombre"], "ok": bool(c["ok"]), "detalle": c.get("detalle", "")[:200]}
+              for e in entregados for c in e.get("comprobaciones") or []]
+    return {"v": 1, "estado": estado, "tema": tema, "resumen": resumen, "cambios": unir("cambios")[:6], "avisos": unir("avisos")[:4],
+            "supuestos": (unir("supuestos") + [q for q in (supuestos or []) if q not in unir("supuestos")])[:6],
+            "verificar": next((d["verificar"] for d in datos if d.get("verificar")), ""),
+            "archivos": [pref(e, a) for e in entregados for a in e.get("archivos", [])][:60], "checks": checks,
+            "prs": [{"alias": e["alias"], "url": e["pr"], "rama": e["rama"]} for e in entregados if e["pr"]]}
+
+
+def _resumen_interno(sol, entregados: list, supuestos: list | None, sondeos: dict, plan: dict | None) -> str:
+    """Notas para el AGENTE (no para leerlas): donde se toco, que se asumio y que no se pudo verificar."""
+    partes = [f"Request: {sol.titulo[:200]}"]
+    if plan and plan.get("resumen"):
+        partes.append(f"Plan: {plan['resumen'][:300]}")
+    for e in entregados:
+        partes.append(f"[{e['alias']}] {e['pr'] or '(no PR)'} (branch {e['rama']}) files: {', '.join(e.get('archivos', [])[:12])}")
+        d = e.get("datos") or {}
+        partes.append(f"[{e['alias']}] outcome: {(d.get('resumen') or e['mensaje'])[:300]}")
+        if d.get("cambios"):
+            partes.append(f"[{e['alias']}] changes: " + " | ".join(str(c)[:140] for c in d["cambios"][:5]))
+        if d.get("avisos"):
+            partes.append(f"[{e['alias']}] caveats: " + " | ".join(str(c)[:160] for c in d["avisos"][:4]))
+    if supuestos:
+        partes.append("Assumed by default: " + " | ".join(q[:200] for q in supuestos))
+    rel = [c for x in sondeos.values() for c in x.get("candidatos", [])][:10]
+    if rel:
+        partes.append("Related files found by the survey: " + ", ".join(rel))
+    return "\n".join(partes)[:1800]
+
+
+def cerrar_validada(cfg, t: dict) -> bool:
+    """El usuario valido la entrega: se cierra el hilo de la solicitud (queda entero) y se agrega UN resumen al hilo general del proyecto."""
+    sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+    if sol.proyecto is None:
+        return False
+    e = t.get("entrega") or {}
+    hilos, tid = Hilos(cfg.hilos_dir), str(t["id"])
+    hilos.anadir(sol.proyecto.id, tid, "usuario", "Validated by the user.", "respuesta")
+    return hilos.cerrar(sol.proyecto.id, tid, e.get("resumen") or t.get("resumen", ""), {"pr": ", ".join(e.get("prs") or [])}, titular=e.get("titular", ""))
 
 
 class _Fin(Exception):
@@ -150,9 +233,10 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     def restante() -> float:
         return max(0.05, usd_max - out["usd"])
 
-    def responder(estado: str, mensaje: str, avance: bool) -> dict:
+    def responder(estado: str, mensaje: str, avance: bool, prs: list | None = None, hilo_resumen: str = "", hilo_titular: str = "") -> dict:
         try:
-            api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id})
+            api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id,
+                                    **({"prs": prs, "hilo_resumen": hilo_resumen[:1800], "hilo_titular": hilo_titular[:140]} if prs else {})})
         except Exception as e:  # noqa: BLE001
             out["error"] = f"no pude reportar el resultado: {e}"
         return out
@@ -166,7 +250,16 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
         return responder("espera_usuario", f"{sol.error}. Which repository do you mean?", False)
 
     def con_hilo() -> bool:
-        return ORDEN.index(talla_k) >= ORDEN.index("m")
+        return ORDEN.index(talla_k) >= ORDEN.index("m") or bool(hilos.leer(p.id, tid, 1))      # o la tarea ya quedo abierta y tiene hilo
+
+    def abrir_hilo(extra: list | None = None, tema: str = "") -> None:
+        """Una tarea que queda ABIERTA (pregunta o validacion pendiente) abre su hilo, sea cual sea la talla: es memoria de trabajo para el agente."""
+        if not hilos.leer(p.id, tid, 1):
+            hilos.anadir(p.id, tid, "usuario", t["titulo"] + ("\n" + t["notas"] if t.get("notas") else ""), "mensaje",
+                         resumen=f"Request · {tema}" if tema else "")
+        hilos.espejar(p.id, tid, t.get("hilo", []))
+        for de, texto, tipo in extra or []:
+            hilos.anadir(p.id, tid, de, texto, tipo)
 
     if con_hilo():
         if not hilos.leer(p.id, tid):
@@ -236,8 +329,12 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
                     eventos.emitir("valoracion", f"Proceeding with the recommended default for {len(con_defecto)} question(s) instead of asking", **ev)
                 if plan["decision"] == "preguntar" and preguntas and ya < 2:
                     texto = plan["resumen"] + "\n\n" + "\n".join(f"- {q}" for q in preguntas)
-                    if con_hilo():
-                        hilos.anadir(p.id, tid, "valorador", texto, "pregunta")
+                    nuevo_hilo = not con_hilo()
+                    abrir_hilo([("valorador", plan["resumen"], "plan"), ("valorador", texto, "pregunta")] if nuevo_hilo else [("valorador", texto, "pregunta")],
+                               tema=plan.get("tema", ""))
+                    hilos.poner_ficha(p.id, tid, {"v": 1, "estado": "pregunta", "tema": plan.get("tema") or frase(limpiar_titulo(sol.titulo), 50),
+                                                  "resumen": frase(preguntas[0], 120), "pregunta": preguntas[0][:300], "supuestos": [], "avisos": [], "cambios": [],
+                                                  "archivos": [], "checks": [], "prs": []})
                     eventos.emitir("pregunta", f"{len(preguntas)} question(s) for you", **ev)
                     return responder("espera_usuario", texto, False)
                 if plan["decision"] == "preguntar":
@@ -262,7 +359,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
                                                  restante, responder, fallo, nota_mem, mcp, sondeos.get(v.alias, {}).get("texto", ""), out, ev, supuestos))
                 e = entregados[-1]
                 marcas.mkdir(parents=True, exist_ok=True)
-                previa.write_text(json.dumps({k: e[k] for k in ("alias", "rama", "pr", "mensaje", "checks", "cuerpo")}), encoding="utf-8")
+                previa.write_text(json.dumps({k: e[k] for k in ("alias", "rama", "pr", "mensaje", "checks", "cuerpo", "archivos", "datos", "comprobaciones")}), encoding="utf-8")
             except _Fin as f:
                 if entregados and f.out.get("error"):            # fallo sin reporte previo: UN solo mensaje (no cuenta como fallo) que dice lo ya entregado
                     ya_pr = "\n".join(f"- {e['alias']}: {e['pr'] or e['rama']}" for e in entregados)
@@ -275,6 +372,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     # 5. enlazar los PR entre si, cerrar el hilo (squash al universal) y, si el proyecto tiene memoria, que el agente de memoria la guarde
     mensaje_agente = entregados[0]["mensaje"] if len(entregados) == 1 else "\n".join(f"[{e['alias']}] {e['mensaje']}" for e in entregados)
     prs = [e for e in entregados if e["pr"]]
+    prs_urls = [e["pr"] for e in prs]
     if len(prs) > 1:
         lista = "\n".join(f"- {e['alias']}: {e['pr']}" for e in prs)
         for e in prs:
@@ -285,8 +383,20 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     resumen = f"{sol.titulo[:100]}: {mensaje_agente[:300]}"
     enlaces = {"pr": entregados[0]["pr"], "branch": entregados[0]["rama"]} if len(entregados) == 1 else \
         {f"pr {e['alias']}": e["pr"] or e["rama"] for e in entregados}
-    if con_hilo():
-        hilos.cerrar(p.id, tid, resumen, enlaces)
+    valida = bool(prs_urls) and bool(getattr(api, "cierra_hilo_al_validar", False))      # la fuente crea una tarea de validar: el hilo sigue abierto hasta que confirmes
+    interno = _resumen_interno(sol, entregados, supuestos, sondeos, plan)
+    ficha = _ficha(sol, entregados, supuestos, plan, "validacion" if valida else "hecha")
+    if valida:
+        abrir_hilo(tema=ficha["tema"])
+        for e in entregados:
+            hilos.anadir(p.id, tid, "entrega", f"[{e['alias']}] {e['pr'] or e['rama']} | branch {e['rama']} | files: {', '.join(e.get('archivos', [])[:15]) or '-'} | checks: {e['checks'][:300]}", "hito")
+            hilos.anadir(p.id, tid, "entrega", "PR description:\n" + e["cuerpo"], "hito")
+        hilos.anadir(p.id, tid, "sistema", "Waiting for the user to validate. Internal notes for the next run:\n" + interno, "hito")
+        hilos.poner_ficha(p.id, tid, ficha)
+    elif con_hilo():
+        hilos.anadir(p.id, tid, "entrega", interno, "hito")
+        hilos.poner_ficha(p.id, tid, ficha)
+        hilos.cerrar(p.id, tid, resumen, enlaces, titular=ficha["resumen"] or ficha["tema"])
     if p.memoria and engram.disponible():
         wmcp = engram.mcp_proyecto(cfg.engram_dir, p.id, cfg.espacio_dir / tid / "engram-escritura.json", escritura=True)
         if wmcp:
@@ -304,7 +414,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     eventos.emitir("resultado", f"hecha: {mensaje_agente[:200]}", **ev)
     for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
         m.unlink(missing_ok=True)
-    return responder("hecha", final, True)
+    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"])
 
 
 def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla, talla_k, tallas, con_hilo, gasto, restante, responder, fallo,
@@ -326,7 +436,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     sub = [s for s in (plan or {}).get("subtareas") or [] if (p.repo_por(s.get("repo") or "") or p.repos[0]).alias == v.alias] if plan else []
     plan_r = {**plan, "subtareas": sub} if plan else None
     usar_paralelo = bool(plan_r and plan_r["decision"] == "paralelo" and len(sub) > 1 and min(talla.agentes, p.max_agentes) > 1)
-    mensaje_agente = ""
+    mensaje_agente, datos_agente = "", {}
     if usar_paralelo:
         r = paralelo.ejecutar(cfg=cfg, pol=pol, sistema=sistema, t=t, p=v, plan=plan_r, integracion=wt, rama=rama, agente=agente, hilos=hilos,
                               base_prompt=prompt_agente(t, solr, plan_r, "", "", sondeo=sondeo, vista=v, supuestos=supuestos), usd_max=restante(), segundos=talla.segundos,
@@ -350,7 +460,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
                 hilos.anadir(p.id, tid, "agente-1", s.datos["mensaje"], "pregunta" if s.datos["estado"] == "espera_usuario" else "mensaje")
             eventos.emitir("resultado", f"{s.datos['estado']}: {s.datos['mensaje'][:200]}", **ev)
             raise _Fin(responder(s.datos["estado"], s.datos["mensaje"], bool(s.datos.get("avance"))))
-        mensaje_agente = s.datos["mensaje"]
+        mensaje_agente, datos_agente = s.datos["mensaje"], s.datos
 
     # validar (determinista); si falla, se sube la talla y se reintenta una vez con el motivo
     for intento in (0, 1):
@@ -377,10 +487,11 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
         gasto(s)
         if not s.datos:
             raise fallo(s.error or "sin resultado")
+        mensaje_agente, datos_agente = s.datos["mensaje"], s.datos            # lo que el agente dice tras corregir es lo que vale
 
     # entregar: PR en borrador
-    cuerpo = (f"Automated change for the request:\n\n> {sol.titulo}\n\n{mensaje_agente}\n\n**Automatic checks:** {res.resumen()}\n\n"
-              "Opened as a draft by memo-agente. Nothing is merged or deployed without your review.")
+    archivos = repos.archivos_cambiados(wt, v)
+    cuerpo = _cuerpo_pr(sol, v, mensaje_agente, archivos, res.resumen(), supuestos, rama, datos_agente, res.comprobaciones)
     try:
         ent = entrega.entregar(wt, v, rama, sol.titulo, cuerpo, tk)
     except repos.ErrorGit as e:
@@ -390,4 +501,5 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
         eventos.emitir("pr", f"Draft pull request opened: {ent['pr']}", recurso=ent["pr"], **ev)
     else:
         eventos.emitir("rama", f"Committed on {rama}; no GitHub token, nothing was pushed", recurso=rama, **ev)
-    return {"alias": v.alias, "vista": v, "rama": rama, "pr": ent["pr"], "mensaje": mensaje_agente, "checks": res.resumen(), "cuerpo": cuerpo}
+    return {"alias": v.alias, "vista": v, "rama": rama, "pr": ent["pr"], "mensaje": mensaje_agente, "checks": res.resumen(), "cuerpo": cuerpo,
+            "archivos": archivos, "datos": datos_agente, "comprobaciones": res.comprobaciones}
