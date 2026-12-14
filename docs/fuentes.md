@@ -59,3 +59,4 @@ Cada mensaje del hilo tiene un titular de una frase (`resumen`) y, al abrirlo, e
 - `GET /api/settings/projects/<id>/requests[?sync=1]` lista las solicitudes; `GET …/requests/<tid>` trae la ficha (qué cambió, avisos, supuestos, archivos, comprobaciones) y la conversación.
 - `POST …/requests/<tid>/reply` con `{action: answer|approve|reject|validate|changes, text}` escribe la respuesta en la fuente (Google Tasks, tablero o Memo) y pide una corrida al agente, que la atiende en segundos. Requiere la cabecera `X-Requested-With: memo-agente` y no funciona en modo solo lectura.
 - La ficha (`tipo: ficha` en el hilo) es para la pantalla: no entra en el contexto del agente.
+- Al entrar a un proyecto se abre la pestaña **Activity**: `GET /api/settings/projects/<id>/events` junta lo último que pasó (petición, pregunta, respuesta, entrega, espera de validación, cierre y runs), más reciente primero; pulsar un evento salta a su ticket.

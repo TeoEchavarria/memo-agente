@@ -461,3 +461,28 @@ def test_el_enlace_externo_del_ticket_y_su_etiqueta_corta(srv, monkeypatch):
     c, d = srv()
     _montar_solicitudes(c, d, monkeypatch)
     assert all({"url", "key"} <= set(x) for x in c.get("/projects/fime/requests").json()["requests"])      # la pantalla oculta el enlace si va vacio
+
+
+def test_las_ultimas_modificaciones_del_proyecto_salen_ordenadas_y_sin_ruido(srv, monkeypatch):
+    from agente.hilos import Hilos
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    work = d / "work"
+    h = Hilos(work / "hilos")
+    h.anadir("fime", "g-A1", "sistema", "Waiting for the user to validate. notas internas", "hito")
+    h.anadir("fime", "g-A1", "agente", "Hice el cambio", "mensaje")                                        # no es un evento: lo cubre la entrega
+    h.anadir("fime", "g-C3", "usuario", "[fime] #s Una pregunta", "mensaje")
+    h.anadir("fime", "g-C3", "agente", "¿Cual archivo?", "pregunta")
+    h.anadir("fime", "universal", "g-B2", "cierre viejo", "cierre")                                         # el hilo general no es una solicitud
+    (work / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "r1", "inicio": "2999-01-01T00:00:00+00:00", "estado": "Succeeded", "usd": 0.4, "recursos": {"proyectos": ["fime"]}, "eventos": [{"texto": "Delivered"}]},
+        {"id": "r2", "inicio": "2999-01-02T00:00:00+00:00", "estado": "Succeeded", "recursos": {"proyectos": ["otro"]}}]}}}))
+    ev = c.get("/projects/fime/events").json()["events"]
+    assert [e["kind"] for e in ev][0] == "run" and ev[0]["state"] == "Succeeded" and ev[0]["text"] == "Delivered"      # lo mas reciente primero; el run de otro proyecto no
+    assert all(ev[i]["t"] >= ev[i + 1]["t"] for i in range(len(ev) - 1))
+    por = {(e["ticket"], e["kind"]) for e in ev}
+    assert {("g-A1", "request"), ("g-A1", "delivery"), ("g-A1", "waiting"), ("g-C3", "request"), ("g-C3", "question")} <= por
+    assert not any(e["ticket"] == "universal" or e["kind"] in ("notice", "plan") for e in ev) and len(ev) == 6
+    entrega = next(e for e in ev if e["kind"] == "delivery")
+    assert entrega["title"] == "Categorias del reloj" and entrega["prs"][0]["number"] == 3 and entrega["text"].startswith("Delivery")
+    assert c.get("/projects/nada/events").json() == {"events": []}

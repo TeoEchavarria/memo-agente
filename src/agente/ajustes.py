@@ -211,6 +211,55 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
     return {"requests": out, "sources": act["sources"], "last_trigger": act["last_trigger"]}
 
 
+def eventos_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, tope: int = 60) -> dict:
+    """Linea de tiempo del proyecto: lo ultimo que paso en sus solicitudes (peticion, pregunta, respuesta, entrega, espera de validacion, cierre) y
+    sus runs. Se deriva de los hilos y del estado de los runs que ya se guardan; no escribe nada. Lo mas reciente primero."""
+    from .hilos import UNIVERSAL, Hilos, limpiar_titulo
+    work = Path(env.get("WORKDIR", "/work"))
+    hilos = Hilos(work / "hilos")
+    out = []
+    for h in hilos.listar(proyecto):
+        if h["id"] == UNIVERSAL:
+            continue
+        ficha = hilos.ficha(proyecto, h["id"]) or {}
+        ms = hilos.leer(proyecto, h["id"])
+        titulo = ficha.get("tema") or h.get("tema") or limpiar_titulo(next((m["texto"] for m in ms), "")) or h["id"]
+        prs = _prs([], ficha)
+        primero = True
+        for m in ms:
+            de, tipo, texto = m.get("de", ""), m.get("tipo", ""), str(m.get("texto", ""))
+            kind = None
+            if primero and de == "usuario":
+                kind = "request"
+            elif tipo == "pregunta":
+                kind = "question"
+            elif de == "usuario" and tipo == "respuesta":
+                kind = "reply"
+            elif de == "entrega" and not texto.startswith("PR description"):
+                kind = "delivery"
+            elif de == "sistema" and texto.startswith("Waiting for the user to validate"):
+                kind = "waiting"
+            elif tipo == "cierre":
+                kind = "closed"
+            primero = False
+            if kind:
+                ev = {"t": m["t"], "kind": kind, "ticket": h["id"], "title": titulo[:80], "text": m["resumen"]}
+                if kind == "delivery":
+                    ev["prs"] = [p for p in prs] or _prs(re.findall(r"https?://\S+/pull/\d+", texto), {})
+                out.append(ev)
+    try:
+        runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
+    except (OSError, ValueError):
+        runs = []
+    for r in runs[:20]:
+        if proyecto in ((r.get("recursos") or {}).get("proyectos") or []):
+            out.append({"t": r.get("inicio") or "", "kind": "run", "ticket": None, "title": "Agent run", "state": r.get("estado"), "run": r.get("id"),
+                        "text": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160] or str(r.get("estado") or ""), "usd": r.get("usd", 0)})
+    out = [e for e in out if _ts(e["t"])]
+    out.sort(key=lambda e: -_ts(e["t"]))
+    return {"events": out[:tope]}
+
+
 def _ts(iso) -> float:
     """Marca de tiempo para ordenar (acepta `Z`, `+00:00` o sin zona); 0 si no se entiende."""
     from datetime import datetime, timezone
@@ -649,6 +698,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, solicitud_detalle(d, env, semillas, m.group(1), m.group(2))
                 if metodo == "POST" and m.group(3):
                     return 200, responder_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/events", ruta)
+            if m and metodo == "GET":
+                return 200, eventos_proyecto(d, env, semillas, m.group(1))
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/threads(?:/([A-Za-z0-9_-]{1,64}))?", ruta)
             if m and metodo == "GET":
                 hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
