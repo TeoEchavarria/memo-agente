@@ -14,6 +14,7 @@ from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import Salida, ejecutar
+from .fuentes.local import limite_plan
 from .esquemas import ESQUEMA_RESULTADO, ESQUEMA_TRIAJE
 
 log = logging.getLogger("agente.corrida")
@@ -64,6 +65,7 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
         corrida = api.iniciar_corrida(disparador)
     except TopeAgotado as e:
         log.info("corrida omitida: %s", e)
+        _marcar_reanudar(cfg, str(e))
         return {"estado": "omitida", "motivo": str(e)}
     cid, usd_corrida = corrida["corrida_id"], float(corrida["usd_corrida"])
     sistema = (cfg.prompts_dir / "sistema.md").read_text(encoding="utf-8")
@@ -79,10 +81,13 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             if not _tope_ok(api):
                 estado = "recortada"
                 log.info("tope alcanzado a mitad de corrida")
+                _marcar_reanudar(cfg, "tope alcanzado a mitad de corrida")
                 break
             if usd >= usd_corrida:
                 estado = "recortada"
                 break
+            if hasattr(api, "iniciar"):                         # el tablero ve que se esta trabajando (In progress), no se queda en Ready / Needs info
+                api.iniciar(t["id"])
             r = _trabajar(cfg, api, pol, sistema, t, cid, min(usd_corrida - usd, usd_corrida))
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
             if hasattr(api, "anotar_gasto"):                    # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
@@ -90,6 +95,11 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                     api.anotar_gasto(t["id"], r["usd"])
                 except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
                     log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
+            if r["error"] and limite_plan(cfg.workdir):      # se acabo el cupo del plan: no es culpa de la tarea, se reintenta tras el reinicio
+                errores.append(f"{t['titulo'][:40]}: Claude plan limit reached; waiting for the reset")
+                estado = "recortada"
+                _marcar_reanudar(cfg, "limite del plan de Claude")
+                break
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -135,10 +145,18 @@ def _encadenar(cfg: Config, api) -> None:
             ruta.unlink(missing_ok=True)
             return
         ruta.write_text(json.dumps({"n": n + 1}), encoding="utf-8")
-        declaracion.pedir_corrida(cfg.ajustes_dir, "memo_agent")
+        _marcar_reanudar(cfg, f"autopilot: corrida encadenada {n + 1}")           # el agente no escribe en /ajustes: el bucle lee esta marca y corre
         log.info("autopilot: queda trabajo en una epica, corrida encadenada %d", n + 1)
     except Exception as e:  # noqa: BLE001 - encadenar es opcional: nunca debe romper la corrida
         log.warning("autopilot: no pude encadenar: %s", e)
+
+
+def _marcar_reanudar(cfg: Config, motivo: str) -> None:
+    """Quedo trabajo en cola por un tope (tokens o plan de Claude): cuando se libere, el bucle pide solo una corrida (`programador.reanudar_si_libre`)."""
+    try:
+        (cfg.workdir / "reanudar.json").write_text(json.dumps({"motivo": motivo[:120]}), encoding="utf-8")
+    except OSError as e:
+        log.warning("no pude marcar la reanudacion: %s", e)
 
 
 def _tope_ok(api: MemoAPI) -> bool:
@@ -276,7 +294,10 @@ def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max, sol=None) -> S
 
 
 def _avisar_fallo(api: MemoAPI, t: dict, corrida_id: str, error: str) -> None:
-    """Tras varios fallos seguidos se lo dice a Teo (la tarea pasa a esperar su respuesta)."""
+    """Tras varios fallos seguidos se lo dice a Teo (la tarea pasa a esperar su respuesta). Un limite del plan de Claude NO es un fallo de la tarea."""
+    from .ejecutor import detectar_limite_plan
+    if detectar_limite_plan(error):
+        return
     try:
         api.resultado(t["id"], {"corrida_id": corrida_id, "estado": "espera_usuario", "avance": False,
                                 "mensaje": f"No pude procesar esta tarea ({MAX_FALLOS} intentos). Último error: {error[:300]}\n"

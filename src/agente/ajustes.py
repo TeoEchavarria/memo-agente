@@ -242,9 +242,76 @@ def _ligar_epicas(out: list[dict]) -> None:
     for r in out:
         if r["parent"]:
             hijos.setdefault(r["parent"], []).append(r["id"])
+    por_id = {r["id"]: r for r in out}
     for r in out:
         r["children"] = hijos.get(r["id"], [])
         r["epic"] = bool(r["children"]) or r["children_total"] > 0
+        if r["epic"]:                                              # GitHub solo cuenta como hechas las sub-issues CERRADAS: una tarjeta en Done tambien es avance
+            hechas = sum(1 for h in r["children"] if por_id[h].get("state") == "done" or str(por_id[h].get("native", "")).lower() == "done")
+            r["children_done"] = max(r.get("children_done", 0), hechas)
+            r["children_total"] = max(r.get("children_total", 0), len(r["children"]))
+
+
+LIMITES_AGENTE = {"tokens_hora": (0, 5_000_000), "tokens_dia": (0, 20_000_000), "usd_corrida": (0.1, 20.0)}
+
+
+def limites_agente(d: Path, env: dict) -> dict:
+    """Los topes de gasto del agente (tokens por hora y por dia, USD por corrida), lo gastado y si puede correr ahora. Es lo que el agente lee de
+    `/ajustes/agente-config.json`: NO es la configuracion de Memo, que solo gobierna a Memo."""
+    from .fuentes.local import Local
+    return Local(Path(env.get("WORKDIR", "/work")), d).config()
+
+
+def fijar_limites(d: Path, env: dict, semillas: Path, cuerpo: dict) -> dict:
+    """Cambia los topes del agente. 0 en tokens = sin tope. Si con el cambio el agente puede volver a trabajar, se le despierta para que retome lo suyo."""
+    from .fuentes.local import escribir_json, leer_json
+    ruta = d / "agente-config.json"
+    cfg = leer_json(ruta, {})
+    for k, (lo, hi) in LIMITES_AGENTE.items():
+        if k not in cuerpo:
+            continue
+        try:
+            v = float(cuerpo[k]) if k == "usd_corrida" else int(cuerpo[k])
+        except (TypeError, ValueError):
+            raise ValueError(f"{k} must be a number.") from None
+        if not lo <= v <= hi:
+            raise ValueError(f"{k} must be between {lo:,} and {hi:,}.")
+        cfg[k] = v
+    if "activo" in cuerpo:
+        cfg["activo"] = bool(cuerpo["activo"])
+    escribir_json(ruta, cfg)
+    c = limites_agente(d, env)
+    despierta = False
+    if c["permitido"]:
+        try:
+            despierta = bool(job_correr(d, semillas, "memo_agent"))
+        except (ValueError, Falta, OSError):
+            despierta = False
+    log.info("agent limits saved")
+    return {**c, "woken": despierta}
+
+
+def _marcar_detenidas(d: Path, env: dict, out: list[dict]) -> None:
+    """`stopped`: por que una solicitud que el agente debe trabajar NO avanza, para no dejar la etiqueta de la fuente (p. ej. «Needs info» cuando ya
+    contestaste). Tope de tokens alcanzado -> `budget` (con cuando se libera); ya tiene tu respuesta y no hay una corrida en marcha -> `queued`."""
+    from datetime import datetime, timedelta, timezone
+    from .fuentes.local import Local, leer_json
+    work = Path(env.get("WORKDIR", "/work"))
+    esperando = [r for r in out if r["state"] == "working" and r["store_state"] in ("nueva", "respondida")]
+    if not esperando:
+        return
+    c = Local(work, d).config()
+    corte = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)).isoformat(timespec="seconds")
+    corriendo = any(x.get("estado") == "en_curso" and x.get("inicio", "") >= corte for x in leer_json(work / "corridas.json", []))
+    for r in esperando:
+        if c.get("plan"):                                            # el cupo del plan de Claude (5 h / semanal): no se arregla subiendo topes, se espera al reinicio
+            r["stopped"] = {"kind": "plan", "label": "Paused · plan limit", "reason": "Claude plan limit reached", "resume_at": c["plan"]["hasta"]}
+        elif not c["permitido"]:
+            ventana = c["ultima_hora"] if "hora" in c["motivo"] else c["ultimas_24h"]
+            tope = c["config"]["tokens_hora" if "hora" in c["motivo"] else "tokens_dia"]
+            r["stopped"] = {"kind": "budget", "label": "Paused · token limit", "reason": "hourly token limit reached" if "hora" in c["motivo"] else "daily token limit reached", "used": ventana["tokens"], "cap": tope, "resume_at": c["reanuda"]}
+        elif r["store_state"] == "respondida" and not corriendo:
+            r["stopped"] = {"kind": "queued", "label": "Answered · queued", "reason": "The agent has your answer and continues on its next run."}
 
 
 def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: bool = False) -> dict:
@@ -272,6 +339,10 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
                     "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
+    for r in out:                                                   # ya contestaste: la pregunta de antes (que quedo como resumen) no debe seguir bajo el titulo
+        if r["state"] == "working" and r["store_state"] == "respondida":
+            r["summary"] = "Working on your answer."
+    _marcar_detenidas(d, env, out)
     conf = autopilot.cargar(d)
     por_id = {r["id"]: r for r in out}
     for r in out:                                                   # modo autonomo: el estado de cada epica, derivado de sus tareas y su gasto
@@ -993,6 +1064,11 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 secretos.borrar_token_proyecto(d, m.group(1))
                 log.info("project %s deleted", m.group(1))
                 return 200, lista_proyectos(d, semillas)
+            if ruta == "/agent/limits":
+                if metodo == "GET":
+                    return 200, limites_agente(d, env)
+                if metodo == "PUT":
+                    return 200, fijar_limites(d, env, semillas, self._cuerpo())
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}

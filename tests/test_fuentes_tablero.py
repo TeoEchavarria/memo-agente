@@ -96,6 +96,24 @@ def test_github_resultado_comenta_y_mueve_la_tarjeta(gh):
     assert [x["id"] for x in f.pendientes()] == [t["id"]]
 
 
+def test_al_empezar_a_trabajar_la_tarjeta_pasa_a_in_progress_tambien_si_ya_habias_contestado(gh):
+    p, f = gh
+    i = p.item("Cambiar categorias")
+    (t,) = f.pendientes()
+    f.iniciar(t["id"])
+    assert p.items[i]["estado"] == "In progress" and f.almacen.get(t["id"])["estado_nombre"] == "In progress"
+    f.resultado(t["id"], {"estado": "espera_usuario", "mensaje": "¿Que archivo?"})
+    assert p.items[i]["estado"] == "Needs info"
+    p.comentar(i, "Categorias.kt")
+    (n,) = f.pendientes()
+    f.iniciar(n["id"])                                                       # contestaste y el agente retoma: ya no dice «Needs info»
+    assert p.items[i]["estado"] == "In progress"
+    assert f.pendientes() == [] or f.pendientes()[0]["id"] == n["id"]          # moverla no se toma como un movimiento tuyo (no se reabre otra vez)
+    f.iniciar(n["id"])                                                       # idempotente: ya esta en In progress, no vuelve a escribir
+    p.items[i]["estado"] = "Done"; f.sincronizar()
+    assert f.almacen.get(n["id"])["estado"] == "hecha"
+
+
 def test_github_pregunta_se_responde_con_un_comentario_y_una_aprobacion_dudosa_no_aprueba(gh):
     p, f = gh
     i = p.item("Cambiar categorias")

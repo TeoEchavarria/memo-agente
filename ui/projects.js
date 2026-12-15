@@ -125,7 +125,14 @@ const whoOf = (de) => WHO[de] || (String(de).startsWith("agente") ? "Agent" : de
 const estChip = (st) => `<span class="est ${REQ_STATE[st].kind}">${esc(REQ_STATE[st].label)}</span>`;
 /* El estado que se muestra es el PROPIO de la fuente (Backlog, In review… en GitHub Projects; los de Azure DevOps…); lo que te necesita a ti se destaca con nuestra etiqueta. */
 const stLabel = (r) => r.native || REQ_STATE[r.state].label;
-const stChip = (r) => (r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
+/* Una solicitud que el agente debe trabajar pero no avanza (tope de tokens, o ya tiene tu respuesta y espera su turno): la etiqueta de la fuente («Needs info»…) engaña. */
+const stopTip = (s) => s.kind === "plan"
+  ? `Your Claude plan limit was reached.${s.resume_at ? ` It resets around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : ""} The agent waits and then runs everything in the queue by itself. Nothing extra is charged.`
+  : s.kind === "budget"
+  ? `${s.reason.charAt(0).toUpperCase() + s.reason.slice(1)}: ${Number(s.used).toLocaleString("en-US")} of ${Number(s.cap).toLocaleString("en-US")} tokens.${s.resume_at ? ` It resumes by itself around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or raise the limit.` : " Raise the limit to continue."}`
+  : s.reason;
+const stChip = (r) => (r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+  : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
 const needsYou = (r) => ["validate", "merge", "answer", "approve"].includes(r.state);
@@ -223,13 +230,13 @@ async function pageProject(id, query) {
   };
   const stamp = (r) => `${r.updated}|${r.thread.messages}|${r.state}`;
   const progress = (r) => {
-    const total = Math.max(r.children_total || 0, (r.children || []).length), done = r.children_done || 0;
+    const total = Math.max(r.children_total || 0, (r.children || []).length), done = Math.min(total, Math.max(r.children_done || 0, kids(r).filter((k) => k.state === "done").length));
     return total ? `<span class="prog" title="${done} of ${total} done"><span class="bar"><span style="width:${Math.round((100 * done) / total)}%"></span></span><span class="muted small">${done}/${total}</span></span>` : "";
   };
   const leftCard = (r, hijo) => `<div class="th ${r.epic ? "epic" : ""} ${hijo ? "kid" : ""} ${r.id === SEL ? "sel" : ""} ${needsYou(r) ? "need" : ""}" role="button" tabindex="0" data-sel="${esc(r.id)}">
-    <div class="t">${r.epic ? `<button type="button" class="chev ${OPENEP.has(r.id) ? "open" : ""}" data-toggle="${esc(r.id)}" aria-label="${OPENEP.has(r.id) ? "Collapse" : "Expand"} the epic" aria-expanded="${OPENEP.has(r.id)}">${ICON.caret}</button>` : ""}${esc(r.title)}</div>
+    <div class="t">${r.state === "done" && !r.epic ? `<span class="tick" title="Done">${ICON.check}</span>` : ""}${r.epic ? `<button type="button" class="chev ${OPENEP.has(r.id) ? "open" : ""}" data-toggle="${esc(r.id)}" aria-label="${OPENEP.has(r.id) ? "Collapse" : "Expand"} the epic" aria-expanded="${OPENEP.has(r.id)}">${ICON.caret}</button>` : ""}${esc(r.title)}</div>
     <div class="m">${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}${r.epic ? progress(r) + (r.autopilot && r.autopilot.active ? `<span class="chip ap-chip ${r.autopilot.status}" title="Autopilot: ${esc(r.autopilot.reason)}">${r.autopilot.status === "running" ? '<span class="spin" aria-hidden="true"></span> ' : ""}auto</span>` : "") : `<span class="muted small">${r.prs.length ? r.prs.length + (r.prs.length === 1 ? " PR" : " PRs") : "no PR yet"}</span>`}${extLink(r.url, "Open the ticket")}</div></div>`;
-  const leftTree = (r) => leftCard(r, false) + (r.epic && OPENEP.has(r.id) ? `<div class="kids">${kids(r).filter(visible).map((k) => leftCard(k, true)).join("") || '<div class="muted small kid-none">No tasks match.</div>'}</div>` : "");
+  const leftTree = (r) => leftCard(r, false) + (r.epic && OPENEP.has(r.id) ? `<div class="kids">${kids(r).filter((k) => visible(k) || (!STATUS && k.state === "done")).map((k) => leftCard(k, true)).join("") || '<div class="muted small kid-none">No tasks match.</div>'}</div>` : "");
   /* Modo autonomo: el agente recorre las tareas de la epica una tras otra hasta terminar, pararse o llegar al tope de gasto. */
   const autopilotRow = (r) => {
     const a = r.autopilot;
@@ -255,6 +262,11 @@ async function pageProject(id, query) {
     if (BUSY.has(r.id)) return spinning(BUSY.get(r.id));
     if (SENT.has(r.id)) return `<div class="req-sent">${ICON.send} Sent. The agent picks it up in a few seconds.</div>`;
     if (!canWrite()) return "";
+    if (r.stopped && r.stopped.kind === "budget") {                                   // detenida por el tope de tokens: se sube desde aqui mismo y sigue
+      const key = /hourly/.test(r.stopped.reason) ? "tokens_hora" : "tokens_dia", cap = Number(r.stopped.cap) || 0, sug = Math.max(10000, Math.ceil((cap * 1.5) / 10000) * 10000);
+      return `<div class="raise"><span class="small muted">${esc(stopTip(r.stopped))}</span><div class="acts"><label class="small">${key === "tokens_hora" ? "Tokens per hour" : "Tokens per day"} <input type="number" class="cap" min="0" step="10000" value="${sug}" data-limit="${key}" aria-label="New token limit"></label>
+        <button class="btn primary small" data-act="raise">Raise the limit and continue</button></div></div>`;
+    }
     const box = (ph, act) => `<div class="reply" ${r.state === "validate" && !REPLY.has(r.id) && !DRAFT[r.id] ? "hidden" : ""}><textarea rows="2" placeholder="${ph}" data-draft="${esc(r.id)}">${esc(DRAFT[r.id] || "")}</textarea><button class="btn primary small" data-act="${act}">${ICON.send} Send</button></div>`;
     if (r.state === "idle") return `<div class="acts"><button class="btn primary small" data-act="start">${ICON.send} Send to agent</button><span class="muted small">Moves it to Ready on the board.</span></div>`;
     const mergeBtn = (primary) => openPrs(r).length ? `<button class="btn ${primary ? "primary " : ""}small" data-act="merge">${ICON.check} ${openPrs(r).length === 1 ? "Merge PR" + (openPrs(r)[0].number ? " #" + openPrs(r)[0].number : "") : "Merge " + openPrs(r).length + " PRs"}</button>` : "";
@@ -457,6 +469,15 @@ async function pageProject(id, query) {
       const card = b.closest(".up"), rid = card.dataset.id, act = b.dataset.act;
       if (act === "changes-open") { const r = card.querySelector(".reply"); r.hidden = !r.hidden; if (r.hidden) REPLY.delete(rid); else { REPLY.add(rid); r.querySelector("textarea").focus(); } return; }
       if (act === "merge") { mergeFlow(rid); return; }
+      if (act === "raise") {
+        const inp = card.querySelector("[data-limit]");
+        b.disabled = true;
+        S.put("/agent/limits", { [inp.dataset.limit]: inp.value })
+          .then((r) => { toast(r.woken ? "Limit raised. The agent resumes now." : "Limit raised."); return load(false); })
+          .then(() => draw(true))
+          .catch((e) => { toast(e.message || "Could not raise the limit.", "bad"); b.disabled = false; });
+        return;
+      }
       const ta = card.querySelector("textarea"), text = ta ? ta.value.trim() : "";
       if ((act === "answer" || act === "changes") && !text) { toast("Write something first.", "bad"); return; }
       send(rid, act, text);

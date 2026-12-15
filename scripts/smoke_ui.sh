@@ -27,6 +27,8 @@ espera DELETE /api/settings/projects/web        403
 espera GET  /api/settings/projects/web/threads  200
 espera GET  /api/settings/projects/activity     200
 espera GET  /api/settings/sources               200
+espera GET  /api/settings/agent/limits          200
+espera PUT  /api/settings/agent/limits          403   # cambiar los topes de gasto del agente sin la cabecera X-Requested-With
 espera GET  /api/settings/projects/web/requests 200
 espera GET  /api/settings/projects/web/events   200
 espera GET  /api/settings/projects/web/environments 200

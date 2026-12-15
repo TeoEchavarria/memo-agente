@@ -63,6 +63,25 @@ def vivo_vigente(clave: str, meta: dict):
     return None if sinc >= v[0] else v[1]
 
 
+def _ruta_limite(workdir: Path) -> Path:
+    return Path(workdir) / "limite-plan.json"
+
+
+def marcar_limite_plan(workdir: Path, hasta: str, mensaje: str = "") -> None:
+    """El plan de Claude llego a su limite: el agente no corre hasta `hasta` (UTC sin zona). Lo escribe el agente; la interfaz solo lo lee."""
+    escribir_json(_ruta_limite(workdir), {"hasta": hasta, "mensaje": mensaje, "visto": ahora()})
+
+
+def limite_plan(workdir: Path) -> dict | None:
+    d = leer_json(_ruta_limite(workdir), None)
+    try:
+        if d and datetime.fromisoformat(str(d["hasta"])) > _utc():
+            return d
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 class Local:
     """Presupuesto y horarios del agente cuando las tareas no vienen de Memo."""
 
@@ -74,13 +93,33 @@ class Local:
         cfg = {**DEFECTO, **{k: v for k, v in leer_json(self.ruta_config, {}).items() if k in DEFECTO}}
         uso = self._consumo()
         motivo = ""
+        plan = limite_plan(self.ruta_corridas.parent)
         if not cfg["activo"]:
             motivo = "el agente esta pausado"
+        elif plan:
+            motivo = "limite del plan de Claude alcanzado"
         elif cfg["tokens_hora"] and uso["ultima_hora"]["tokens"] >= cfg["tokens_hora"]:
             motivo = "tope de tokens por hora alcanzado"
         elif cfg["tokens_dia"] and uso["ultimas_24h"]["tokens"] >= cfg["tokens_dia"]:
             motivo = "tope de tokens por dia alcanzado"
-        return {"config": cfg, "ultima_hora": uso["ultima_hora"], "ultimas_24h": uso["ultimas_24h"], "permitido": not motivo, "motivo": motivo}
+        return {"config": cfg, "ultima_hora": uso["ultima_hora"], "ultimas_24h": uso["ultimas_24h"], "permitido": not motivo, "motivo": motivo,
+                "reanuda": (plan["hasta"] + "+00:00" if plan else self._reanuda_en(cfg, motivo)) if motivo and cfg["activo"] else None,
+                "plan": {"hasta": plan["hasta"] + "+00:00", "mensaje": plan.get("mensaje", "")} if plan else None}
+
+    def _reanuda_en(self, cfg: dict, motivo: str) -> str | None:
+        """Cuando el tope vuelve a dar paso SIN tocar nada: el momento en que las corridas mas viejas salen de la ventana (1 h o 24 h) y lo gastado baja del tope."""
+        horas, tope = (1, cfg["tokens_hora"]) if "hora" in motivo else (24, cfg["tokens_dia"])
+        desde = _utc() - timedelta(hours=horas)
+        usadas = sorted((c for c in leer_json(self.ruta_corridas, []) if c.get("inicio", "") >= desde.isoformat(timespec="seconds")), key=lambda c: c.get("inicio", ""))
+        resto = sum(int(c.get("tokens", 0)) for c in usadas)
+        for c in usadas:
+            resto -= int(c.get("tokens", 0))
+            if resto < tope:
+                try:
+                    return (datetime.fromisoformat(c["inicio"]) + timedelta(hours=horas)).isoformat(timespec="seconds") + "+00:00"
+                except (KeyError, ValueError):
+                    return None
+        return None
 
     def _consumo(self) -> dict:
         corridas = leer_json(self.ruta_corridas, [])

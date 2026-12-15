@@ -131,7 +131,10 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
             validos = {j.clave: j for j in todos if not j.errores}
             if parar is not None:                                  # el bucle permanente: la pantalla ve lo ultimo de cada fuente sin esperar a que corra el job
                 _sincronizar_fuentes(cfg)
+            reanudar = reanudar_si_libre(cfg, api)                 # lo que quedo en cola por un tope sigue solo en cuanto se libera
             ctx = runner.Ctx(cfg, api, pol, estado, validos)
+            if reanudar and "memo_agent" in validos:
+                runner.correr_job(ctx, validos["memo_agent"], "manual")
             horarios = None
             for j in todos:
                 reg = estado.job(j.clave)
@@ -172,8 +175,24 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                 dormir(5)
                 if parar():
                     return
-                if _pedido_nuevo(cfg, estado):                                     # una respuesta desde la pantalla (o Run now) no espera a la siguiente vuelta
+                if _pedido_nuevo(cfg, estado) or (cfg.workdir / "reanudar.json").is_file():       # una respuesta desde la pantalla (o Run now, o una reanudacion) no espera
                     break
+
+
+def reanudar_si_libre(cfg: Config, api) -> bool:
+    """True si una corrida se corto por un tope (tokens por hora/dia o el limite del plan de Claude, o el Autopilot pidio seguir) y ahora el agente ya puede
+    trabajar: el bucle lanza entonces UNA corrida que retoma todo lo que quedo en cola. Sin intervencion tuya. La marca vive en /work (el agente no escribe en /ajustes)."""
+    marca = cfg.workdir / "reanudar.json"
+    try:
+        if not marca.is_file() or not api.config().get("permitido", True):
+            return False
+        motivo = json.loads(marca.read_text(encoding="utf-8")).get("motivo", "")
+        marca.unlink(missing_ok=True)
+        log.info("tope liberado (%s): se retoma lo que estaba en cola", motivo)
+        return True
+    except Exception as e:  # noqa: BLE001 - reanudar es un extra: nunca rompe la vuelta
+        log.warning("no pude reanudar: %s", e)
+        return False
 
 
 def _sincronizar_fuentes(cfg: Config) -> None:

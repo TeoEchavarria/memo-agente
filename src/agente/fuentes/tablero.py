@@ -17,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 from .. import autopilot
 from .base import ErrorFuente, Fuente
 from .estados import ABIERTOS, CERRADOS, PARA_EL_AGENTE, RESULTADOS, decision_de, resumen_de
-from .local import Almacen, ahora, recordar_vivo, vivo_vigente
+from ..ejecutor import detectar_limite_plan
+from .local import Almacen, ahora, limite_plan, recordar_vivo, vivo_vigente
 
 log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
@@ -118,6 +119,8 @@ class FuenteTablero(Fuente):
             jer = self._jerarquia(it)
             if any(loc.get(k) != v for k, v in jer.items()):
                 cambios.update(jer)                                         # el item cambio de epica o gano/perdio hijos
+            if loc["estado"] == "espera_usuario" and detectar_limite_plan(loc.get("resumen")) and not limite_plan(self.local.ruta_corridas.parent):
+                cambios["estado"] = "nueva"                                 # se pauso por el limite del plan de Claude (no por una pregunta tuya): ya paso, vuelve a la cola
             if loc["estado"] == "fuera" and nombre == listo:
                 cambios["estado"] = "nueva"                                 # lo moviste a listo: el agente lo toma
             validar_ahora = False
@@ -236,6 +239,18 @@ class FuenteTablero(Fuente):
                             "intentos": t.get("intentos", 0), "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
         return out
 
+    def iniciar(self, tarea_id: str) -> None:
+        """El agente empieza a trabajar el item: la tarjeta pasa a `en_curso` (In progress). Sin esto, una tarea que ya contestaste seguia en «Needs info»
+        y una nueva en «Ready» mientras se trabajaba. Si el tablero no tiene ese estado o falla la escritura, no se detiene el trabajo."""
+        t, nuevo = self.almacen.get(tarea_id), self.estados.get("en_curso")
+        if t is None or not nuevo or (t.get("estado_nombre") or "").strip().lower() == nuevo.lower():
+            return
+        try:
+            self._mover(t, nuevo)
+            self.almacen.poner(tarea_id, estado_tablero=nuevo.lower(), estado_nombre=nuevo)            # para no tomarlo como un movimiento tuyo
+        except Exception as e:  # noqa: BLE001 - es informativo: el trabajo sigue aunque el tablero no se deje
+            log.warning("no pude pasar %s a %s: %s", tarea_id, nuevo, e)
+
     def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
         estado = cuerpo.get("estado")
         t = self.almacen.get(tarea_id)
@@ -295,7 +310,8 @@ class FuenteTablero(Fuente):
                 return {"items": self._vista_en_vivo(vivo["items"]), "estados": vivo["estados"]}
         ts = list(self.almacen.tareas().values())
         abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS or t["estado"] == "fuera"), key=lambda x: x.get("creado", ""))
-        cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
+        todas_cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)
+        cerradas = todas_cerradas[:8] + [t for t in todas_cerradas[8:] if t.get("padre")]        # las ultimas 8, y siempre las tareas de una epica (si no, su avance no se ve)
         return {"items": [self._fila(t) for t in abiertas + cerradas], "estados": self.almacen.meta().get("estados") or self._lista_estados()}
 
     @staticmethod

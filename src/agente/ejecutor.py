@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -22,6 +24,43 @@ class Salida:
     duracion_ms: int = 0            # solo informativo
     turnos: int = 0
     sesion: str = ""
+    limite_hasta: str | None = None  # el plan de Claude llego a su limite (5 h / semanal): hasta cuando hay que esperar (UTC, sin zona)
+
+
+_LIMITE_PLAN = re.compile(r"(usage|5-hour|five-hour|weekly|session|opus|sonnet)\s+limit\s+(reached|exceeded|hit)|hit your[^.\n]{0,40}limit|you've reached your[^.\n]{0,40}limit|limit reached\s*[∙·|-]", re.I)
+_EPOCH = re.compile(r"limit reached\|(\d{9,11})", re.I)
+_RESETS = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?\s*(?:\(([^)]+)\))?", re.I)       # «resets 7:50am (UTC)»
+ESPERA_DEFECTO = timedelta(minutes=30)      # no se entiende la hora de reinicio: se reintenta en un rato (un intento fallido no cuesta nada)
+
+
+def detectar_limite_plan(*textos: str, ahora: datetime | None = None) -> str | None:
+    """Si el texto dice que el PLAN de Claude llego a su limite (el cupo de 5 horas o el semanal), devuelve hasta cuando esperar (UTC sin zona); si no, None.
+    El agente NUNCA debe seguir pidiendo mas: en una cuenta con «uso adicional» activado, pasarse del cupo se cobra."""
+    txt = " ".join(str(x or "") for x in textos)
+    if not _LIMITE_PLAN.search(txt):
+        return None
+    ahora = ahora or datetime.now(timezone.utc).replace(tzinfo=None)
+    m = _EPOCH.search(txt)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)), timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+    m = _RESETS.search(txt)
+    if m:
+        try:
+            from zoneinfo import ZoneInfo
+            nombre = (m.group(4) or "").strip()
+            zona = timezone.utc if nombre.upper() in ("UTC", "GMT", "Z") else ZoneInfo(nombre if "/" in nombre else (os.environ.get("TZ") or "America/Bogota"))
+            h, mi, ap = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+            if ap == "pm" and h < 12:
+                h += 12
+            elif ap == "am" and h == 12:
+                h = 0
+            loc = ahora.replace(tzinfo=timezone.utc).astimezone(zona).replace(hour=h % 24, minute=mi, second=0, microsecond=0)
+            if loc.astimezone(timezone.utc).replace(tzinfo=None) <= ahora:
+                loc += timedelta(days=1)
+            return (loc.astimezone(timezone.utc).replace(tzinfo=None) + timedelta(minutes=2)).isoformat(timespec="seconds")
+        except Exception:  # noqa: BLE001 - zona o hora raras: se cae al reintento por defecto
+            pass
+    return (ahora + ESPERA_DEFECTO).isoformat(timespec="seconds")
 
 
 SOLO_LECTURA = {"engram"}       # estos servidores nunca se abren completos: la escritura es solo del agente de memoria
@@ -82,6 +121,7 @@ def interpretar(stdout: str) -> Salida:
                sesion=str(d.get("session_id", "") or ""))
     if d.get("is_error") or d.get("subtype") not in (None, "success"):
         s.error = f"claude termino con {d.get('subtype') or 'error'}: {str(d.get('result', ''))[:300]}"
+        s.limite_hasta = detectar_limite_plan(d.get("result"))
     elif not isinstance(d.get("structured_output"), dict):
         s.error = "claude no devolvio la salida estructurada"
     else:
@@ -128,4 +168,8 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
     s = interpretar(p.stdout)
     if s.error and p.returncode != 0 and not p.stdout.strip():
         s.error = f"claude fallo (codigo {p.returncode}): {p.stderr.strip()[:300]}"
+        s.limite_hasta = detectar_limite_plan(p.stderr)
+    if s.limite_hasta:                                     # el plan se acabo: de aqui al reinicio nadie (ni otra tarea) vuelve a llamar a Claude
+        from .fuentes.local import marcar_limite_plan
+        marcar_limite_plan(cfg.workdir, s.limite_hasta, str(s.error or "")[:200])
     return s

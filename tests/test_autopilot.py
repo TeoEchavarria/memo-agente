@@ -8,6 +8,15 @@ from agente import autopilot as ap
 ON = {"activo": True, "tope_usd": 5.0}
 
 
+def _pidio(cfg, consumir=True):
+    """La corrida encadenada es una marca en /work (el agente no escribe en /ajustes): como lo hace el bucle, se lee y se consume."""
+    m = cfg.workdir / "reanudar.json"
+    hay = m.is_file()
+    if hay and consumir:
+        m.unlink()
+    return hay
+
+
 def h(i, estado="fuera", num=None, gasto=0.0, awaiting=None, fallos=0):
     return {"id": i, "estado": estado, "awaiting": awaiting, "fallos": fallos, "gasto": gasto, "num": num or int(i[1:]), "fuera": estado == "fuera"}
 
@@ -87,10 +96,10 @@ def test_si_queda_trabajo_pide_otra_corrida_y_cuenta_la_tanda(tmp_path):
             return True
     cfg = _cfg(tmp_path)
     corrida._encadenar(cfg, Api())
-    assert [p[1] for p in declaracion.pedidos(cfg.ajustes_dir)] == [{"job": "memo_agent"}]
+    assert _pidio(cfg)                                                                             # deja la marca: el bucle lanza la siguiente corrida
     assert json.loads((cfg.workdir / "autopilot-cadena.json").read_text()) == {"n": 1}
     corrida._encadenar(cfg, Api())
-    assert len(declaracion.pedidos(cfg.ajustes_dir)) == 2 and json.loads((cfg.workdir / "autopilot-cadena.json").read_text()) == {"n": 2}
+    assert _pidio(cfg) and json.loads((cfg.workdir / "autopilot-cadena.json").read_text()) == {"n": 2}
 
 
 def test_no_encadena_si_no_queda_nada_y_reinicia_la_tanda(tmp_path):
@@ -106,9 +115,9 @@ def test_no_encadena_si_no_queda_nada_y_reinicia_la_tanda(tmp_path):
     cfg = _cfg(tmp_path)
     corrida._encadenar(cfg, Hay())
     corrida._encadenar(cfg, NoHay())
-    assert len(declaracion.pedidos(cfg.ajustes_dir)) == 1 and not (cfg.workdir / "autopilot-cadena.json").exists()
+    assert _pidio(cfg) and not (cfg.workdir / "autopilot-cadena.json").exists()
     corrida._encadenar(cfg, object())                                                             # una fuente sin autopilot (Google, Memo): nada
-    assert len(declaracion.pedidos(cfg.ajustes_dir)) == 1
+    assert not _pidio(cfg)
 
 
 def test_el_maximo_de_corridas_seguidas_corta_la_tanda(tmp_path):
@@ -120,7 +129,7 @@ def test_el_maximo_de_corridas_seguidas_corta_la_tanda(tmp_path):
     cfg = _cfg(tmp_path)
     (cfg.workdir / "autopilot-cadena.json").write_text(json.dumps({"n": ap.MAX_ENCADENADAS}))
     corrida._encadenar(cfg, Api())
-    assert declaracion.pedidos(cfg.ajustes_dir) == [] and not (cfg.workdir / "autopilot-cadena.json").exists()          # se detiene hasta la proxima corrida normal
+    assert not _pidio(cfg) and not (cfg.workdir / "autopilot-cadena.json").exists()          # se detiene hasta la proxima corrida normal
 
 
 def test_corrida_anota_el_gasto_de_cada_tarea_y_encadena_al_terminar_bien(tmp_path, monkeypatch):
@@ -142,11 +151,11 @@ def test_corrida_anota_el_gasto_de_cada_tarea_y_encadena_al_terminar_bien(tmp_pa
     monkeypatch.setattr(corrida, "_trabajar", lambda cfg, api, pol, sistema, t, cid, usd_max: {"tokens": 10, "cache": 0, "usd": 0.42, "error": None})
     api = Api(tareas=[{"id": "T1", "titulo": "[x] hola", "notas": "", "estado": "nueva", "hilo": [], "accion": None}])
     r = corrida.correr(cfg, api, Politica(herramientas=("Read",), servidores_mcp={}), "programada")
-    assert api.anotado == [("T1", 0.42)] and r["estado"] == "ok" and len(declaracion.pedidos(cfg.ajustes_dir)) == 1
+    assert api.anotado == [("T1", 0.42)] and r["estado"] == "ok" and _pidio(cfg)
     api.quedan = False
     monkeypatch.setattr(corrida, "_trabajar", lambda *a, **k: {"tokens": 0, "cache": 0, "usd": 0, "error": "boom"})
     corrida.correr(cfg, api, Politica(herramientas=("Read",), servidores_mcp={}), "programada")
-    assert len(declaracion.pedidos(cfg.ajustes_dir)) == 1                                           # con un error en la corrida no encadena
+    assert not _pidio(cfg)                                                                          # con un error en la corrida no encadena
 
 
 # ------------------------------------------------------------------ el bucle completo con un agente falso (sin gastar)
@@ -174,10 +183,9 @@ def _correr_hasta_que_pare(tmp_path, gh, usd_por_tarea, entregadas, maximo=10):
     try:
         corridas = 0
         for _ in range(maximo):
-            antes = len(declaracion.pedidos(f.cfg.ajustes_dir))
             corrida.correr(f.cfg, f, Politica(herramientas=("Read",), servidores_mcp={}), "programada")
             corridas += 1
-            if len(declaracion.pedidos(f.cfg.ajustes_dir)) == antes:                         # no pidio otra: la tanda termino
+            if not _pidio(f.cfg):                                                            # no pidio otra: la tanda termino
                 break
     finally:
         c._trabajar = original

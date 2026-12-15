@@ -116,3 +116,10 @@ Se **pausa** (y lo dice en la cabecera de la épica) cuando: una tarea pregunta 
 o el gasto acumulado de la épica llega al tope (lo comenta una vez en la épica; subir el tope la reanuda). Se **detiene** al terminar todas. Los topes globales por corrida, hora y día siguen valiendo, y las ramas sin
 auto-merge (p. ej. `main`) nunca reciben nada sin tu autorización. El estado de cada épica se deriva de sus tareas y del gasto anotado por tarea (`gasto_usd`); la configuración vive en `/ajustes/autopilot.json`
 y la escribe `PUT /api/settings/projects/<id>/epics/<id>/autopilot` `{active, cap_usd}` (cabecera de confirmación; al encender pide una corrida).
+
+## Topes de gasto del agente y solicitudes detenidas
+
+- Los topes (tokens por hora, tokens por día, US$ por corrida) viven en `/ajustes/agente-config.json` y **son los que lee el agente**; los de Memo (Claude → Ajustes) solo gobiernan a Memo. Se ven y se cambian desde **Usage → Agent limits** y `GET/PUT /api/settings/agent/limits` (0 en tokens = sin tope). Si al guardar el agente puede volver a trabajar, se le despierta.
+- Una solicitud que el agente debe trabajar y no avanza lleva `stopped`: `budget` (tope alcanzado; trae lo gastado, el tope y cuándo se libera solo) o `queued` (ya tiene tu respuesta y espera su turno). La pantalla muestra **Paused · token limit** / **Answered · queued** en lugar de la etiqueta de la fuente (p. ej. «Needs info»), y en el hilo detenido un botón para **subir el tope y continuar**.
+- Tu respuesta desde la pantalla se ve en el hilo en cuanto el agente la sincroniza (marcada como pendiente), aunque aún no haya vuelto a trabajar el ticket.
+- El avance de una épica cuenta como hecha toda tarea que está en `Done` en el tablero (GitHub solo cuenta las sub-issues *cerradas*), y sus tareas hechas se muestran siempre dentro de la épica con una marca ✓.

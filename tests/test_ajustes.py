@@ -711,3 +711,49 @@ def test_el_autopilot_valida_lo_que_recibe(srv, monkeypatch):
     assert c.put("/projects/fime/epics/gh-nada/autopilot", json={"active": True}, headers=H).status_code == 404
     assert c.put("/projects/nada/epics/gh-e/autopilot", json={"active": True}, headers=H).status_code == 404
     assert ajustes.autopilot.cargar(d) == {}                                                                                      # nada rechazado llego a guardarse
+
+
+def test_epica_cuenta_como_avance_lo_que_esta_en_done_aunque_la_sub_issue_siga_abierta(srv):
+    from agente.ajustes import _ligar_epicas
+    mk = lambda i, st, nat="", parent="", cid="", total=0, done=0: {"id": i, "state": st, "native": nat, "parent_content": parent, "content_id": cid, "children_total": total, "children_done": done}
+    out = [mk("e", "idle", "Backlog", cid="E", total=3, done=0), mk("a", "done", "Done", parent="E"), mk("b", "working", "Ready", parent="E"), mk("c", "done", "Done", parent="E")]
+    _ligar_epicas(out)
+    e = out[0]
+    assert e["epic"] and e["children_done"] == 2 and e["children_total"] == 3
+    out2 = [mk("e", "idle", "Backlog", cid="E", total=5, done=4), mk("a", "done", "Done", parent="E")]       # GitHub ya cuenta 4 cerradas: no se achica
+    _ligar_epicas(out2)
+    assert out2[0]["children_done"] == 4 and out2[0]["children_total"] == 5
+
+
+def test_solicitud_detenida_por_el_tope_de_tokens_lo_dice_y_cuando_se_libera(srv):
+    import json as _j
+    from datetime import datetime, timedelta, timezone
+    from agente.ajustes import _marcar_detenidas
+    c, d = srv()
+    work = d / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
+    corridas = [{"id": "x1", "inicio": (ahora - timedelta(minutes=50)).isoformat(timespec="seconds"), "fin": "z", "estado": "ok", "tokens": 300_000, "usd": 3.0},
+                {"id": "x2", "inicio": (ahora - timedelta(minutes=10)).isoformat(timespec="seconds"), "fin": "z", "estado": "ok", "tokens": 200_000, "usd": 2.0}]
+    (work / "corridas.json").write_text(_j.dumps(corridas))
+    esperando = {"state": "working", "store_state": "respondida", "native": "Needs info"}
+    out = [dict(esperando), {"state": "done", "store_state": "hecha", "native": "Done"}]
+    _marcar_detenidas(d, {"WORKDIR": str(work)}, out)
+    s = out[0]["stopped"]
+    assert s["kind"] == "budget" and s["used"] == 500_000 and s["cap"] == 400_000 and s["resume_at"].endswith("+00:00") and "stopped" not in out[1]
+    (d / "agente-config.json").write_text(_j.dumps({"tokens_hora": 1_000_000}))                           # con el tope subido ya no es el tope: solo espera su turno
+    out = [dict(esperando)]
+    _marcar_detenidas(d, {"WORKDIR": str(work)}, out)
+    assert out[0]["stopped"]["kind"] == "queued"
+
+
+def test_los_topes_del_agente_se_leen_y_se_cambian_desde_la_interfaz(srv):
+    c, d = srv()
+    r = c.get("/agent/limits").json()
+    assert r["config"]["tokens_hora"] == 400_000 and r["permitido"]
+    assert c.put("/agent/limits", json={"tokens_hora": 900_000}).status_code == 403                         # exige la cabecera
+    assert c.put("/agent/limits", json={"tokens_hora": "mucho"}, headers=H).status_code == 400
+    assert c.put("/agent/limits", json={"tokens_hora": 99_000_000}, headers=H).status_code == 400            # fuera de rango
+    ok = c.put("/agent/limits", json={"tokens_hora": 900_000, "usd_corrida": 3}, headers=H).json()
+    assert ok["config"]["tokens_hora"] == 900_000 and ok["config"]["usd_corrida"] == 3.0 and ok["config"]["tokens_dia"] == 1_500_000
+    assert json.loads((d / "agente-config.json").read_text())["tokens_hora"] == 900_000                       # lo que lee el agente

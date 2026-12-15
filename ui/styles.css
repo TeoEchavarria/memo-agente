@@ -444,11 +444,14 @@ a.name-cell { color: var(--link); }
 .acts { display: flex; gap: 8px; flex-wrap: wrap; }
 .reply { display: flex; gap: 8px; align-items: flex-end; } .reply[hidden] { display: none; } .reply textarea { flex: 1 1 auto; min-height: 56px; }
 .req-sent { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; } .req-sent svg { width: 14px; height: 14px; }
+.raise { display: grid; gap: 8px; margin-top: 8px; } .raise .acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; } .raise input.cap { width: 110px; }
 .ub { padding: 12px 14px 14px; display: grid; gap: 12px; }
 .conv { display: grid; gap: 6px; border-left: 2px solid var(--line); padding-left: 12px; }
 .bub { max-width: 92%; border-radius: 8px; background: var(--card-2); }
 .bub.me { justify-self: end; background: rgba(122, 184, 245, .12); }
 .bub.pend { outline: 1px dashed var(--muted); outline-offset: -1px; }                 /* tu respuesta ya llego, el agente aun no la ha trabajado */
+.th .tick { display: inline-flex; vertical-align: -2px; margin-right: 5px; color: var(--ok); }      /* tarea hecha (Done) dentro de una epica */
+.th .tick svg { width: 14px; height: 14px; }
 .bub > summary, .msg > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; border-radius: 6px; }
 .bub > summary::-webkit-details-marker, .msg > summary::-webkit-details-marker { display: none; }
 .bub .who, .msg .who { min-width: 44px; color: var(--muted); font-size: 12px; font-weight: 500; }
@@ -566,7 +569,7 @@ a.name-cell { color: var(--link); }
 .chev svg { width: 14px; height: 14px; transition: transform .15s; transform: rotate(-90deg); } .chev.open svg { transform: none; }
 .kids { margin: 0 0 4px 14px; padding-left: 8px; border-left: 2px solid var(--line); display: grid; gap: 2px; }
 .th.kid { padding: 6px 8px; } .th.kid .t { font-weight: 400; font-size: 13px; } .kid-none { padding: 4px 8px; }
-.prog { display: inline-flex; align-items: center; gap: 6px; } .prog .bar { width: 56px; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; display: inline-block; }
+.prog { display: inline-flex; align-items: center; gap: 6px; } .prog .bar { width: 56px; height: 5px; padding: 0; border: 0; gap: 0; border-radius: 999px; background: var(--line); overflow: hidden; display: inline-block; }     /* sin heredar el `.bar` generico (padding y borde): dejaba la barra sin relleno */
 .prog .bar span { display: block; height: 100%; background: var(--ok); }
 .epic-head .uh { position: static; border-bottom: 0; }
 
