@@ -224,6 +224,28 @@ def test_actividad_filtra_por_ambito(tmp_path, monkeypatch, scope, ids, runs):
         ajustes.actividad(tmp_path, {"WORKDIR": str(tmp_path)}, tmp_path, scope="nada")
 
 
+def test_actividad_responsable_por_evento(tmp_path, monkeypatch):
+    """D1: tarea asignada, sin asignar y run sin ticket (owner null)."""
+    from types import SimpleNamespace
+
+    from agente import ajustes, fuentes
+    (tmp_path / "equipos.json").write_text(json.dumps({**EJEMPLO, "yo": ANA}), encoding="utf-8")
+    (tmp_path / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "r1", "eventos": [{"texto": "Agent working in fime"}, {"texto": "PR", "tarea": "1"}]},
+        {"id": "r2", "eventos": [{"texto": "Agent working in fime"}]},
+        {"id": "r3", "eventos": [{"texto": "x", "tarea": "2"}]}]}}}), encoding="utf-8")
+    monkeypatch.setattr(fuentes, "cargar", lambda cfg: SimpleNamespace(lista=[_Fuente()]))
+    monkeypatch.setattr(P, "cargar_proyectos", lambda *a, **k: PS)
+    a = ajustes.actividad(tmp_path, {"WORKDIR": str(tmp_path)}, tmp_path, scope="all")
+    t = {x["id"]: x for x in a["tasks"]}
+    assert (t["1"]["owner"], t["1"]["owner_source"]) == (ANA, "assignee") and t["1"]["owner_name"]
+    assert (t["2"]["owner"], t["2"]["owner_name"], t["2"]["owner_source"]) == (None, None, "lead")
+    r = {x["id"]: x for x in a["runs"]}
+    assert (r["r1"]["owner"], r["r1"]["owner_name"]) == (ANA, t["1"]["owner_name"])
+    assert r["r2"]["owner"] is None and r["r2"]["owner_name"] is None
+    assert r["r3"]["owner"] is None
+
+
 def test_hilo_guarda_owner_en_la_cabecera(tmp_path):
     from agente.hilos import UNIVERSAL, Hilos
     h = Hilos(tmp_path)
