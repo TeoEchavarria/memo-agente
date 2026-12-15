@@ -56,6 +56,18 @@ Un ambiente es una rama de la cadena del proyecto (`ramas` en `PUT /projects/<id
 - Proyectos sin `ramas` se leen igual: solo `rama_base` como dev. Cadenas antiguas sin `ambiente`: la primera es dev y la última prod;
   el `auto_validate` global pasa a la primera rama. `GET /environments` devuelve la cadena de cada proyecto.
 
+## Proyecto compartido
+Varias instancias del agente (p. ej. `mac` y `pc-auxiliar`) pueden leer el mismo tablero sin pisarse.
+- **Quién soy**: variable `AGENTE_ID`; si falta, el nombre de la máquina. Se ve en la barra de la interfaz y en `GET /api/settings/me` (`agent.id`, `agent.aliases`).
+- **Alias** en `equipos.json`: `"agentes": [{"id": "mac", "alias": ["teoechavarria"]}, {"id": "pc-auxiliar", "alias": ["teo-bot"]}]`.
+  Sin entrada, el único alias es el propio id.
+- **Es mío** si el ticket lleva la etiqueta `agente:<mi id>` o si uno de sus assignees de GitHub es alias mío. La etiqueta manda:
+  `agente:pc-auxiliar` no lo toma `mac` aunque el assignee sea suyo.
+- Se activa en la fuente (GitHub Projects) con `"compartido": true`. Sin asignar no se toma, salvo `"toma_sin_asignar": true`.
+  Con `compartido` apagado todo sigue como antes.
+- Un ticket que no es mío no se toca (ni tarjeta ni tokens): queda en el almacén con `motivo: "no_asignado"` y `de` (a quién pertenece:
+  id de la otra instancia, login del assignee o `null` si no tiene).
+
 ## Migrar a equipo (individual → agente compartido)
 Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).
 El PR lo abre el bot, asi que el agente dice quien lo pidio: linea `Pedido por: @<owner>` arriba del cuerpo del PR y en el hilo,

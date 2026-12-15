@@ -41,6 +41,8 @@ function setScope(id) {
   else route();
 }
 function drawScope() {
+  const ag = $("#agent-id");
+  if (ag && AGENT && AGENT.id) { ag.textContent = "agent: " + AGENT.id; ag.title = "Aliases: " + (AGENT.aliases || []).join(", "); ag.hidden = false; }
   const sel = $("#scope");
   sel.innerHTML = ME.scopes.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}${s.role ? " (" + esc(s.role) + ")" : ""}</option>`).join("");
   sel.value = SCOPE;

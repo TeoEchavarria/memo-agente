@@ -142,7 +142,9 @@ def yo_vista(d: Path, env: dict, semillas: Path, sesion: str | None = None) -> d
     equipo = modo_equipo(d, env)
     login = (sesion or "") if equipo else yo_actual(d, env, semillas, m)
     p = m.personas.get(login)
+    aid = equipos.agente_id(env)
     return {"login": login or None, "name": p.nombre if p else (login or None), "scopes": equipos.ambitos(login, m),
+            "agent": {"id": aid, "aliases": equipos.alias_de(m, aid)},           # E1: identidad de esta instancia
             "auth_required": equipo, "auth": bool(sesion) if equipo else None,
             "role": equipos.rol_global(m, login) if login else None,
             "roles": {e: equipos.rol_en(m, login, e) for e in equipos.equipos_de(m, login)} if login else {}}
