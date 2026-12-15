@@ -499,3 +499,54 @@ def vista_lider(tareas: list[dict], costes: list[dict], m: Modelo, proyectos: di
             "totals": {"people": len(gente_ord), "open": sum(p["open"] for p in gente_ord), "blocked": sum(p["blocked"] for p in gente_ord),
                        "in_review": sum(p["in_review"] for p in gente_ord), "usd": round(sum(p["usd"] for p in gente_ord), 2)},
             "people": gente_ord, "unassigned": {"lead": lead_scope, "tasks": sin_asignar}}
+
+
+# C8: topes de tokens por equipo y por miembro. El global (`agente-config.json`) es el techo. Puras.
+# `topes_equipo` = {"tokens_hora", "tokens_dia", "usd_por_corrida"}; `topes_miembro` igual. Ausente o 0 = hereda.
+CLAVES_TOPES = ("tokens_hora", "tokens_dia", "usd_por_corrida")
+
+
+def topes_efectivos(globales: dict, topes_equipo: dict | None, topes_miembro: dict | None) -> dict:
+    """{clave: {"valor", "origen"}} con origen `global` | `team` | `your`. Cada nivel solo puede bajar el de arriba."""
+    out = {}
+    for k in CLAVES_TOPES:
+        valor, origen = globales.get(k) or 0, "global"
+        for nivel, propio in (("team", (topes_equipo or {}).get(k)), ("your", (topes_miembro or {}).get(k))):
+            if propio and (not valor or propio < valor):
+                valor, origen = propio, nivel
+        out[k] = {"valor": valor, "origen": origen}
+    return out
+
+
+def gasto_tokens(costes: list[dict], desde: str, login: str | None = None, equipo_id: str | None = None) -> int:
+    """Tokens anotados en `costes.jsonl` desde `desde`, filtrando por `owner` y/o `equipo`."""
+    return sum(int(c.get("tokens") or 0) for c in costes if str(c.get("fecha", "")) >= desde
+               and (login is None or c.get("owner") == login) and (equipo_id is None or c.get("equipo") == equipo_id))
+
+
+def comprobar_topes(globales: dict, topes_equipo: dict | None, topes_miembro: dict | None, equipo_id: str | None,
+                    login: str | None, costes: list[dict], desde_hora: str, desde_dia: str, usd_corrida: float = 0.0) -> dict:
+    """{"permitido", "etiqueta", "motivo"}; etiqueta `Paused · your limit|team limit|global limit`."""
+    ef = topes_efectivos(globales, topes_equipo, topes_miembro)
+    gasto = {"your": lambda d: gasto_tokens(costes, d, login, equipo_id),
+             "team": lambda d: gasto_tokens(costes, d, None, equipo_id),
+             "global": lambda d: gasto_tokens(costes, d)}
+    for k, desde in (("tokens_hora", desde_hora), ("tokens_dia", desde_dia)):
+        t = ef[k]
+        if t["valor"] and gasto[t["origen"]](desde) >= t["valor"]:
+            return {"permitido": False, "etiqueta": f"Paused · {t['origen']} limit", "motivo": k}
+    t = ef["usd_por_corrida"]
+    if t["valor"] and usd_corrida >= t["valor"]:
+        return {"permitido": False, "etiqueta": f"Paused · {t['origen']} limit", "motivo": "usd_por_corrida"}
+    return {"permitido": True, "etiqueta": "", "motivo": ""}
+
+
+def puede_ver_topes(m: Modelo, quien: str | None, equipo_id: str, login: str | None = None) -> bool:
+    """Un lead ve los de todo su equipo; un miembro solo los suyos y los del equipo."""
+    rol = rol_en(m, quien or "", equipo_id)
+    return rol == "lead" or (rol is not None and (login is None or login == quien))
+
+
+def puede_cambiar_topes(m: Modelo, quien: str | None, equipo_id: str) -> bool:
+    """Solo un `lead` de ese equipo sube o baja los topes del equipo y de sus miembros (ni un dev ni el lead de otro)."""
+    return rol_en(m, quien or "", equipo_id) == "lead"
