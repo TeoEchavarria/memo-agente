@@ -95,12 +95,14 @@ def archivos_cambiados(worktree: Path, p: Proyecto) -> list[str]:
     return sorted({x for x in (sal + "\n" + nuevos).splitlines() if x})
 
 
-def confirmar(worktree: Path, mensaje: str) -> bool:
-    """Commit de lo que el agente dejo sin confirmar. Devuelve si hizo commit."""
+def confirmar(worktree: Path, mensaje: str, trailer: str = "") -> bool:
+    """Commit de lo que el agente dejo sin confirmar. `trailer` (C7: `Requested-by: ...`) va como parrafo final; el autor
+    sigue siendo el agente, no se suplanta a nadie. Devuelve si hizo commit."""
     if not git(["status", "--porcelain"], worktree):
         return False
     git(["add", "-A"], worktree)
-    git(["-c", "user.name=Claude (agente de Teo)", "-c", "user.email=noreply@anthropic.com", "commit", "-m", mensaje[:200]], worktree)
+    extra = ["-m", trailer.replace("\n", " ")[:300]] if trailer else []
+    git(["-c", "user.name=Claude (agente de Teo)", "-c", "user.email=noreply@anthropic.com", "commit", "-m", mensaje[:200], *extra], worktree)
     return True
 
 

@@ -45,3 +45,27 @@ proyecto se indica `proyecto` en la fuente. Verificada en vivo contra un proyect
 PAT con Work Items (lectura y escritura). Los estados dependen del proceso del proyecto (Basic: To Do / Doing / Done; Agile: New / Active / Closed):
 se configuran en la fuente; un estado vacio no mueve el item (solo comenta). Etiqueta `repo:<alias>` en el work item elige el repo.
 Verifica el `api-version` de comentarios (`7.1-preview.4`) contra tu organizacion: aun no se probo en vivo.
+
+## Migrar a equipo (individual → agente compartido)
+Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).
+El PR lo abre el bot, asi que el agente dice quien lo pidio: linea `Pedido por: @<owner>` arriba del cuerpo del PR y en el hilo,
+trailer `Requested-by: <owner> <owner@users.noreply.github.com>` en el commit, y pide revision al `owner` (sin owner: a los lead
+del equipo dueño). El autor git sigue siendo el agente.
+
+Comandos (dentro del contenedor, `docker compose exec agente python -m agente ...`):
+- `--exportar /work/migra.tar.gz [--proyectos a,b]`: empaqueta `hilos/`, `costes.jsonl`, `jobs-estado.json` y `proyectos*.json`.
+  Nunca incluye `.env`, la sesion de Claude ni tokens. Con `--proyectos` solo exporta esos hilos (los personales, solo si los pides).
+- `--importar /work/migra.tar.gz --origen <login> [--dry-run]`: hilos nuevos se copian; los que ya existen se intercalan por `t`
+  sin duplicar lineas, y cada linea importada gana `"origen": "<login>"`. `costes.jsonl` suma las lineas que faltan.
+  `jobs-estado.json` y `proyectos*.json` quedan en `/work/importados/<login>/` para revisarlos a mano (no pisan los del servidor).
+  Correrlo dos veces no duplica nada. `--dry-run` solo imprime el informe.
+- `--revertir <login> [--dry-run]`: restaura los archivos que la importacion modifico (respaldo en `importados/<login>/respaldo/`)
+  y quita los que creo. El tar exportado y el agente local de la persona no se tocan.
+
+| Fase | Que se hace | Criterio de salida | Como volver atras |
+|---|---|---|---|
+| 0. Preparar | Mergear C1–C7 sin `equipos.json`: todo igual que hoy | Tests verdes; sin `equipos.json` el agente se comporta igual | Nada que revertir |
+| 1. Servidor en sombra | Levantar el servidor con `AGENTE_MODO=sombra` y el token bot: resuelve owner y equipo de cada tarea y lo registra en el log, sin trabajar ni comentar | Una semana sin errores de sincronizacion; los owner y equipos del log coinciden con lo esperado | `docker compose down` en el servidor |
+| 2. Migrar personas una a una | `--exportar` en su maquina → copiar el tar → `--importar --origen <login>` en el servidor (primero con `--dry-run`); su agente local pasa a `AGENTE_MODO=personal` o se apaga | Sus hilos aparecen en el servidor con el mismo `id`; un ticket nuevo suyo sale como PR del bot con `Pedido por: @<login>` | `--revertir <login>` en el servidor y su agente local vuelve a `AGENTE_MODO=equipo` |
+| 3. Equipo completo | `AGENTE_MODO=equipo` en el servidor, login (C5) y presupuesto por equipo (C6); revocar los `GITHUB_TOKEN` personales de los repos del equipo | Ningun PR del equipo abierto con token personal en 2 semanas; consumo dentro del presupuesto | Apagar el servidor y encender los agentes locales (sus datos siguen ahi) |
+| 4. Limpieza | Retirar la ruta individual para proyectos con equipos (agentes locales en `personal` o apagados) | README y `ejemplo.env` con la variante servidor | Igual que la fase 3 |

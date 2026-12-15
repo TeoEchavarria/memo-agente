@@ -1,6 +1,9 @@
 """python -m agente            -> bucle permanente (lo que corre en Docker)
    python -m agente --una     -> una corrida de Google Tasks ahora y sale (para probar)
-   python -m agente --job K   -> corre el job K ahora y sale"""
+   python -m agente --job K   -> corre el job K ahora y sale
+   python -m agente --exportar migra.tar.gz [--proyectos a,b]           -> C7: empaqueta hilos y estado de esta instalacion
+   python -m agente --importar migra.tar.gz --origen LOGIN [--dry-run]  -> C7: los fusiona en el servidor del equipo
+   python -m agente --revertir LOGIN [--dry-run]                         -> C7: deshace las importaciones de LOGIN"""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +39,16 @@ def main() -> None:
     ap.add_argument("--una", action="store_true", help="una sola corrida de Google Tasks ahora")
     ap.add_argument("--job", metavar="CLAVE", help="corre ese job ahora y sale")
     ap.add_argument("--politica", action="store_true", help="muestra la politica efectiva (agente.yml) y sale")
+    ap.add_argument("--exportar", metavar="ARCHIVO", help="C7: exporta hilos y estado a un .tar.gz y sale")
+    ap.add_argument("--proyectos", metavar="A,B", help="con --exportar: solo los hilos de esos proyectos")
+    ap.add_argument("--importar", metavar="ARCHIVO", help="C7: importa un .tar.gz exportado (requiere --origen) y sale")
+    ap.add_argument("--origen", metavar="LOGIN", help="login de la persona de la que vienen los datos")
+    ap.add_argument("--revertir", metavar="LOGIN", help="C7: deshace las importaciones de ese login y sale")
+    ap.add_argument("--dry-run", action="store_true", help="con --importar/--revertir: solo informa, no escribe")
     args = ap.parse_args()
+    if args.exportar or args.importar or args.revertir:
+        _migrar(args)
+        return
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     d = secretos.directorio()
     if args.politica or args.una or args.job:
@@ -65,6 +77,24 @@ def main() -> None:
         if not api.lista:
             log.warning("no hay fuentes de tareas: conecta una en Connections (Google Tasks, GitHub Projects, Azure DevOps o Memo). Los jobs siguen activos.")
         programador.bucle_jobs(cfg, api, pol, parar=lambda: _marca(d) != marca)
+
+
+def _migrar(args) -> None:
+    import json
+    from . import migracion
+    cfg = Config.desde_entorno()
+    if args.exportar:
+        ps = [x.strip() for x in (args.proyectos or "").split(",") if x.strip()] or None
+        Path(args.exportar).write_bytes(migracion.exportar(cfg.workdir, cfg.ajustes_dir, ps))
+        print(f"exportado: {args.exportar}")
+        return
+    if args.importar:
+        if not args.origen:
+            raise SystemExit("--importar requiere --origen <login>")
+        inf = migracion.importar(cfg.workdir, Path(args.importar).read_bytes(), args.origen, dry_run=args.dry_run)
+    else:
+        inf = migracion.revertir(cfg.workdir, args.revertir, dry_run=args.dry_run)
+    print(json.dumps(inf, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
