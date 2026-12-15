@@ -175,6 +175,16 @@ def login_github(env: dict, code: str, redirect_uri: str) -> str:
     return login
 
 
+def lista_ambientes(d: Path, semillas: Path) -> dict:
+    """D2: la cadena de ramas de cada proyecto con las reglas de su ambiente (sin cadena: solo la rama base como dev)."""
+    out = []
+    for p in proyectos.cargar_proyectos(semillas, d).values():
+        out.append({"project": p.id, "auto_validate": p.auto_validate, "configured": bool(p.ramas),
+                    "branches": [{"nombre": r.nombre, "ambiente": r.ambiente, "auto_merge": r.auto_merge, "auto_validate": r.auto_validate,
+                                  "autorizacion": r.autorizacion} for r in p.cadena]})
+    return {"environments": out}
+
+
 def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
     ps = proyectos.cargar_proyectos(semillas, d)
     tallas = proyectos.cargar_tallas(semillas)
@@ -727,6 +737,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
+            if ruta == "/environments" and metodo == "GET":
+                return 200, lista_ambientes(d, semillas)
             mb = re.fullmatch(r"/teams/([a-z][a-z0-9_-]{0,40})/budget", ruta)
             if mb and metodo == "PUT":                                   # C6: tope por equipo (se suma al global)
                 m_eq, err = equipos.leer(d)
@@ -755,6 +767,19 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     login = yo_actual(d, env, semillas, equipos.cargar_equipos(d))
                     hs = [h for h in hs if h["universal"] or (login and h.get("owner") == login)]
                 return 200, {"threads": hs}
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/active", ruta)
+            if m and metodo == "GET":                                   # D3: tickets activos con avance, responsables e iteracion
+                from . import avance, fuentes as F
+                ps = proyectos.cargar_proyectos(semillas, d)
+                filas = []
+                for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
+                    if hasattr(f, "filas_avance"):
+                        filas += f.filas_avance()
+                grupos = avance.activos(filas)
+                for g in grupos:                                        # solo lo del proyecto: la epica o alguno de sus hijos lo nombra
+                    g["items"] = [i for i in g["items"] if any(getattr(proyectos.resolver(str(t), ps).proyecto, "id", None) == m.group(1)
+                                                               for t in [i["title"]] + [c["title"] for c in i.get("children", [])])]
+                return 200, {"project": m.group(1), "iterations": [g for g in grupos if g["items"]]}
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
             if m and metodo == "PUT":
                 c = self._cuerpo()
@@ -776,6 +801,17 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 secretos.borrar_token_proyecto(d, m.group(1))
                 log.info("project %s deleted", m.group(1))
                 return 200, lista_proyectos(d, semillas)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/(environments|promote)", ruta)
+            if m and (metodo, m.group(2)) in (("GET", "environments"), ("POST", "promote")):   # D4: panel Ambientes
+                from . import panel_ambientes as PA
+                try:
+                    if metodo == "GET":
+                        return 200, PA.vista(d, semillas, env, m.group(1))
+                    res = PA.promover(d, semillas, env, m.group(1), self._cuerpo())
+                except KeyError:
+                    raise Falta("Project not found.") from None
+                log.info("promote %s: %s", m.group(1), res.get("motivo"))
+                return 200, res
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}

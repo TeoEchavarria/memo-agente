@@ -21,6 +21,8 @@ log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
+CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que guarda sincronizar() para el panel de activos
+
 
 class FuenteTablero(Fuente):
     prefijo = "x-"
@@ -106,11 +108,13 @@ class FuenteTablero(Fuente):
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
             if loc is None:
+                dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})
                 if nombre == listo:
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
                                        estado="nueva", resumen="", accion=None, estado_tablero=nombre, estado_desde=ahora(), visto=lectura, **dueno)
                     nuevas += 1
                 continue
+            dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})   # D3: iteracion y sub-tickets, se refrescan en cada lectura
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
@@ -223,7 +227,7 @@ class FuenteTablero(Fuente):
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""),
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
-                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url")}
+                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url"), "iteracion": t.get("iteracion")}
 
     def _vista_en_vivo(self) -> list[dict]:
         locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
@@ -234,7 +238,26 @@ class FuenteTablero(Fuente):
             if loc:
                 out.append(self._fila(loc))
             elif (it.get("estado") or "").strip().lower() == listo:
-                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": ""})
+                out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": None, "resumen": "",
+                            "iteracion": it.get("iteracion")})
+        return out
+
+    def filas_avance(self) -> list[dict]:
+        """Todos los items del tablero (no solo los de `listo`) con lo que usa `avance.activos` (D3). En vivo; sin red, lo del almacen."""
+        locales = self.almacen.tareas()
+        try:
+            items = self._items()
+        except Exception:  # noqa: BLE001 - sin red o sin token: lo ultimo sincronizado
+            return [{**t, "clave": self.clave_estado(t.get("estado_tablero")), "spent": int(t.get("tokens") or 0)}
+                    for k, t in locales.items() if k.startswith(self.prefijo)]
+        ctx = self._contexto_dueno() if self.con_dueno else None
+        out = []
+        for it in items:
+            tid, titulo = self._tid(it["key"]), self._titulo(it)
+            loc = locales.get(tid) or {}
+            owner = self._dueno(titulo, it.get("asignados"), ctx).owner if ctx is not None else loc.get("owner")
+            out.append({"id": tid, "titulo": titulo, "url": it.get("url"), "clave": self.clave_estado(it.get("estado")), "estado_tablero": it.get("estado"),
+                        "estado": loc.get("estado"), "owner": owner, "spent": int(loc.get("tokens") or 0), **{k: it.get(k) for k in CAMPOS_AVANCE}})
         return out
 
     def estado(self) -> dict:

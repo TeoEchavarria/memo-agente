@@ -37,6 +37,15 @@ def rama_de(t: dict) -> str:
     return "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
 
 
+def _anotar_merge(p, url_pr: str, checks_ok: bool, ev: dict | None = None) -> bool:
+    """Lee las reglas del ambiente de la primera rama (no un `auto_validate` global) y deja en el evento si el PR puede
+    fusionarse solo o por que no. No fusiona: devuelve la decision."""
+    ok, motivo = proyectos.merge_automatico(p, checks_ok)
+    if p.ramas:
+        eventos.emitir("promocion", ("Eligible for " if ok else "Not auto-merged: ") + motivo, recurso=url_pr, **(ev or {}))
+    return ok
+
+
 def _token(cfg, p) -> str:
     import os
     return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
@@ -405,6 +414,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
         raise _Fin(responder("espera_usuario", f"The change passed the checks but I could not publish it: {e}\nIt is committed on branch {rama}.", False)) from None
     if ent["pr"]:
         eventos.emitir("pr", f"Draft pull request opened: {ent['pr']}", recurso=ent["pr"], **ev)
+        _anotar_merge(v, ent["pr"], res.ok, ev)
         if con_hilo():
             hilos.anadir(p.id, tid, "sistema", f"PR {ent['pr']} · {aut['linea']}", "hito")
     else:

@@ -46,6 +46,16 @@ PAT con Work Items (lectura y escritura). Los estados dependen del proceso del p
 se configuran en la fuente; un estado vacio no mueve el item (solo comenta). Etiqueta `repo:<alias>` en el work item elige el repo.
 Verifica el `api-version` de comentarios (`7.1-preview.4`) contra tu organizacion: aun no se probo en vivo.
 
+## Ambientes
+Un ambiente es una rama de la cadena del proyecto (`ramas` en `PUT /projects/<id>`, máx. 6) con sus reglas, no un servidor:
+`{"nombre", "ambiente": dev|pruebas|prod|otro, "auto_merge", "auto_validate", "autorizacion": ninguna|persona}`.
+- **dev** (la primera): su `auto_validate` es el del proyecto. Con `auto_merge` (y checks en verde si `auto_validate`) el PR del
+  agente queda marcado como fusionable solo (evento `promocion`).
+- **pruebas** (entre dev y prod): antes de promoverse corre los comandos `validar` del repo; si fallan, no se promueve y el motivo queda en el evento.
+- **prod** (solo la última): nunca se promueve sola; exige la autorización de una persona, sea cual sea el resto de ajustes.
+- Proyectos sin `ramas` se leen igual: solo `rama_base` como dev. Cadenas antiguas sin `ambiente`: la primera es dev y la última prod;
+  el `auto_validate` global pasa a la primera rama. `GET /environments` devuelve la cadena de cada proyecto.
+
 ## Migrar a equipo (individual → agente compartido)
 Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).
 El PR lo abre el bot, asi que el agente dice quien lo pidio: linea `Pedido por: @<owner>` arriba del cuerpo del PR y en el hilo,
