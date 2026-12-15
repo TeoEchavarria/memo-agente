@@ -26,6 +26,7 @@ class FuenteTablero(Fuente):
     prefijo = "x-"
     etiqueta = "Board"
     marca = MARCA                      # texto que identifica los comentarios del agente (Azure DevOps borra los comentarios HTML: usa uno visible)
+    con_dueno = False                  # el adaptador lee `asignados` y se calcula `owner` (C2); Azure DevOps aun no
 
     def __init__(self, cfg, spec: dict, local):
         super().__init__(local)
@@ -75,12 +76,22 @@ class FuenteTablero(Fuente):
                 return f"[{p.id}]" if r.alias == p.alias_principal else f"[{p.id}][{r.alias}]"
         return f"[{repo.split('/')[-1].lower()}]"
 
+    def _contexto_dueno(self) -> tuple[dict, object]:
+        from .. import equipos, proyectos
+        return proyectos.cargar_proyectos(self.cfg.config_dir, self.cfg.ajustes_dir), equipos.cargar_equipos(self.cfg.ajustes_dir)
+
+    def _dueno(self, titulo: str, asignados, ctx=None):
+        from .. import equipos, proyectos
+        ps, m = ctx or self._contexto_dueno()
+        return equipos.dueno(asignados or [], proyectos.resolver(titulo or "", ps).proyecto, m, self.spec.get("owner"))
+
     def sincronizar(self) -> dict:
         try:
             items = self._items()
         except ErrorFuente as e:
             self.almacen.modificar(lambda d: d["meta"].update(error=str(e)[:300], error_en=ahora()))
             raise
+        ctx = self._contexto_dueno() if self.con_dueno else None
         listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
         nuevas, vistos = 0, set()
         lectura = uuid.uuid4().hex[:10]                         # identifica ESTA lectura: lo que no aparece en ella no se trabaja, pero tampoco se borra
@@ -90,13 +101,17 @@ class FuenteTablero(Fuente):
             nombre = (it.get("estado") or "").strip().lower()
             loc = self.almacen.get(tid)
             titulo = self._titulo(it)
+            dueno: dict = {}
+            if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
+                d = self._dueno(titulo, it.get("asignados"), ctx)
+                dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
             if loc is None:
                 if nombre == listo:
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
-                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, visto=lectura)
+                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, visto=lectura, **dueno)
                     nuevas += 1
                 continue
-            cambios: dict = {}
+            cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
                 cambios["estado_tablero"] = nombre
@@ -149,7 +164,7 @@ class FuenteTablero(Fuente):
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
-                            "intentos": t.get("intentos", 0), "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
+                            "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []), "hilo":[{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
         return out
 
     def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
@@ -168,8 +183,12 @@ class FuenteTablero(Fuente):
         t = self.almacen.get(tarea_id)
         extra = "\n\nReply SI or NO in a comment." if estado == "necesita_ok" else ("\n\nAnswer in a comment." if estado == "espera_usuario" else "")
         destino = {"hecha": "revision", "ya_esta": "hecho", "espera_usuario": "pregunta", "necesita_ok": "pregunta"}[estado]
+        menciones = ""
+        if self.con_dueno and estado in ("espera_usuario", "necesita_ok") and (t.get("asignados") or t.get("owner_origen")):
+            # solo logins que salieron de `assignees` o de equipos.json (los valida `equipos.dueno`), nunca texto libre
+            menciones = "".join(f"@{x} " for x in self._dueno(t.get("titulo", ""), t.get("asignados")).notificar)
         try:
-            self._comentar(t, f"{self.marca}\n**[{estado}]** {mensaje}{extra}")
+            self._comentar(t, f"{self.marca}\n{menciones}**[{estado}]** {mensaje}{extra}")
             nuevo = self.estados.get(destino)
             if nuevo:
                 self._mover(t, nuevo)
@@ -192,7 +211,8 @@ class FuenteTablero(Fuente):
     @staticmethod
     def _fila(t: dict) -> dict:
         return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
-                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", "")}
+                "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""),
+                "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or [])}
 
     def _vista_en_vivo(self) -> list[dict]:
         locales, listo = self.almacen.tareas(), self.estados["listo"].lower()

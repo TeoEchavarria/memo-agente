@@ -10,6 +10,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from .proyectos import ID
 
@@ -172,3 +173,42 @@ def proyectos_de(m: Modelo, login: str, proyectos: dict) -> list[str]:
     """Proyectos cuyo `equipos` incluye alguno de los equipos de `login`."""
     mios = set(equipos_de(m, login))
     return [pid for pid, p in proyectos.items() if mios & set(getattr(p, "equipos", ()))]
+
+
+# ------------------------------------------------------------------ dueño de un ticket (C2, `docs/propuestas/equipos-identidad.md`)
+class Dueno(NamedTuple):
+    owner: str | None
+    origen: str                   # assignee | assignee_fuera | desconocido | lead | personal
+    notificar: list[str]          # logins a mencionar con @ (vacío = como hoy, sin mención)
+    validadores: list[str]        # informativo hasta C5: no bloquea aprobaciones
+
+
+def _unicos(xs) -> list[str]:
+    out: list[str] = []
+    for x in xs:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def dueno(asignados, proyecto, m: Modelo, owner_fuente: str | None = None) -> Dueno:
+    """Quién es el dueño del ticket, a quién se pregunta y quién valida. Pura: sin red ni archivos.
+    `asignados` en el orden de GitHub; `proyecto` es el `Proyecto` resuelto por el título (o None)."""
+    asignados = _unicos(a for a in (str(x or "").strip().lower() for x in (asignados or [])) if LOGIN.fullmatch(a))
+    eqs = [e for e in getattr(proyecto, "equipos", ()) if e in m.equipos]
+    if not eqs:                                                 # proyecto personal, sin proyecto o con equipos borrados: como hoy
+        if getattr(proyecto, "equipos", ()):
+            log.warning("project %s points to unknown teams; treated as personal", getattr(proyecto, "id", "?"))
+        return Dueno(asignados[0] if asignados else ((owner_fuente or "").strip().lower() or None), "personal", [], [])
+    ls = _unicos(x for e in eqs for x in leads(m, e))
+    if not asignados:
+        return Dueno(None, "lead", ls, ls)
+
+    def es_miembro(login: str) -> bool:
+        return any(rol_en(m, login, e) in ("lead", "dev") for e in eqs)
+
+    owner = asignados[0]
+    origen = "assignee" if es_miembro(owner) else ("assignee_fuera" if owner in m.personas else "desconocido")
+    notificar = _unicos(asignados + ([] if origen == "assignee" else ls))
+    validadores = _unicos([a for a in asignados if es_miembro(a)] + ls)
+    return Dueno(owner, origen, notificar, validadores)

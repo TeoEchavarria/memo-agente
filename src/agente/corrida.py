@@ -22,7 +22,7 @@ MAX_FALLOS = 2          # tras esto se le avisa a Teo en vez de reintentar para 
 
 def _tarea_para_prompt(t: dict) -> dict:
     return {"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"],
-            "accion_propuesta": t.get("accion"),
+            "accion_propuesta": t.get("accion"), **({"owner": t["owner"]} if t.get("owner") else {}),
             "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in t.get("hilo", [])]}
 
 
