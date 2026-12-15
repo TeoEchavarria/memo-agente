@@ -56,6 +56,7 @@ ESQUEMA_RESULTADO = {
         "supuestos": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 200}},
         "avisos": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 200}},
         "verificar": {"type": "string", "maxLength": 240},
+        "siguientes": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 200}},
         "accion": {
             "type": "object", "additionalProperties": False, "required": ["tipo", "resumen", "detalle"],
             "properties": {"tipo": {"type": "string"}, "resumen": {"type": "string", "maxLength": 400},

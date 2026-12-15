@@ -21,7 +21,7 @@ import httpx
 from .base import ErrorFuente, Fuente
 from .estados import (ABIERTOS, CERRADOS, PARA_EL_AGENTE, RESPUESTA, RESULTADOS, decision_de, partir_notas, respuesta_de,
                       resumen_de, unir_notas)
-from .local import Almacen, ahora, escribir_json, leer_json
+from .local import Almacen, ahora, escribir_json, leer_json, recordar_vivo, vivo_vigente
 
 log = logging.getLogger("agente.fuentes.google")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -238,7 +238,16 @@ class GoogleTasksFuente(Fuente):
             if estado == "hecha" and prs:
                 self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or resumen_de(mensaje))[:1800],
                                                       "titular": str(cuerpo.get("hilo_titular") or "")[:140]})                                      # hay algo que revisar: la tarea de CLAUDE sale y nace una de VALIDAR
-                if self._crear_pendiente(t, "validacion", mensaje, prs=prs):
+                if cuerpo.get("auto_validar"):                       # el proyecto confia en los cambios: sin tarea de validar, se da por validada ya
+                    self._cerrar_pendiente(t)
+                    self._borrar_original(t)
+                    self.almacen.poner(tarea_id, validada=ahora(), auto_validada=True)
+                    if self.al_validar:
+                        try:
+                            self.al_validar(self.almacen.get(tarea_id))
+                        except Exception as e:  # noqa: BLE001 - la validacion ya quedo anotada; cerrar el hilo no debe tumbar el resultado
+                            log.warning("no pude cerrar el hilo de %s: %s", tarea_id, e)
+                elif self._crear_pendiente(t, "validacion", mensaje, prs=prs):
                     self._borrar_original(self.almacen.get(tarea_id))
                 else:
                     self._cerrar_pendiente(t)
@@ -358,6 +367,17 @@ class GoogleTasksFuente(Fuente):
         return n
 
     # ------------------------------------------------------------ responder desde la interfaz
+    def crear(self, titulo: str, notas: str = "") -> dict:
+        """Una tarea nueva en la lista de entrada (CLAUDE): el agente la toma en su siguiente vuelta, igual que si la hubieras escrito en Google Tasks."""
+        titulo = " ".join(str(titulo).split())[:200]
+        if not titulo:
+            raise ValueError("Write a title.")
+        lista = self._buscar_lista(self.lista)
+        if lista is None:
+            raise ErrorFuente(f"The Google Tasks list {self.lista} does not exist.")
+        nueva = self._req("POST", f"/lists/{lista['id']}/tasks", json={"title": titulo, "notes": str(notas or "").strip()[:1500]})
+        return {"id": PREFIJO + nueva["id"]}
+
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """Escribe en Google lo que el resolver del agente ya sabe leer: no hay una segunda via. El agente lo recoge en su siguiente vuelta."""
         if accion not in ("answer", "approve", "reject", "validate", "changes"):
@@ -409,7 +429,14 @@ class GoogleTasksFuente(Fuente):
             try:
                 self.sincronizar()
             except OSError:                                      # la interfaz monta /work de solo lectura: se lee Google en vivo y se mezcla
-                return {"items": self._vista_en_vivo()}
+                lista = self._buscar_lista(self.lista)
+                remotas = self._tareas_de(lista["id"]) if lista else []
+                recordar_vivo(self.id, remotas)
+                return {"items": self._vista_en_vivo(remotas)}
+        else:
+            vivo = vivo_vigente(self.id, self.almacen.meta())    # el Refresh de hace un momento aun no esta en el almacen: no volver a lo viejo
+            if vivo is not None:
+                return {"items": self._vista_en_vivo(vivo)}
         return {"items": self._vista_local()}
 
     def _vista_local(self) -> list[dict]:
@@ -428,14 +455,13 @@ class GoogleTasksFuente(Fuente):
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""), "awaiting": awaiting,
                 "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(p.get("pregunta") or "")[:400], "url": t.get("url") or ""}
 
-    def _vista_en_vivo(self) -> list[dict]:
+    def _vista_en_vivo(self, remotas: list[dict]) -> list[dict]:
         """Sin poder escribir en /work: lo que ya hay guardado (incluidos los tickets cuya tarea original se borro al procesarlos) mas lo que
-        Google trae de nuevo. Las tareas que el agente creo (validacion, pregunta) no son tickets: son la pregunta de uno que ya esta en la lista."""
-        lista = self._buscar_lista(self.lista)
+        Google trae de nuevo (`remotas`). Las tareas que el agente creo (validacion, pregunta) no son tickets: son la pregunta de uno que ya esta en la lista."""
         locales = self.almacen.tareas()
         del_agente = {(l.get("pendiente") or {}).get("task") for l in locales.values()}
         out = self._vista_local()
-        for t in self._tareas_de(lista["id"]) if lista else []:
+        for t in remotas:
             if not (t.get("title") or "").strip() or t.get("status") == "completed" or PREFIJO + t["id"] in locales or t["id"] in del_agente:
                 continue
             out.append({"id": PREFIJO + t["id"], "titulo": t["title"].strip(), "estado": "nueva", "intentos": 0, "ultima_corrida": None, "actualizado": t.get("updated"),

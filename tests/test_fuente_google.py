@@ -312,6 +312,25 @@ def test_vista_en_vivo_no_pierde_los_tickets_procesados_ni_cuenta_la_tarea_de_va
     assert next(i for i in items if i["id"] == "g-ORIG")["awaiting"] == "validacion"
 
 
+def test_con_auto_validar_no_nace_tarea_de_validar_y_el_hilo_se_cierra_solo(mundo):
+    g, f = mundo["g"], mundo["f"]
+    cerradas = []
+    f.al_validar = lambda t: cerradas.append(t)
+    a = g.nueva("L1", "[fime] [fime] #xs Cambiar categorias")
+    f.pendientes()
+    pr = "https://github.com/u/fime/pull/7"
+    f.resultado("g-" + a, {"estado": "hecha", "mensaje": "Listo. Draft PR: " + pr, "avance": True, "prs": [pr], "hilo_resumen": "notas", "auto_validar": True})
+    assert g.tareas["L1"] == {} and g.tareas["L2"] == {}                          # ni queda la de CLAUDE ni nace una de validar: no hay nada que esperar
+    t = f.almacen.get("g-" + a)
+    assert t["estado"] == "hecha" and t["auto_validada"] is True and t["validada"] and not t.get("pendiente")
+    assert len(cerradas) == 1 and cerradas[0]["id"] == "g-" + a and cerradas[0]["auto_validada"]         # el callback cierra el hilo y mergea segun las ramas
+    f.al_validar = lambda t: (_ for _ in ()).throw(RuntimeError("github caido"))
+    b = g.nueva("L1", "[fime] [fime] #xs Otra")
+    f.pendientes()
+    f.resultado("g-" + b, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": [pr], "auto_validar": True})        # un fallo al cerrar no tumba el resultado
+    assert f.almacen.get("g-" + b)["auto_validada"] is True
+
+
 # ------------------------------------------------------------------ presupuesto local y carga de fuentes
 def test_presupuesto_local_impone_el_tope_y_registra_el_gasto(tmp_path):
     loc = Local(tmp_path / "w", tmp_path / "aj")

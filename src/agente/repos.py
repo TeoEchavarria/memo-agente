@@ -95,12 +95,14 @@ def archivos_cambiados(worktree: Path, p: Proyecto) -> list[str]:
     return sorted({x for x in (sal + "\n" + nuevos).splitlines() if x})
 
 
-def confirmar(worktree: Path, mensaje: str) -> bool:
-    """Commit de lo que el agente dejo sin confirmar. Devuelve si hizo commit."""
+def confirmar(worktree: Path, mensaje: str, trailer: str = "") -> bool:
+    """Commit de lo que el agente dejo sin confirmar. `trailer` (C7: `Requested-by: ...`) va como parrafo final; el autor
+    sigue siendo el agente, no se suplanta a nadie. Devuelve si hizo commit."""
     if not git(["status", "--porcelain"], worktree):
         return False
     git(["add", "-A"], worktree)
-    git(["-c", "user.name=Claude (agente de Teo)", "-c", "user.email=noreply@anthropic.com", "commit", "-m", mensaje[:200]], worktree)
+    extra = ["-m", trailer.replace("\n", " ")[:300]] if trailer else []
+    git(["-c", "user.name=Claude (agente de Teo)", "-c", "user.email=noreply@anthropic.com", "commit", "-m", mensaje[:200], *extra], worktree)
     return True
 
 
@@ -123,6 +125,19 @@ def fusionar(worktree: Path, rama: str, mensaje: str) -> bool:
         if not conflictos(worktree):
             raise
         return False
+
+
+def alinear_con_remoto(worktree: Path, rama: str, token: str = "") -> None:
+    """Trae `origin/<rama>` y, si lo local no tiene nada que el remoto no tenga (un worktree reutilizado de una entrega anterior), lo deja igual: asi se
+    trabaja sobre lo ultimo que hay en el PR. Si hay commits locales sin empujar se conservan."""
+    git(["fetch", "origin", rama], worktree, token)
+    try:
+        git(["merge-base", "--is-ancestor", "HEAD", f"origin/{rama}"], worktree)
+    except ErrorGit:
+        return
+    if git(["status", "--porcelain"], worktree):
+        return
+    git(["reset", "--hard", f"origin/{rama}"], worktree)
 
 
 def conflictos(worktree: Path) -> list[str]:

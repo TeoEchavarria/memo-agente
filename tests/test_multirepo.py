@@ -55,7 +55,7 @@ def test_un_proyecto_con_dos_repos_y_los_segundos_corchetes():
 def test_formato_anterior_se_lee_como_un_repo_y_se_escribe_en_el_nuevo(tmp_path):
     (tmp_path / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "fime", "repo": "u/fime", "rama_base": "dev", "validar": ["pytest -q"]}]}))
     p = proyectos.cargar_proyectos(tmp_path, tmp_path)["fime"]
-    assert p.repos == (proyectos.Repo("fime", "u/fime", "dev", ("pytest -q",)),)
+    assert p.repos == (proyectos.Repo("fime", "u/fime", "dev", ("pytest -q",), "", (proyectos.Rama("dev", ambiente="dev"),)),)
     proyectos.guardar(tmp_path, tmp_path, "fime", {"repos": [{"repo": "u/fime", "rama_base": "dev"}, {"repo": "u/fime-backend"}], "ambientes": ["preview"]})
     d = json.loads((tmp_path / "proyectos.json").read_text())["proyectos"][0]
     assert [r["alias"] for r in d["repos"]] == ["fime", "backend"] and d["repo"] == "u/fime" and d["rama_base"] == "dev"

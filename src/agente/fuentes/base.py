@@ -42,6 +42,10 @@ class Fuente:
         """Responde desde la interfaz: accion = answer | approve | reject | validate | changes. Escribe donde el agente ya sabe leer."""
         raise ValueError("This source cannot be answered from here.")
 
+    def crear(self, titulo: str, notas: str = "") -> dict:
+        """Crea una tarea nueva en la fuente (un thread desde la interfaz): `titulo` ya trae `[proyecto] #talla`. Devuelve {id}."""
+        raise ValueError("New threads cannot be created in this source.")
+
     # --- presupuesto, horarios y "ejecutar ahora": compartidos por todas las fuentes directas
     def config(self) -> dict:
         return self.local.config()

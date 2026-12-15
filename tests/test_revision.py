@@ -326,3 +326,97 @@ def test_el_login_de_los_runs_huerfanos_no_toca_los_vivos_si_no_es_el_bucle_perm
     (cfg.workdir / "jobs-estado.json").write_text(json.dumps({"jobs": {"j": {"runs": [{"id": "r", "inicio": "2026-12-11T15:00:00+00:00", "fin": None, "estado": "Running", "tareas": []}]}}}))
     programador.bucle_jobs(cfg, Api(), POL, dormir=lambda s: None, vueltas=1)         # sin `parar` (pruebas / CLI): no se cierra nada
     assert json.loads((cfg.workdir / "jobs-estado.json").read_text())["jobs"]["j"]["runs"][0]["estado"] == "Running"
+
+
+# ------------------------------------------------------------------ las fuentes se ponen al dia sin correr el job
+def _bucle_con_sync(tmp_path, monkeypatch, dormir, pasos_max=8):
+    from agente import programador
+    from test_runner import Api, montar
+    llamadas, sync = [], {"n": 0}
+    monkeypatch.setattr(runner, "correr_job", lambda ctx, j, d, *a, **k: llamadas.append((j.clave, d)) or {"id": "1", "estado": "Succeeded", "usd": 0, "tokens": 0, "reintentar": False})
+    monkeypatch.setattr(programador, "_sincronizar_fuentes", lambda cfg: sync.__setitem__("n", sync["n"] + 1))
+    cfg, por, ctx = montar(tmp_path, """resources:
+  jobs:
+    memo_agent:
+      name: memo-agent
+      tasks: [{task_key: a, notebook_task: {notebook_path: ./p/a.md}}]
+""", {"p/a.md": "x"})
+    pasos = {"n": 0}
+
+    def paso(s):
+        pasos["n"] += 1
+        dormir(cfg, pasos["n"])
+    programador.bucle_jobs(cfg, Api(), POL, dormir=paso, vueltas=2, parar=lambda: pasos["n"] > pasos_max)
+    return llamadas, sync
+
+
+def test_el_bucle_pone_al_dia_las_fuentes_en_cada_vuelta_sin_correr_el_job(tmp_path, monkeypatch):
+    llamadas, sync = _bucle_con_sync(tmp_path, monkeypatch, lambda cfg, n: None, pasos_max=40)
+    assert sync["n"] == 2 and llamadas == []                                           # una lectura por vuelta: la pantalla ve GitHub aunque el job no toque
+
+
+def test_un_pedido_de_sincronizacion_pone_al_dia_las_fuentes_enseguida_y_no_corre_el_job(tmp_path, monkeypatch):
+    from agente import declaracion
+
+    def dormir(cfg, n):
+        if n == 2:
+            declaracion.pedir_sincronizacion(cfg.ajustes_dir)                           # el Refresh de la pantalla
+    llamadas, sync = _bucle_con_sync(tmp_path, monkeypatch, dormir)
+    assert llamadas == [] and sync["n"] >= 2                                           # una vuelta normal + la del pedido, sin gastar una corrida
+
+
+def test_sincronizar_fuentes_sigue_con_las_demas_si_una_falla(monkeypatch, tmp_path):
+    from agente import fuentes, programador
+    vistas = []
+
+    class Rota:
+        id = "rota"
+
+        def sincronizar(self):
+            raise RuntimeError("token vencido")
+
+    class Buena:
+        id = "buena"
+
+        def sincronizar(self):
+            vistas.append("buena")
+
+    class Memo:                                                                           # sin sincronizar: se salta
+        id = "memo"
+    monkeypatch.setattr(fuentes, "cargar", lambda cfg: type("F", (), {"lista": [Rota(), Memo(), Buena()]})())
+    programador._sincronizar_fuentes(Config(memo_url="x", workdir=tmp_path / "w", ajustes_dir=tmp_path / "a"))
+    assert vistas == ["buena"]
+
+
+# ------------------------------------------------------------------ auto-validate: "solo prompts, confio en los cambios"
+def _con_auto_validate(mundo, valor=True):
+    ruta = mundo["cfg"].ajustes_dir / "proyectos.json"
+    d = json.loads(ruta.read_text())
+    d["proyectos"][0]["auto_validate"] = valor
+    ruta.write_text(json.dumps(d))
+
+
+def test_con_auto_validate_la_entrega_se_marca_para_validarse_sola_y_el_hilo_lo_dice(mundo, monkeypatch):
+    from agente.hilos import Hilos
+    _con_auto_validate(mundo)
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")
+    cuerpo = api.resultados[0][1]
+    assert cuerpo["estado"] == "hecha" and cuerpo["prs"] and cuerpo["auto_validar"] is True
+    textos = [m["texto"] for m in Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")]
+    assert any("Auto-validate is on" in t for t in textos) and not any("Waiting for the user" in t for t in textos)
+
+
+def test_sin_auto_validate_nada_cambia(mundo, monkeypatch):
+    agente_falso(monkeypatch, {"decision": "simple", "resumen": "x"}, [])
+    api = ApiConValidacion(tareas=[tarea("[fime] #xs Cambiar categorias")])
+    corrida.correr(mundo["cfg"], api, POL, "programada")
+    assert "auto_validar" not in api.resultados[0][1]
+
+
+def test_cerrar_una_entrega_auto_validada_lo_deja_dicho_en_el_hilo(mundo):
+    from agente.hilos import Hilos
+    ok = flujo.cerrar_validada(mundo["cfg"], {"id": "T9", "titulo": "[fime] #xs Algo", "auto_validada": True, "entrega": {"prs": [], "resumen": "Hecho"}})
+    ms = [m["resumen"] for m in Hilos(mundo["cfg"].hilos_dir).leer("fime", "T9")]
+    assert ok and "Auto-validated · checks passed" in ms and not any("Your reply" in x for x in ms)

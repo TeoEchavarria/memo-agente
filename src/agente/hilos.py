@@ -101,6 +101,23 @@ class Hilos:
                 f.write(json.dumps(m, ensure_ascii=False) + "\n")
         return m
 
+    def abrir(self, proyecto: str, hilo: str, owner: str | None = None) -> None:
+        """Crea el hilo con su cabecera (`owner`, C3) si aun no existe. La cabecera no tiene `texto`: `leer()` la ignora."""
+        r = self._ruta(proyecto, hilo)
+        with _cerrojo:
+            if r.exists():
+                return
+            r.parent.mkdir(parents=True, exist_ok=True)
+            r.write_text(json.dumps({"cabecera": 1, "owner": (owner or "").strip().lower() or None}) + "\n", encoding="utf-8")
+
+    def owner(self, proyecto: str, hilo: str) -> str | None:
+        try:
+            with self._ruta(proyecto, hilo).open(encoding="utf-8") as f:
+                c = json.loads(f.readline() or "{}")
+        except (OSError, ValueError):
+            return None
+        return c.get("owner") if isinstance(c, dict) and c.get("cabecera") else None
+
     def _todos(self, proyecto: str, hilo: str) -> list[dict]:
         try:
             lineas = self._ruta(proyecto, hilo).read_text(encoding="utf-8").splitlines()
@@ -182,5 +199,6 @@ class Hilos:
             primero = next((m["texto"] for m in ms if m.get("de") == "usuario"), "")
             out.append({"id": p.stem, "mensajes": len(ms), "ultimo": ms[-1]["t"] if ms else "",
                         "cerrado": bool(ms) and ms[-1].get("tipo") == "cierre", "universal": p.stem == UNIVERSAL,
-                        "tema": ficha.get("tema") or frase(limpiar_titulo(primero.splitlines()[0] if primero else ""), 60)})
+                        "tema": ficha.get("tema") or frase(limpiar_titulo(primero.splitlines()[0] if primero else ""), 60),
+                        "owner": self.owner(proyecto, p.stem)})
         return out

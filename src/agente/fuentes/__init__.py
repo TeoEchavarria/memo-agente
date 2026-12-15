@@ -83,9 +83,12 @@ def construir(spec: dict, cfg, local: Local):
         return GoogleTasksFuente(cfg, spec, local, al_validar=_cerrar_hilo(cfg))
     if tipo == "github_projects":
         from .github_projects import GithubProjectsFuente
-        return GithubProjectsFuente(cfg, spec, local)
-    from .azure_devops import AzureDevopsFuente
-    return AzureDevopsFuente(cfg, spec, local)
+        f = GithubProjectsFuente(cfg, spec, local)
+    else:
+        from .azure_devops import AzureDevopsFuente
+        f = AzureDevopsFuente(cfg, spec, local)
+    f.al_validar = _cerrar_hilo(cfg)
+    return f
 
 
 def cargar(cfg) -> Fuentes:
@@ -99,7 +102,7 @@ def cargar(cfg) -> Fuentes:
 _CAMPOS = {
     "memo": (),
     "google_tasks": ("lista", "siguientes"),
-    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto"),
+    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar", "reclamo_minutos", "limite_item"),
     "azure_devops": ("organizacion", "proyecto", "wiql", "estados", "proyecto_agente", "repo_defecto"),
 }
 _ESTADOS = ("listo", "en_curso", "pregunta", "revision", "hecho")
@@ -120,10 +123,19 @@ def validar_spec(fid: str, cuerpo: dict) -> dict:
         v = cuerpo.get(k)
         if v in (None, "", {}):
             continue
+        if k in ("compartido", "toma_sin_asignar"):        # E1: interruptores del proyecto compartido (apagados por defecto)
+            if v is True or str(v).strip().lower() in ("1", "true", "si", "sí", "yes", "on"):
+                spec[k] = True
+            continue
         if k == "estados":
             if not isinstance(v, dict) or not all(a in _ESTADOS and isinstance(b, str) and len(b) <= 60 for a, b in v.items()):
                 raise ValueError("States must map " + ", ".join(_ESTADOS) + " to a column or state name.")
             spec[k] = {a: b.strip() for a, b in v.items()}
+        elif k == "reclamo_minutos":                       # E2: minutos sin latido para que un reclamo caduque
+            try:
+                spec[k] = max(1, min(int(v), 24 * 60))
+            except (TypeError, ValueError):
+                raise ValueError("Claim minutes must be a number.") from None
         elif k == "numero":
             try:
                 spec[k] = int(v)

@@ -53,3 +53,21 @@ def test_tallas_y_escalado(tmp_path):
     t = P.cargar_tallas(P.RAIZ_CONFIG)
     assert not t["xs"].valorar and t["l"].agentes == 4 and t["m"].revisor
     assert P.subir_talla("xs") == "s" and P.subir_talla("l") == "l"
+
+
+def test_equipos_ida_y_vuelta(tmp_path):
+    ps = cargar(tmp_path)
+    assert ps["memo"].equipos == ()                                   # proyectos.json de hoy, sin `equipos`: personal
+    p = P.guardar(tmp_path / "c", tmp_path / "a", "fime", {"repo": "TeoEchavarria/fime", "equipos": ["plataforma", "movil"]})
+    assert p.equipos == ("plataforma", "movil")
+    otra = P.cargar_proyectos(tmp_path / "c", tmp_path / "a")
+    assert otra["fime"].equipos == ("plataforma", "movil") and otra["web"].equipos == ()
+    assert P._a_dict(otra["fime"])["equipos"] == ["plataforma", "movil"]
+    assert otra["fime"].vista(otra["fime"].repos[0]).equipos == ("plataforma", "movil")
+
+
+def test_equipos_invalidos_en_validar():
+    import pytest
+    for malo in (["Malo!"], ["a", "a"], "plataforma", [f"e{i}" for i in range(11)]):
+        with pytest.raises(ValueError, match="Teams"):
+            P.validar("web", {"repo": "a/b", "equipos": malo})

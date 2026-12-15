@@ -16,7 +16,7 @@ from . import repos, secretos
 from .proyectos import Proyecto
 
 PROHIBIDOS = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa", "id_ed25519",
-              ".github/workflows/*", ".git/*")
+              ".github/workflows/*", ".git/*", ".memo-agente.yml", ".memo-agente.yaml")   # el agente no edita sus propias reglas (docs/ambientes.md)
 SECRETOS = (
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"), "private key"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key"),
@@ -48,8 +48,10 @@ def _c(nombre: str, ok: bool, detalle: str = "") -> dict:
     return {"nombre": nombre, "ok": ok, "detalle": detalle[:400]}
 
 
-def archivos_prohibidos(archivos: list[str]) -> list[str]:
-    return [a for a in archivos if any(fnmatch.fnmatch(a, p) or fnmatch.fnmatch(Path(a).name, p) for p in PROHIBIDOS)]
+def archivos_prohibidos(archivos: list[str], extra: tuple[str, ...] = ()) -> list[str]:
+    """Los de siempre MAS los `validaciones.archivos_prohibidos` del `.memo-agente.yml` (se suman, nunca se quitan) y el propio archivo de configuracion."""
+    pats = PROHIBIDOS + tuple(extra)
+    return [a for a in archivos if any(fnmatch.fnmatch(a, p) or fnmatch.fnmatch(Path(a).name, p) for p in pats)]
 
 
 def secretos_en(diff: str) -> list[str]:
@@ -76,12 +78,13 @@ def comprobar(worktree: Path, p: Proyecto, timeout: int = 600) -> Resultado:
     except repos.ErrorGit as e:
         return Resultado([_c("diff", False, str(e))])
     r.comprobaciones.append(_c("changes", bool(archivos), "" if archivos else "the agent changed nothing"))
-    malos = archivos_prohibidos(archivos)
+    malos = archivos_prohibidos(archivos, tuple(p.prohibidos_extra) + ((p.config_path,) if p.config_path else ()))
     r.comprobaciones.append(_c("forbidden files", not malos, ", ".join(malos)))
     s = secretos_en(diff)
     r.comprobaciones.append(_c("secrets scan", not s, ", ".join(s)))
     lineas = sum(1 for l in diff.splitlines() if l[:1] in "+-" and l[:3] not in ("+++", "---"))
-    r.comprobaciones.append(_c("diff size", lineas <= MAX_LINEAS, f"{lineas} changed lines (max {MAX_LINEAS})"))
+    tope = p.max_lineas or MAX_LINEAS                                  # `validaciones.max_lineas` del YAML, si lo define
+    r.comprobaciones.append(_c("diff size", lineas <= tope, f"{lineas} changed lines (max {tope})"))
     for cmd in p.validar:
         try:
             c = subprocess.run(shlex.split(cmd), cwd=worktree, env=_entorno_limpio(), capture_output=True, text=True, timeout=timeout)

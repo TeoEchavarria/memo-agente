@@ -8,7 +8,7 @@ async function pageUsage() {
   crumbs.innerHTML = "Settings / Usage";
   view.innerHTML = `<h1>Usage</h1><p class="sub">What the worker spends on Claude, by day and by job.</p>
     <div class="toolbar"><div class="seg" id="seg-days" role="group" aria-label="Period"></div></div>
-    <div class="panel" id="usage">${loading}</div><div id="budget"></div>`;
+    <div class="panel" id="usage">${loading}</div><div id="plan"></div><div id="budget"></div>`;
   const seg = $("#seg-days");
   const draw = async () => {
     seg.innerHTML = [7, 30, 90].map((d) => `<button type="button" data-d="${d}" aria-pressed="${usageState.days === d}">Last ${d} days</button>`).join("");
@@ -32,15 +32,44 @@ async function pageUsage() {
       </tbody></table></div>`;
   };
   await draw();
-  try {
-    const c = await getJson("/api/memo/config");
-    const meter = (label, used, cap) => cap ? `<div class="row"><span>${label}</span><div class="meter ${used / cap > 0.8 ? "hot" : ""}"><span style="width:${Math.min(100, (used / cap) * 100).toFixed(1)}%"></span></div><span class="num muted">${fmtInt(used)} / ${fmtInt(cap)} tokens</span></div>` : "";
-    $("#budget").innerHTML = `<h2 style="margin-top:22px">Token limits</h2><div class="panel budget">
-      ${meter("Last hour", c.ultima_hora?.tokens || 0, c.config?.tokens_hora)}${meter("Last 24 hours", c.ultimas_24h?.tokens || 0, c.config?.tokens_dia)}
-      <p class="hint" style="margin:10px 0 0">${c.permitido ? "The worker is allowed to run." : "The worker is blocked: " + esc(c.motivo || "limit reached")}. Limits are set in Memo (Claude → Settings).</p></div>`;
-  } catch (e) {
-    $("#budget").innerHTML = `<p class="hint" style="margin-top:18px">Token limits are not shown: Memo isn't connected. See <a href="#/connections">Connections</a>.</p>`;
-  }
+  /* Los topes del AGENTE (lo que lee /ajustes/agente-config.json), no los de Memo: subir el de Memo no desbloquea a este agente. */
+  const drawBudget = async () => {
+    try {
+      const c = await S.get("/agent/limits"), cf = c.config || {};
+      const meter = (label, used, cap) => cap ? `<div class="row"><span>${label}</span><div class="meter ${used / cap > 0.8 ? "hot" : ""}"><span style="width:${Math.min(100, (used / cap) * 100).toFixed(1)}%"></span></div><span class="num muted">${fmtInt(used)} / ${fmtInt(cap)} tokens</span></div>` : "";
+      const reanuda = c.reanuda ? ` It resumes by itself around ${new Date(parseFecha(c.reanuda)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : "";
+      const num = (name, label, v, step) => `<label class="field"><span>${label}</span><input type="number" name="${name}" min="0" step="${step}" value="${v}" ${readOnly ? "disabled" : ""}></label>`;
+      $("#budget").innerHTML = `<h2 style="margin-top:22px">Agent limits</h2><div class="panel budget">
+        ${meter("Last hour", c.ultima_hora?.tokens || 0, cf.tokens_hora)}${meter("Last 24 hours", c.ultimas_24h?.tokens || 0, cf.tokens_dia)}
+        <p class="hint" style="margin:10px 0 0">${c.plan ? `Your Claude plan limit was reached. The agent waits for the reset${c.reanuda ? ` (around ${new Date(parseFecha(c.reanuda)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})` : ""} and then runs what is queued by itself.` : c.permitido ? "The agent is allowed to run." : `The agent is paused: ${esc(c.motivo || "limit reached")}.${esc(reanuda)} Raise the limit to continue now.`}</p>
+        <form id="limits" class="row" style="gap:14px;flex-wrap:wrap;margin-top:12px">${num("tokens_hora", "Tokens per hour (0 = no limit)", cf.tokens_hora, 10000)}${num("tokens_dia", "Tokens per day (0 = no limit)", cf.tokens_dia, 50000)}${num("usd_corrida", "US$ per run", cf.usd_corrida, 0.5)}
+          <button class="btn primary small" type="submit" ${readOnly ? "disabled" : ""}>Save limits</button></form>
+        <p class="hint" style="margin:8px 0 0">These are the agent's own limits. The ones in Memo (Claude → Settings) only apply to Memo.</p></div>`;
+      $("#limits").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const f = ev.target.elements, btn = ev.target.querySelector("button");
+        btn.disabled = true;
+        try {
+          const r = await S.put("/agent/limits", { tokens_hora: f.tokens_hora.value, tokens_dia: f.tokens_dia.value, usd_corrida: f.usd_corrida.value });
+          toast(r.woken ? "Limits saved. The agent resumes now." : "Limits saved.");
+          await drawBudget();
+        } catch (e) { toast(e.message || "Could not save the limits."); btn.disabled = false; }
+      };
+    } catch (e) {
+      $("#budget").innerHTML = `<p class="hint" style="margin-top:18px">The agent's limits could not be read.</p>`;
+    }
+  };
+  await drawBudget();
+}
+
+/* E4: shared subscription. Paused label and tokens per hour of each instance (last 24 h). */
+function planLimitPanel(p) {
+  const head = p.paused ? `<span class="pill warn">${esc(p.label)}</span> until ${esc(new Date(p.until).toLocaleString())}${p.by ? ` · reached on ${esc(p.by)}` : ""}` : "Not paused: the subscription has quota.";
+  const hours = (p.agents.find((a) => a.hours) || { hours: [] }).hours.map((h) => h.hour);
+  const row = (a) => `<tr><td>${esc(a.id)}${a.me ? ' <span class="muted">(this one)</span>' : ""}</td>${a.hours ? a.hours.map((h) => `<td class="r num">${h.tokens ? fmtInt(h.tokens) : "·"}</td>`).join("") + `<td class="r num"><b>${fmtInt(a.hours.reduce((s, h) => s + h.tokens, 0))}</b></td>` : `<td colspan="${hours.length + 1}" class="muted">Spend not reported by this instance</td>`}</tr>`;
+  return `<h2 style="margin-top:22px">Plan limit (shared subscription)</h2><div class="panel budget"><p class="hint" style="margin:0 0 10px">${head}</p>
+    <div class="table-wrap"><table><thead><tr><th>Instance</th>${hours.map((h) => `<th class="r">${esc(h.slice(11, 13))}h</th>`).join("")}<th class="r">24 h</th></tr></thead>
+    <tbody>${p.agents.map(row).join("")}</tbody></table></div><p class="hint" style="margin:10px 0 0">Tokens per hour (UTC). Both instances share the same Claude subscription.</p></div>`;
 }
 
 function chart(rs, jobs, days, color) {
