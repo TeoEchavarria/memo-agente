@@ -82,10 +82,17 @@ def _equipo_vista(m: equipos.Modelo, e: equipos.Equipo) -> dict:
             "members": [{"login": x.login, "name": m.personas[x.login].nombre, "role": x.rol} for x in e.miembros]}
 
 
-def lista_equipos(d: Path, semillas: Path) -> dict:
+def lista_equipos(d: Path, semillas: Path, workdir: Path | None = None) -> dict:
+    """C6: cada equipo trae `budget` (tope editable) y `spend` (gastado 24 h / tope, agotado) y `owned` (proyectos que paga)."""
+    import os
+    from .fuentes.local import hace, leer_costes
     m, error = equipos.leer(d)
     ps = proyectos.cargar_proyectos(semillas, d)
-    return {"teams": [{**_equipo_vista(m, e), "projects": [p.id for p in ps.values() if e.id in p.equipos]} for e in m.equipos.values()],
+    desde = hace(24)
+    gasto = equipos.estado_presupuestos(m, leer_costes(workdir or Path(os.environ.get("WORKDIR", "/work")), desde), desde)
+    return {"teams": [{**_equipo_vista(m, e), "projects": [p.id for p in ps.values() if e.id in p.equipos],
+                       "owned": [p.id for p in ps.values() if equipos.equipo_dueno(p, m) == e.id],
+                       "budget": e.presupuesto or {}, "spend": gasto.get(e.id)} for e in m.equipos.values()],
             "people": [{"login": p.login, "name": p.nombre, "teams": equipos.equipos_de(m, p.login)} for p in m.personas.values()],
             "error": error or None}
 
@@ -287,8 +294,14 @@ def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, d
     act = actividad(d, env, semillas, sincronizar, sc)
     ahora = datetime.now(timezone.utc).replace(tzinfo=None)
     desde = (ahora - timedelta(days=dias)).isoformat(timespec="seconds")
-    out = equipos.vista_lider(act["tasks"], leer_costes(Path(env.get("WORKDIR", "/work")), desde), eqm, proyectos.cargar_proyectos(semillas, d),
-                              sc, desde, ahora.isoformat(timespec="seconds"), yo_actual(d, env, semillas, eqm), dias)
+    costes = leer_costes(Path(env.get("WORKDIR", "/work")), desde)
+    yo_login = yo_actual(d, env, semillas, eqm)
+    out = equipos.vista_lider(act["tasks"], costes, eqm, proyectos.cargar_proyectos(semillas, d),
+                              sc, desde, ahora.isoformat(timespec="seconds"), yo_login, dias)
+    # C6 (R8): coste por equipo dueno. En `all`/`mine`, los equipos donde soy lead (o todos si no lo soy de ninguno), sin duplicar.
+    mios = [e for e in eqm.equipos if yo_login in equipos.leads(eqm, e)]
+    ids = [sc] if sc in eqm.equipos else (mios or list(eqm.equipos))
+    out["by_team"] = equipos.totales_por_equipo(costes, ids, desde)
     out["errors"] = [s["error"] for s in act["sources"] if s.get("error")]
     out["read_at"] = act["read_at"]
     return out
@@ -702,6 +715,18 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
+            mb = re.fullmatch(r"/teams/([a-z][a-z0-9_-]{0,40})/budget", ruta)
+            if mb and metodo == "PUT":                                   # C6: tope por equipo (se suma al global)
+                m_eq, err = equipos.leer(d)
+                if err or mb.group(1) not in m_eq.equipos:
+                    raise ValueError(err or f"Unknown team: {mb.group(1)}.")
+                cuerpo = equipos.a_dict(m_eq)
+                for e in cuerpo["equipos"]:
+                    if e["id"] == mb.group(1):
+                        e["presupuesto"] = self._cuerpo()
+                equipos.guardar(d, cuerpo, _en_uso(d, semillas))
+                log.info("team budget saved: %s", mb.group(1))
+                return 200, lista_equipos(d, semillas)
             if ruta == "/teams" and metodo == "GET":
                 return 200, lista_equipos(d, semillas)
             if ruta == "/teams" and metodo == "PUT":                    # el archivo entero; la cabecera la exige `_atender`
