@@ -74,7 +74,9 @@ class AzureDevopsFuente(FuenteTablero):
                 alias = next((x.split(":", 1)[1].strip().lower() for x in etiquetas if x.lower().startswith("repo:")), "") or str(self.spec.get("repo_defecto") or "")
                 etiqueta = (f"[{self.spec['proyecto_agente']}]" + (f"[{alias}]" if alias else "")) if self.spec.get("proyecto_agente") else ""
                 out.append({"key": str(w["id"]), "titulo": f.get("System.Title", ""), "cuerpo": _texto(f.get("System.Description", "")), "estado": f.get("System.State"),
-                            "url": (w.get("_links") or {}).get("html", {}).get("href") or w.get("url"), "repo": None, "etiqueta": etiqueta, "comentarios": None})
+                            "url": (w.get("_links") or {}).get("html", {}).get("href") or w.get("url"), "repo": None, "etiqueta": etiqueta, "comentarios": None,
+                            "contenido": str(w["id"]), "padre": str(f["System.Parent"]) if f.get("System.Parent") else None,
+                            "iteracion": {"titulo": f["System.IterationPath"], "inicio": None, "dias": None} if f.get("System.IterationPath") else None})
         return out
 
     def _comentarios(self, key) -> list[dict]:
