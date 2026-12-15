@@ -24,6 +24,8 @@ log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
+CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que guarda sincronizar() para el panel de activos
+
 
 class FuenteTablero(Fuente):
     prefijo = "x-"
@@ -119,12 +121,14 @@ class FuenteTablero(Fuente):
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
             if loc is None:
+                dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})
                 if nombre == listo or nombre != hecho:                      # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
                                        estado="nueva" if nombre == listo else "fuera", resumen="", accion=None, estado_tablero=nombre,
                                        estado_nombre=(it.get("estado") or "").strip(), estado_desde=ahora(), visto=lectura, **dueno, **self._jerarquia(it))
                     nuevas += nombre == listo
                 continue
+            dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})   # D3: iteracion y sub-tickets, se refrescan en cada lectura
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
@@ -364,7 +368,7 @@ class FuenteTablero(Fuente):
                 "gasto": float(t.get("gasto_usd") or 0),
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
-                "estado_desde": t.get("estado_desde"), "pr": t.get("pr")}
+                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion")}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""
@@ -411,10 +415,29 @@ class FuenteTablero(Fuente):
                 fila = self._fila(loc)
                 fila["nativo"] = nombre or fila["nativo"]               # el estado de ahora en el tablero, no el de la ultima vuelta del agente
                 fila.update(self._jerarquia(it))
+                fila["iteracion"] = it.get("iteracion")
                 out.append(fila)
             elif nombre.lower() != hecho:
                 out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva" if nombre.lower() == listo else "fuera", "intentos": 0, "ultima_corrida": None,
-                            "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it)})
+                            "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it), "iteracion": it.get("iteracion")})
+        return out
+
+    def filas_avance(self) -> list[dict]:
+        """Todos los items del tablero (no solo los de `listo`) con lo que usa `avance.activos` (D3). En vivo; sin red, lo del almacen."""
+        locales = self.almacen.tareas()
+        try:
+            items = self._items()
+        except Exception:  # noqa: BLE001 - sin red o sin token: lo ultimo sincronizado
+            return [{**t, "clave": self.clave_estado(t.get("estado_tablero")), "spent": int(t.get("tokens") or 0)}
+                    for k, t in locales.items() if k.startswith(self.prefijo)]
+        ctx = self._contexto_dueno() if self.con_dueno else None
+        out = []
+        for it in items:
+            tid, titulo = self._tid(it["key"]), self._titulo(it)
+            loc = locales.get(tid) or {}
+            owner = self._dueno(titulo, it.get("asignados"), ctx).owner if ctx is not None else loc.get("owner")
+            out.append({"id": tid, "titulo": titulo, "url": it.get("url"), "clave": self.clave_estado(it.get("estado")), "estado_tablero": it.get("estado"),
+                        "estado": loc.get("estado"), "owner": owner, "spent": int(loc.get("tokens") or 0), **{k: it.get(k) for k in CAMPOS_AVANCE}})
         return out
 
     def estado(self) -> dict:

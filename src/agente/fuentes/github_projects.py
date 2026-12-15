@@ -15,6 +15,7 @@ from .tablero import FuenteTablero
 API = "https://api.github.com/graphql"
 FRAGMENTO = """id
         fieldValueByName(name: $campo) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+        fieldValues(first: 20) { nodes { ... on ProjectV2ItemFieldIterationValue { title startDate duration } } }
         content { __typename
           ... on Issue { id number title body url repository { nameWithOwner } parent { id } subIssuesSummary { total completed } assignees(first: 5) { nodes { login } } author { login }
                          comments(last: 30) { nodes { id body createdAt author { login } } } }
@@ -28,6 +29,12 @@ Q_ITEMS = """query($owner: String!, $numero: Int!, $campo: String!, $despues: St
 M_ESTADO = """mutation($proyecto: ID!, $item: ID!, $campo: ID!, $opcion: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $proyecto, itemId: $item, fieldId: $campo, value: {singleSelectOptionId: $opcion}}) { projectV2Item { id } } }"""
 M_COMENTARIO = """mutation($id: ID!, $texto: String!) { addComment(input: {subjectId: $id, body: $texto}) { commentEdge { node { id } } } }"""
+
+
+def _iteracion(n: dict) -> dict | None:
+    """Valor del campo Iteration del item (D3). None si el tablero no tiene ese campo o el item no lo tiene asignado."""
+    v = next((x for x in ((n.get("fieldValues") or {}).get("nodes") or []) if x and x.get("title")), None)
+    return {"titulo": v["title"], "inicio": v.get("startDate"), "dias": v.get("duration")} if v else None
 
 
 class GithubProjectsFuente(FuenteTablero):
@@ -87,6 +94,8 @@ class GithubProjectsFuente(FuenteTablero):
                             "estado": (n.get("fieldValueByName") or {}).get("name"), "contenido": c.get("id"), "tipo_contenido": c.get("__typename"),
                             "padre": (c.get("parent") or {}).get("id"), "hijos": (c.get("subIssuesSummary") or {}).get("total", 0), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed", 0),
                             "asignados": [str(a["login"]).lower() for a in (c.get("assignees") or {}).get("nodes", []) if a and a.get("login")],
+                            "iteracion": _iteracion(n), "padre": (c.get("parent") or {}).get("id"),
+                            "hijos": (c.get("subIssuesSummary") or {}).get("total"), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed"),
                             "autor": ((c.get("author") or c.get("creator")) or {}).get("login"),
                             "comentarios": [{"id": x["id"], "autor": (x.get("author") or {}).get("login"), "texto": x["body"], "creado": x["createdAt"]}
                                             for x in (c.get("comments") or {}).get("nodes", [])]})
