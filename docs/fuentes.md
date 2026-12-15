@@ -123,6 +123,49 @@ y la escribe `PUT /api/settings/projects/<id>/epics/<id>/autopilot` `{active, ca
 - Una solicitud que el agente debe trabajar y no avanza lleva `stopped`: `budget` (tope alcanzado; trae lo gastado, el tope y cuándo se libera solo) o `queued` (ya tiene tu respuesta y espera su turno). La pantalla muestra **Paused · token limit** / **Answered · queued** en lugar de la etiqueta de la fuente (p. ej. «Needs info»), y en el hilo detenido un botón para **subir el tope y continuar**.
 - Tu respuesta desde la pantalla se ve en el hilo en cuanto el agente la sincroniza (marcada como pendiente), aunque aún no haya vuelto a trabajar el ticket.
 - El avance de una épica cuenta como hecha toda tarea que está en `Done` en el tablero (GitHub solo cuenta las sub-issues *cerradas*), y sus tareas hechas se muestran siempre dentro de la épica con una marca ✓.
+## Ambientes
+Un ambiente es una rama de la cadena del proyecto (`ramas` en `PUT /projects/<id>`, máx. 6) con sus reglas, no un servidor:
+`{"nombre", "ambiente": dev|pruebas|prod|otro, "auto_merge", "auto_validate", "autorizacion": ninguna|persona}`.
+- **dev** (la primera): su `auto_validate` es el del proyecto. Con `auto_merge` (y checks en verde si `auto_validate`) el PR del
+  agente queda marcado como fusionable solo (evento `promocion`).
+- **pruebas** (entre dev y prod): antes de promoverse corre los comandos `validar` del repo; si fallan, no se promueve y el motivo queda en el evento.
+- **prod** (solo la última): nunca se promueve sola; exige la autorización de una persona, sea cual sea el resto de ajustes.
+- Proyectos sin `ramas` se leen igual: solo `rama_base` como dev. Cadenas antiguas sin `ambiente`: la primera es dev y la última prod;
+  el `auto_validate` global pasa a la primera rama. `GET /environments` devuelve la cadena de cada proyecto.
+
+## Proyecto compartido
+Varias instancias del agente (p. ej. `mac` y `pc-auxiliar`) pueden leer el mismo tablero sin pisarse.
+Montaje de la segunda máquina y escenarios de prueba: [compartido.md](compartido.md).
+- **Quién soy**: variable `AGENTE_ID`; si falta, el nombre de la máquina. Se ve en la barra de la interfaz y en `GET /api/settings/me` (`agent.id`, `agent.aliases`).
+- **Alias** en `equipos.json`: `"agentes": [{"id": "mac", "alias": ["teoechavarria"]}, {"id": "pc-auxiliar", "alias": ["teo-bot"]}]`.
+  Sin entrada, el único alias es el propio id.
+- **Es mío** si el ticket lleva la etiqueta `agente:<mi id>` o si uno de sus assignees de GitHub es alias mío. La etiqueta manda:
+  `agente:pc-auxiliar` no lo toma `mac` aunque el assignee sea suyo.
+- Se activa en la fuente (GitHub Projects) con `"compartido": true`. Sin asignar no se toma, salvo `"toma_sin_asignar": true`.
+  Con `compartido` apagado todo sigue como antes.
+- Un ticket que no es mío no se toca (ni tarjeta ni tokens): queda en el almacén con `motivo: "no_asignado"` y `de` (a quién pertenece:
+  id de la otra instancia, login del assignee o `null` si no tiene).
+
+### Reclamo (E2): un ticket, una sola instancia
+El canal es el propio tablero (sin servidor aparte). Solo con `"compartido": true`.
+- **Al empezar** (`iniciar()`), se relee el tablero. Si hay un reclamo **vigente** de otra instancia, no se trabaja ni se gasta
+  (`ya_iniciado_por: <id>` en el almacén). Si no, se comenta `<!-- memo-agente:claim id=<AGENTE_ID> corrida=<id> ts=<utc> -->`,
+  la tarjeta pasa a `In progress` y se relee: si dos reclamaron a la vez **gana el más antiguo** (hora del comentario; empate: el
+  `id` menor) y la otra se retira con `claim-fin`.
+- **Latido**: mientras trabaja, la instancia deja un comentario de reclamo nuevo cada 5 minutos.
+- **Caduca** a los `reclamo_minutos` (15 por defecto) sin latido: el ticket en `In progress` se libera y lo retoma quien le corresponda.
+- **Al terminar** (entrega, pregunta o fallo) se escribe el resultado y un `<!-- memo-agente:claim-fin ... -->` cierra el reclamo.
+- Los drafts de GitHub no admiten comentarios: no se reclaman (siguen como antes).
+
+### Límite del plan (E4): una suscripción para dos agentes
+Las instancias comparten la suscripción de Claude (cupo de 5 horas y semanal). Código: `src/agente/limite_plan.py`.
+- Si `claude` responde con el aviso de límite, el ejecutor llama a `marcar_limite_plan` y guarda `limite-plan.json` en `/work` con la
+  hora del reinicio (si el aviso no la trae, se reintenta en 1 h). Mientras esté vigente **no se llama a Claude** y la cola se corta.
+- Con `"compartido": true` se comenta `<!-- memo-agente:plan-limit hasta=<utc> id=<AGENTE_ID> -->` en la épica (el item con más
+  sub-issues) o en `limite_item` (key, URL o número de issue). No se publica si ya hay una marca vigente igual o más tardía.
+- La otra instancia la lee al sincronizar y aplica el mismo `limite-plan.json` (se queda la hora más tardía; las caducadas se ignoran).
+- La corrida queda **omitida** y se reintenta en cada sondeo; pasada la hora, las dos retoman su cola solas.
+- **Settings → Usage** muestra `Paused · plan limit` y los tokens por hora de cada instancia (`GET /plan-limit`).
 
 ## Migrar a equipo (individual → agente compartido)
 Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).

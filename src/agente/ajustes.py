@@ -142,7 +142,9 @@ def yo_vista(d: Path, env: dict, semillas: Path, sesion: str | None = None) -> d
     equipo = modo_equipo(d, env)
     login = (sesion or "") if equipo else yo_actual(d, env, semillas, m)
     p = m.personas.get(login)
+    aid = equipos.agente_id(env)
     return {"login": login or None, "name": p.nombre if p else (login or None), "scopes": equipos.ambitos(login, m),
+            "agent": {"id": aid, "aliases": equipos.alias_de(m, aid)},           # E1: identidad de esta instancia
             "auth_required": equipo, "auth": bool(sesion) if equipo else None,
             "role": equipos.rol_global(m, login) if login else None,
             "roles": {e: equipos.rol_en(m, login, e) for e in equipos.equipos_de(m, login)} if login else {}}
@@ -277,6 +279,14 @@ def fijar_origen_config(d: Path, env: dict, semillas: Path, pid: str, cuerpo: di
     _CONFIG_VIVO.pop(pid, None)
     log.info("config source of %s set to %s", pid, repo or "(none)")
     return config_proyecto(d, env, semillas, pid, sincronizar=bool(repo))
+def lista_ambientes(d: Path, semillas: Path) -> dict:
+    """D2: la cadena de ramas de cada proyecto con las reglas de su ambiente (sin cadena: solo la rama base como dev)."""
+    out = []
+    for p in proyectos.cargar_proyectos(semillas, d).values():
+        out.append({"project": p.id, "auto_validate": p.auto_validate, "configured": bool(p.ramas),
+                    "branches": [{"nombre": r.nombre, "ambiente": r.ambiente, "auto_merge": r.auto_merge, "auto_validate": r.auto_validate,
+                                  "autorizacion": r.autorizacion} for r in p.cadena]})
+    return {"environments": out}
 
 
 def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
@@ -363,6 +373,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
     if sincronizar:
         _pedir_sync(d)
     lap = _lapidas(d)
+    aid = out["agent_id"] = equipos.agente_id(env)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
@@ -390,7 +401,8 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
                                  # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
-                                 "state_since": t.get("estado_desde"), "pr": t.get("pr")})
+                                 "state_since": t.get("estado_desde"), "pr": t.get("pr"),
+                                 **_quien(t, aid)})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
@@ -404,6 +416,62 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
                             "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160], **_responsable_run(r, por_id)})
     return out
+
+
+def _quien(t: dict, aid: str) -> dict:
+    """E3: `claimed_by` (reclamo vigente), `assigned_to` (E1) y `mine` (esta instancia puede iniciarlo). Sin tablero compartido: todo mio."""
+    if not t.get("compartido"):
+        return {"shared": False, "claimed_by": None, "heartbeat": None, "assigned_to": None, "mine": True}
+    asignado = t.get("de") if t.get("motivo") == "no_asignado" else aid
+    por = t.get("reclamado_por")
+    return {"shared": True, "claimed_by": por, "heartbeat": t.get("latido") if por else None, "assigned_to": asignado,
+            "mine": t.get("motivo") != "no_asignado" and por in (None, aid)}
+
+
+def agentes(d: Path, env: dict, semillas: Path, proyecto: str) -> dict:
+    """E3 · `GET /projects/<id>/agents`: cada instancia vista en los reclamos del tablero (E2) con su ultimo latido y ticket actual.
+    Sin servidor nuevo: sale de la misma lectura que Activity. El gasto solo se conoce de esta instancia (sus runs locales)."""
+    a = actividad(d, env, semillas, scope=equipos.TODOS)
+    aid, vistos = a["agent_id"], {}
+
+    def fila(x):
+        return vistos.setdefault(x, {"id": x, "me": x == aid, "heartbeat": None, "current": None, "usd": None, "assigned": 0})
+    for t in (t for t in a["tasks"] if t.get("project") == proyecto):
+        if t.get("assigned_to"):
+            fila(t["assigned_to"])["assigned"] += 1
+        por = t.get("claimed_by")
+        if por and (fila(por)["heartbeat"] or "") < (t.get("heartbeat") or ""):
+            vistos[por].update(heartbeat=t["heartbeat"], current={"id": t["id"], "title": t["title"]})
+    fila(aid)["usd"] = round(sum(float(r.get("usd") or 0) for r in a["runs"] if proyecto in (r.get("projects") or [])), 4)
+    return {"project": proyecto, "me": aid, "agents": sorted(vistos.values(), key=lambda x: (not x["me"], x["id"]))}
+
+
+def limite_plan_vista(env: dict, horas: int = 24) -> dict:
+    """E4 · `GET /plan-limit`: si la suscripcion esta en pausa (`Paused · plan limit`) y los tokens por hora de cada instancia.
+    Esta instancia sale de sus runs locales; la otra solo se conoce por lo que publica en el tablero (por ahora, su marca de limite)."""
+    from datetime import datetime, timedelta, timezone
+    from . import limite_plan
+    work = Path(env.get("WORKDIR", "/work"))
+    aid = equipos.agente_id()
+    ahora = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    cubetas = {(ahora - timedelta(hours=i)).strftime("%Y-%m-%dT%H:00Z"): 0 for i in range(horas - 1, -1, -1)}
+    try:
+        jobs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {})
+    except (OSError, ValueError):
+        jobs = {}
+    for j in jobs.values():
+        for r in j.get("runs", []) if isinstance(j, dict) else []:
+            try:
+                h = datetime.fromisoformat(str(r.get("inicio"))).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00Z")
+            except (TypeError, ValueError):
+                continue
+            if h in cubetas:
+                cubetas[h] += int(r.get("tokens") or 0)
+    est = limite_plan.estado(work)
+    agentes_v = [{"id": aid, "me": True, "hours": [{"hour": h, "tokens": t} for h, t in cubetas.items()]}]
+    if est["by"] and est["by"] != aid:
+        agentes_v.append({"id": est["by"], "me": False, "hours": None})      # la otra instancia: vista por su marca, sin gasto
+    return {**est, "me": aid, "agents": agentes_v}
 
 
 def _responsable_run(r: dict, por_id: dict) -> dict:
@@ -1509,6 +1577,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
         def _despachar(self, metodo: str, ruta: str):
             if metodo == "GET" and ruta == "/health":
                 return 200, {"ok": True}
+            if metodo == "GET" and ruta == "/plan-limit":                 # E4
+                return 200, limite_plan_vista(env)
             if metodo == "GET" and ruta.startswith("/memo/"):
                 return self._memo(self.path[len("/memo/"):])
             m = re.fullmatch(r"/connections(?:/([a-z]+))?", ruta)
@@ -1592,6 +1662,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, feedback_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
                 if metodo == "POST" and m.group(3) == "/reply":
                     return 200, responder_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+            if ruta == "/environments" and metodo == "GET":
+                return 200, lista_ambientes(d, semillas)
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/(environments|promote)", ruta)
             if m and m.group(2) == "environments" and metodo == "GET":
                 return 200, ambientes_proyecto(d, env, semillas, m.group(1))

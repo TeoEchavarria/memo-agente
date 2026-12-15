@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import secretos
+from . import limite_plan, secretos
+from .limite_plan import marcar_limite_plan
 from .config import Config, Politica
 
 
@@ -37,6 +38,10 @@ def detectar_limite_plan(*textos: str, ahora: datetime | None = None) -> str | N
     """Si el texto dice que el PLAN de Claude llego a su limite (el cupo de 5 horas o el semanal), devuelve hasta cuando esperar (UTC sin zona); si no, None.
     El agente NUNCA debe seguir pidiendo mas: en una cuenta con «uso adicional» activado, pasarse del cupo se cobra."""
     txt = " ".join(str(x or "") for x in textos)
+    m = re.search(re.escape(limite_plan.ETIQUETA) + r" until (\S+)", txt)
+    if m:                                                    # el aviso que ya dejo el ejecutor (E4): trae su propia hora
+        dt = limite_plan._leer_ts(m.group(1))
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds") if dt else None
     if not _LIMITE_PLAN.search(txt):
         return None
     ahora = ahora or datetime.now(timezone.utc).replace(tzinfo=None)
@@ -157,6 +162,9 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
              correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo,
              skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None,
              env_extra: dict | None = None, dirs_extra: tuple = ()) -> Salida:
+    lim = limite_plan.activo(cfg.workdir)
+    if lim:                                       # E4: con el limite del plan vigente no se llama a Claude hasta el reinicio
+        return Salida(error=f"{limite_plan.ETIQUETA} until {lim['hasta']}")
     cwd.mkdir(parents=True, exist_ok=True)
     cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo, con_herramientas=con_herramientas,
                             sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea, dirs_extra=dirs_extra)
@@ -172,6 +180,9 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
         s.error = f"claude fallo (codigo {p.returncode}): {p.stderr.strip()[:300]}"
         s.limite_hasta = detectar_limite_plan(p.stderr)
     if s.limite_hasta:                                     # el plan se acabo: de aqui al reinicio nadie (ni otra tarea) vuelve a llamar a Claude
-        from .fuentes.local import marcar_limite_plan
-        marcar_limite_plan(cfg.workdir, s.limite_hasta, str(s.error or "")[:200])
+        dt = limite_plan._leer_ts(s.limite_hasta)
+        if dt:
+            marcar_limite_plan(cfg.workdir, dt)           # E4: el mismo archivo que lee la otra instancia; con tablero compartido se publica
+            if not s.datos:
+                s.error = f"{limite_plan.ETIQUETA} until {limite_plan._ts(dt)}"
     return s

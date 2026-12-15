@@ -20,7 +20,8 @@ ARCHIVO = "equipos.json"
 LOGIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38})")
 ROLES = ("lead", "dev", "viewer")
 CLAVES_PRESUPUESTO = ("usd_dia", "usd_corrida")
-PERSONAL = "personal"             # C6 (R4): bolsa de lo que no tiene equipo; solo la limita el tope global
+AGENTE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
+PERSONAL = "personal"            # C6 (R4): bolsa de lo que no tiene equipo; solo la limita el tope global
 MAX_NOMBRE = 60
 
 
@@ -49,6 +50,7 @@ class Modelo:
     personas: dict[str, Persona] = field(default_factory=dict)
     equipos: dict[str, Equipo] = field(default_factory=dict)
     yo: str = ""                  # C3: login de quien usa esta interfaz (ajuste local, no autoriza nada)
+    agentes: dict[str, tuple[str, ...]] = field(default_factory=dict)   # E1: id de instancia -> alias (logins de GitHub)
 
     @property
     def vacio(self) -> bool:
@@ -111,7 +113,25 @@ def validar(cuerpo) -> Modelo:
     yo = str(cuerpo.get("yo") or "").strip().lower()
     if yo and not LOGIN.fullmatch(yo):
         raise ValueError(f"Invalid `yo` login: {yo!r}.")
-    return Modelo(personas, equipos, yo)
+    return Modelo(personas, equipos, yo, _agentes(cuerpo.get("agentes")))
+
+
+def _agentes(v) -> dict[str, tuple[str, ...]]:
+    """E1: bloque opcional `agentes: [{"id": "mac", "alias": ["teoechavarria"]}]` (alias = logins de GitHub de esa instancia)."""
+    if v in (None, [], {}):
+        return {}
+    if not isinstance(v, list):
+        raise ValueError("teams file: `agentes` must be a list.")
+    out: dict[str, tuple[str, ...]] = {}
+    for x in v:
+        aid = str(x.get("id") or "").strip().lower() if isinstance(x, dict) else ""
+        if not AGENTE.fullmatch(aid) or aid in out:
+            raise ValueError(f"Invalid or duplicated agent id: {aid or '(empty)'!r}.")
+        alias = x.get("alias") or []
+        if not isinstance(alias, list) or not all(isinstance(a, str) and LOGIN.fullmatch(a.strip().lower()) for a in alias):
+            raise ValueError(f"Agent {aid}: `alias` must be a list of GitHub logins.")
+        out[aid] = tuple(_unicos(a.strip().lower() for a in alias))
+    return out
 
 
 def _presupuesto(v, eid: str) -> dict | None:
@@ -149,6 +169,7 @@ def cargar_equipos(ajustes_dir: Path) -> Modelo:
 
 def a_dict(m: Modelo) -> dict:
     return {"version": 1, **({"yo": m.yo} if m.yo else {}),
+            **({"agentes": [{"id": k, "alias": list(v)} for k, v in m.agentes.items()]} if m.agentes else {}),
             "personas": [{"login": p.login, "nombre": p.nombre} for p in m.personas.values()],
             "equipos": [{"id": e.id, "nombre": e.nombre, "miembros": [{"login": x.login, "rol": x.rol} for x in e.miembros]}
                         | ({"presupuesto": dict(e.presupuesto)} if e.presupuesto else {}) for e in m.equipos.values()]}
@@ -234,6 +255,49 @@ def dueno(asignados, proyecto, m: Modelo, owner_fuente: str | None = None) -> Du
     notificar = _unicos(asignados + ([] if origen == "assignee" else ls))
     validadores = _unicos([a for a in asignados if es_miembro(a)] + ls)
     return Dueno(owner, origen, notificar, validadores)
+
+
+# ------------------------------------------------------------------ E1: identidad de la instancia y «es mío»
+def agente_id(env=None) -> str:
+    """Quién soy: `AGENTE_ID` o, si falta, el nombre de la máquina (en minúsculas)."""
+    import socket
+    env = os.environ if env is None else env
+    crudo = str(env.get("AGENTE_ID") or "").strip() or socket.gethostname()
+    return re.sub(r"[^a-z0-9._-]", "-", crudo.lower())[:40] or "agente"
+
+
+def alias_de(m: Modelo, aid: str) -> list[str]:
+    """Logins que cuentan como «yo»: los de `agentes` en equipos.json; si no hay, el propio id."""
+    return list(m.agentes.get(aid) or ()) or [aid]
+
+
+def etiqueta_agente(etiquetas) -> str | None:
+    """El id de la etiqueta `agente:<id>` del ticket, si la tiene."""
+    for e in etiquetas or ():
+        e = str(e or "").strip().lower()
+        if e.startswith("agente:") and e[7:].strip():
+            return e[7:].strip()
+    return None
+
+
+class Asignacion(NamedTuple):
+    mio: bool
+    de: str | None                # a quién pertenece (id de agente o login); None = sin asignar
+
+
+def asignacion(asignados, etiquetas, aid: str, m: Modelo, toma_sin_asignar: bool = False) -> Asignacion:
+    """E1 (pura): un ticket es mío si lleva `agente:<mi id>` o si un assignee es alias mío.
+    Una etiqueta de otra instancia manda sobre los assignees. Sin nada: solo si `toma_sin_asignar`."""
+    et = etiqueta_agente(etiquetas)
+    if et:
+        return Asignacion(et == aid, et)
+    asig = [str(a or "").strip().lower() for a in (asignados or []) if a]
+    if not asig:
+        return Asignacion(bool(toma_sin_asignar), None)
+    if any(a in set(alias_de(m, aid)) for a in asig):
+        return Asignacion(True, aid)
+    otro = next((k for k, v in m.agentes.items() if k != aid and any(a in v for a in asig)), None)
+    return Asignacion(False, otro or asig[0])
 
 
 # ------------------------------------------------------------------ permisos por rol (C5, `docs/propuestas/equipos-permisos.md`)

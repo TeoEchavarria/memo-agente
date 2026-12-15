@@ -19,10 +19,11 @@ FRAGMENTO = """id
         fieldValueByName(name: $campo) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
         fieldValues(first: 20) { nodes { ... on ProjectV2ItemFieldIterationValue { title startDate duration } } }
         content { __typename
-          ... on Issue { id number title body url state stateReason repository { nameWithOwner } parent { id } subIssuesSummary { total completed } assignees(first: 5) { nodes { login } } author { login }
+          ... on Issue { id number title body url state stateReason repository { nameWithOwner } assignees(first: 5) { nodes { login } } author { login }
+                         labels(first: 20) { nodes { name } } parent { id } subIssuesSummary { total completed }
                          comments(last: 30) { nodes { id body createdAt author { login } } } }
           ... on PullRequest { id number title body url repository { nameWithOwner } assignees(first: 5) { nodes { login } } author { login }
-                               comments(last: 30) { nodes { id body createdAt author { login } } } }
+                               labels(first: 20) { nodes { name } } comments(last: 30) { nodes { id body createdAt author { login } } } }
           ... on DraftIssue { title body assignees(first: 5) { nodes { login } } creator { login } } }"""
 Q_ITEMS = """query($owner: String!, $numero: Int!, $campo: String!, $despues: String) {
   %s(login: $owner) { projectV2(number: $numero) { id
@@ -99,9 +100,9 @@ class GithubProjectsFuente(FuenteTablero):
                             "estado": (n.get("fieldValueByName") or {}).get("name"), "contenido": c.get("id"), "tipo_contenido": c.get("__typename"),
                             "padre": (c.get("parent") or {}).get("id"), "hijos": (c.get("subIssuesSummary") or {}).get("total", 0), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed", 0),
                             "asignados": [str(a["login"]).lower() for a in (c.get("assignees") or {}).get("nodes", []) if a and a.get("login")],
-                            "iteracion": _iteracion(n), "padre": (c.get("parent") or {}).get("id"),
+                            "etiquetas": [str(x["name"]).lower() for x in (c.get("labels") or {}).get("nodes", []) if x and x.get("name")],
+                            "iteracion": _iteracion(n),
                             "cerrado": c.get("__typename") == "Issue" and c.get("state") == "CLOSED", "razon_cierre": (c.get("stateReason") or "").lower() or None,
-                            "hijos": (c.get("subIssuesSummary") or {}).get("total"), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed"),
                             "autor": ((c.get("author") or c.get("creator")) or {}).get("login"),
                             "comentarios": [{"id": x["id"], "autor": (x.get("author") or {}).get("login"), "texto": x["body"], "creado": x["createdAt"]}
                                             for x in (c.get("comments") or {}).get("nodes", [])]})

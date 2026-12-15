@@ -17,6 +17,7 @@ ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 _RAMA = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 MAX_REPOS = 8
 MAX_EQUIPOS = 10
+AUTORIZACIONES = ("ninguna", "persona")
 _ETIQUETA = re.compile(r"^\s*\[([A-Za-z0-9_-]{1,41})\]\s*")
 _ETIQUETA_REPO = re.compile(r"^\s*\[([A-Za-z0-9_./-]{1,80})\]\s*")       # segundos corchetes: el repo dentro del proyecto
 _TALLA = re.compile(r"(?:^|\s)#(xs|s|m|l)\b", re.I)
@@ -43,13 +44,11 @@ class Rama:
 def _cadena(x: dict, auto_primera: bool = False) -> tuple[Rama, ...]:
     """Las ramas de un repo: `ramas: [{rama, auto_merge}]` o, en el formato anterior, `rama_base` (+ `rama_prod`) con el auto_merge del proyecto en la primera."""
     crudo = x.get("ramas")
-    if isinstance(crudo, list) and crudo:
-        return tuple(Rama(str(r.get("rama") or "").strip(), bool(r.get("auto_merge", False)), str(r.get("ambiente") or ""), bool(r.get("auto_validate", False)),
-                          str(r.get("autorizacion") or "ninguna"), tuple(str(c) for c in (r.get("validar") or ())), tuple(r.get("pipelines") or ()))
-                     for r in crudo if isinstance(r, dict))
+    if isinstance(crudo, list) and crudo:                    # sin `ambiente`: la primera es dev y la ultima prod; la ultima (o prod) siempre pide a una persona
+        return tuple(r for r in (_rama_de(r, i, len(crudo)) for i, r in enumerate(crudo)) if r)
     base = str(x.get("rama_base") or "main").strip()
     prod = str(x.get("rama_prod") or "").strip()
-    return (Rama(base, auto_primera), *((Rama(prod, False),) if prod else ()))
+    return (Rama(base, auto_primera, "dev"), *((Rama(prod, False, "prod", autorizacion="persona"),) if prod else ()))
 
 
 def _con_cadena(ramas: tuple[Rama, ...]) -> dict:
@@ -96,6 +95,11 @@ class Proyecto:
     origen: tuple[str, ...] = ()        # campos que hoy manda el YAML (la interfaz los muestra bloqueados)
     max_lineas: int = 0                 # umbral del tamano del diff (0 = el de siempre); lo fija `validaciones.max_lineas` del YAML
     prohibidos_extra: tuple[str, ...] = ()   # patrones de archivo prohibidos que se SUMAN a los de siempre
+
+    @property
+    def cadena(self) -> tuple[Rama, ...]:
+        """La cadena de ambientes del repo principal (sin `ramas`: `rama_base` y, si hay, `rama_prod`)."""
+        return self.ramas or (Rama(self.rama_base), *((Rama(self.rama_prod),) if self.rama_prod else ()))
 
     @property
     def alias_principal(self) -> str:
@@ -177,10 +181,27 @@ def _alias_por_defecto(repo: str, pid: str) -> str:
     return a if ALIAS.fullmatch(a or "x") and a else "repo"
 
 
+def _con_ramas_de_proyecto(d: dict) -> dict:
+    """Formato D2: `ramas` en el proyecto = la cadena de su repo principal (y el `auto_validate` global anterior pasa a la primera rama). Si el repo principal no trae
+    la suya, la hereda."""
+    crudo = d.get("ramas")
+    if not (isinstance(crudo, list) and crudo):
+        return d
+    if "auto_validate" in d:
+        a = crudo[0] if isinstance(crudo[0], dict) else {"nombre": crudo[0]}
+        if "auto_validate" not in a:
+            crudo = [{**a, "auto_validate": bool(d["auto_validate"])}, *crudo[1:]]
+    lista = d.get("repos")
+    if isinstance(lista, list) and lista and isinstance(lista[0], dict):
+        return {**d, "repos": [{**lista[0], "ramas": lista[0].get("ramas") or crudo}, *lista[1:]]}
+    return {**d, "ramas": crudo}
+
+
 def _proyecto(d: dict) -> Proyecto | None:
     pid = str(d.get("id", ""))
     if not ID.fullmatch(pid):
         return None
+    d = _con_ramas_de_proyecto(d)
     lista = d.get("repos")
     if isinstance(lista, list) and lista:                    # formato nuevo: el primero es el principal
         rs = [_repo_de(x, pid if i == 0 else _alias_por_defecto(str(x.get("repo", "")), pid), bool(d.get("auto_merge", False)) and i == 0) for i, x in enumerate(lista[:MAX_REPOS]) if isinstance(x, dict)]
@@ -196,7 +217,7 @@ def _proyecto(d: dict) -> Proyecto | None:
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_talla_valida(d.get("talla"), "xs"),
                     talla_minima=_talla_valida(d.get("talla_minima"), "xs"), ambientes=tuple(str(a) for a in d.get("ambientes", ())),
                     max_agentes=max(1, min(8, int(d.get("max_agentes", 1)))), memoria=bool(d.get("memoria", False)),
-                    auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(d.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
+                    auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(d.get("auto_validate", False)) or (bool(d.get("ramas")) and p0.cadena[0].auto_validate), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
                     alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]),
                     equipos=_equipos_de(d.get("equipos")), **_campos_config(d))
 
@@ -256,6 +277,22 @@ def _superponer(d: dict, cache: dict | None) -> dict:
         out = aplicar(out, pid)
         out["_origen"], out["_validaciones"] = out.get("_origen", []), out.get("_validaciones", {})
     return out
+
+
+def _rama_de(x, i: int, n: int) -> Rama | None:
+    """Carga tolerante (formato D2 de `ramas`). Sin `ambiente`: la primera es dev y la ultima prod. Prod (o la ultima) exige siempre a una persona."""
+    d = {"nombre": x} if isinstance(x, str) else x if isinstance(x, dict) else None
+    if d is None:
+        return None
+    nombre = str(d.get("nombre") or d.get("rama") or "").strip()
+    if not nombre or not _RAMA.fullmatch(nombre):
+        return None
+    amb = str(d.get("ambiente") or "").strip().lower() or ("dev" if i == 0 else "prod" if i == n - 1 else nombre.lower())
+    aut = str(d.get("autorizacion") or "ninguna").lower()
+    if (n > 1 and i == n - 1) or amb == "prod" or aut not in AUTORIZACIONES:
+        aut = "persona"
+    return Rama(nombre, bool(d.get("auto_merge", False)), amb, bool(d.get("auto_validate", False)), aut,
+                tuple(str(c) for c in (d.get("validar") or ())), tuple(d.get("pipelines") or ()))
 
 
 def _equipos_de(v) -> tuple[str, ...]:
@@ -346,16 +383,18 @@ def _a_dict(p: Proyecto) -> dict:
             **({"config": {"repo": p.config_repo, "path": p.config_path or RUTA_YAML}} if p.config_repo else {}),
             **({"origen": list(p.origen)} if p.origen else {}),
             "repos": [{"alias": r.alias, "repo": r.repo, "rama_base": r.rama_base, "rama_prod": r.rama_prod, "validar": list(r.validar),
-                       "ramas": [_rama_dict(b) for b in r.cadena]} for r in p.repos]}
+                       "ramas": [_rama_dict(b, i, len(r.cadena)) for i, b in enumerate(r.cadena)]} for r in p.repos]}
 
 
-def _rama_dict(b: Rama) -> dict:
+def _rama_dict(b: Rama, i: int | None = None, n: int | None = None) -> dict:
+    """Lo que se guarda de una rama. Con su posicion (`i` de `n`) se omite lo que se deduce solo: el ambiente (primera dev, ultima prod) y la autorizacion de la ultima/prod."""
     d = {"rama": b.nombre, "auto_merge": b.auto_merge}
-    if b.ambiente:
+    deducido = i is not None and b.ambiente == ("dev" if i == 0 else "prod" if i == n - 1 else b.nombre.lower())
+    if b.ambiente and not deducido:
         d["ambiente"] = b.ambiente
     if b.auto_validate:
         d["auto_validate"] = True
-    if b.autorizacion != "ninguna":
+    if b.autorizacion != "ninguna" and not (i is not None and b.autorizacion == "persona" and (b.ambiente == "prod" or (n > 1 and i == n - 1))):
         d["autorizacion"] = b.autorizacion
     if b.validar:
         d["validar"] = list(b.validar)
@@ -385,6 +424,80 @@ def _validar_repo(x, alias: str, auto_primera: bool = False) -> Repo:
     if not isinstance(cmds, list) or len(cmds) > 10 or not all(isinstance(c, str) and 0 < len(c.strip()) <= 300 and "\n" not in c for c in cmds):
         raise ValueError("Validation commands must be a list of up to 10 one-line commands.")
     return Repo(al, repo, ramas[0].nombre, tuple(c.strip() for c in cmds), _con_cadena(ramas)["rama_prod"], ramas)
+
+
+def validar_ramas(crudo) -> tuple[Rama, ...]:
+    """Valida la cadena que manda la interfaz: max. 6, nombres unicos, `prod` solo la ultima, `pruebas` entre dev y prod."""
+    if crudo in (None, []):
+        return ()
+    if not isinstance(crudo, list):
+        raise ValueError("Branches must be a list.")
+    if len(crudo) > MAX_RAMAS:
+        raise ValueError(f"A project can have up to {MAX_RAMAS} branches.")
+    rs: list[Rama] = []
+    for i, x in enumerate(crudo):
+        if not isinstance(x, dict):
+            raise ValueError("Invalid branch entry.")
+        nombre = str(x.get("nombre") or "").strip()
+        if not nombre or not _RAMA.fullmatch(nombre) or ".." in nombre or nombre.startswith(("-", "/")):
+            raise ValueError("Invalid branch name.")
+        amb = str(x.get("ambiente") or "").strip().lower()
+        if amb and not ALIAS.fullmatch(amb):
+            raise ValueError("Environments must be short lowercase names.")
+        aut = str(x.get("autorizacion") or "ninguna").lower()
+        if aut not in AUTORIZACIONES:
+            raise ValueError("Authorization must be 'ninguna' or 'persona'.")
+        rs.append(_rama_de({**x, "nombre": nombre, "ambiente": amb, "autorizacion": aut}, i, len(crudo)))
+    if len({r.nombre for r in rs}) != len(rs):
+        raise ValueError("Each branch needs a different name.")
+    ambs = [r.ambiente for r in rs]
+    if "prod" in ambs[:-1]:
+        raise ValueError("Only the last branch can be prod.")
+    if "pruebas" in ambs and (ambs[0] == "pruebas" or ambs[-1] == "pruebas"):
+        raise ValueError("The pruebas environment must sit between dev and prod.")
+    return tuple(rs)
+
+
+# ------------------------------------------------------------------ reglas por ambiente (D2)
+def siguiente(p: Proyecto, nombre: str) -> Rama | None:
+    c = p.cadena
+    i = next((k for k, r in enumerate(c) if r.nombre == nombre), None)
+    return c[i + 1] if i is not None and i + 1 < len(c) else None
+
+
+def _pide_persona(p: Proyecto, r: Rama) -> bool:
+    """La ultima rama de una cadena (prod) o la marcada `persona` nunca se fusiona sola, haya lo que haya en los ajustes."""
+    return r.autorizacion == "persona" or r.ambiente == "prod" or (len(p.cadena) > 1 and r is p.cadena[-1])
+
+
+def merge_automatico(p: Proyecto, checks_ok: bool) -> tuple[bool, str]:
+    """Si el PR del agente hacia la primera rama puede fusionarse solo, y por que."""
+    r = p.cadena[0]
+    if not p.ramas:
+        return False, "no branch chain configured"
+    if _pide_persona(p, r):
+        return False, f"{r.nombre} ({r.ambiente}) waits for a person's authorization"
+    if not r.auto_merge:
+        return False, f"auto-merge is off for {r.nombre}"
+    if r.auto_validate and not checks_ok:
+        return False, f"checks did not pass, {r.nombre} requires them"
+    return True, f"auto-merge into {r.nombre} ({r.ambiente})"
+
+
+def puede_promover(p: Proyecto, desde: str, checks_ok: bool | None = None, autorizado: bool = False) -> tuple[bool, str]:
+    """Regla para promover `desde` -> la rama siguiente. `checks_ok` es el resultado de `validar` (None = no se corrio).
+    Un ambiente `pruebas` exige que pasen; la ultima rama (prod) exige `autorizado` (una persona)."""
+    origen = next((r for r in p.cadena if r.nombre == desde), None)
+    destino = siguiente(p, desde)
+    if origen is None or destino is None:
+        return False, f"{desde} has no next branch to promote to"
+    if _pide_persona(p, destino) and not autorizado:
+        return False, f"{destino.nombre} ({destino.ambiente}) waits for a person's authorization"
+    if (origen.ambiente == "pruebas" or destino.auto_validate) and not checks_ok:
+        return False, f"checks {'failed' if checks_ok is False else 'did not run'} on {origen.nombre}"
+    if not autorizado and not destino.auto_merge:
+        return False, f"auto-merge is off for {destino.nombre}"
+    return True, f"promote {origen.nombre} -> {destino.nombre}"
 
 
 def validar(pid: str, cuerpo: dict) -> Proyecto:
@@ -419,6 +532,11 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
     if (not isinstance(eqs, list) or len(eqs) > MAX_EQUIPOS or not all(isinstance(e, str) and ID.fullmatch(e) for e in eqs)
             or len(set(eqs)) != len(eqs)):
         raise ValueError(f"Teams must be a list of up to {MAX_EQUIPOS} different team ids.")
+    ramas = validar_ramas(cuerpo.get("ramas"))
+    if ramas and "auto_validate" in cuerpo and "auto_validate" not in cuerpo["ramas"][0]:
+        ramas = (replace(ramas[0], auto_validate=bool(cuerpo["auto_validate"])), *ramas[1:])
+    if ramas:                                                    # la cadena del proyecto (D2) es la del repo principal
+        rs[0] = replace(rs[0], ramas=ramas, rama_base=ramas[0].nombre, rama_prod=ramas[-1].nombre if len(ramas) > 1 else "")
     talla = str(cuerpo.get("talla") or "xs").lower()
     minima = str(cuerpo.get("talla_minima") or "xs").lower()
     cfg = cuerpo.get("config")
@@ -435,7 +553,7 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
                 raise ValueError("Invalid configuration file path.")
     p0 = rs[0]
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_mayor(talla, minima), talla_minima=minima,
-                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(cuerpo.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
+                    ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(cuerpo.get("auto_validate", False)) or (bool(ramas) and p0.cadena[0].auto_validate), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
                     alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]), equipos=tuple(eqs),
                     config_repo=cfg_repo, config_path=cfg_path if cfg_repo else "")
 

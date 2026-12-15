@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -22,9 +23,55 @@ from .local import Almacen, ahora, limite_plan, recordar_vivo, vivo_vigente
 
 log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
+RECLAMO_RE = re.compile(r"<!-- memo-agente:claim(-fin)? id=(\S+) corrida=(\S+)(?: ts=(\S+))? -->")
+RECLAMO_MINUTOS = 15                   # E2: sin latido en este tiempo el reclamo caduca y el ticket se libera
+LATIDO_SEGUNDOS = 300
+
+
+def _utc() -> datetime:
+    """Hora UTC (los tests la sustituyen)."""
+    return datetime.now(timezone.utc)
+
+
+def _ts(d: datetime) -> str:
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reclamos(comentarios) -> dict:
+    """E2: {(agente, corrida): {agente, corrida, desde, ultimo, cerrado}} desde las marcas `memo-agente:claim` de los comentarios.
+    `desde` (quien reclamo primero) usa la hora del comentario en el tablero si la hay: es un reloj comun a las dos instancias."""
+    out: dict = {}
+    for c in comentarios or []:
+        for fin, aid, cid, ts in RECLAMO_RE.findall(c.get("texto") or ""):
+            r = out.setdefault((aid, cid), {"agente": aid, "corrida": cid, "desde": None, "ultimo": None, "cerrado": False})
+            if fin:
+                r["cerrado"] = True
+            elif ts:
+                orden = str(c.get("creado") or ts)
+                r["desde"] = min(x for x in (r["desde"], orden) if x)
+                r["ultimo"] = max(x for x in (r["ultimo"], ts) if x)
+    return out
+
+
+def vigentes(comentarios, minutos: float) -> list[dict]:
+    """Reclamos abiertos con latido reciente; el primero gana (el mas antiguo; empate: el id menor)."""
+    corte = _ts(_utc() - timedelta(minutes=minutos))
+    vivos = [r for r in reclamos(comentarios).values() if not r["cerrado"] and r["ultimo"] and r["ultimo"] > corte]
+    return sorted(vivos, key=lambda r: (r["desde"], r["agente"]))
+
+
+def caducado(comentarios, minutos: float) -> bool:
+    """Hay un reclamo abierto sin latido (su instancia murio) y ninguno vigente."""
+    abiertos = [r for r in reclamos(comentarios).values() if not r["cerrado"] and r["ultimo"]]
+    return bool(abiertos) and not vigentes(comentarios, minutos)
+
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
-CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que usa el panel de activos (la jerarquia la guarda `_jerarquia`; aqui la iteracion)
+def _si(v) -> bool:
+    return v is True or str(v).strip().lower() in ("1", "true", "si", "sí", "yes", "on")
+
+
+CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que guarda sincronizar() para el panel de activos
 
 
 class FuenteTablero(Fuente):
@@ -106,9 +153,12 @@ class FuenteTablero(Fuente):
         except ErrorFuente as e:
             self.almacen.modificar(lambda d: d["meta"].update(error=str(e)[:300], error_en=ahora()))
             raise
+        if self.compartido:
+            self._adoptar_limite(items)
         ctx = self._contexto_dueno() if self.con_dueno else None
         self._purgar_eliminados()
         listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
+        en_curso = (self.estados.get("en_curso") or "").lower()
         nuevas, vistos = 0, set()
         lectura = uuid.uuid4().hex[:10]                         # identifica ESTA lectura: lo que no aparece en ella no se trabaja, pero tampoco se borra
         for it in items:
@@ -117,20 +167,29 @@ class FuenteTablero(Fuente):
             nombre = (it.get("estado") or "").strip().lower()
             loc = self.almacen.get(tid)
             titulo = self._titulo(it)
-            dueno: dict = {}
+            dueno: dict = {"etiquetas": list(it.get("etiquetas") or [])}   # E1: `agente:<id>` dice que instancia lo trabaja
+            if self.compartido:
+                dueno["asignados"] = list(it.get("asignados") or [])
             if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
+            coms = self._coments(it) if self.compartido and nombre == en_curso else []
+            libre = bool(coms) and caducado(coms, self.reclamo_minutos)   # E2: su instancia cayo
+            if self.compartido:                                 # E3: quien lo tiene en curso (y su ultimo latido), para la interfaz
+                v = next(iter(vigentes(coms, self.reclamo_minutos)), None) if coms else None
+                dueno.update(reclamado_por=v["agente"] if v else None, latido=v["ultimo"] if v else None)
+            if libre:
+                log.info("%s: claim expired, %s is free again", self.id, tid)
             if loc is None:
                 dueno["iteracion"] = it.get("iteracion")
                 dueno["cerrado"], dueno["razon_cierre"] = bool(it.get("cerrado")), it.get("razon_cierre")
-                if nombre == listo or nombre != hecho:                      # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
+                if nombre == listo or nombre != hecho or libre:             # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
-                                       estado="nueva" if nombre == listo else "fuera", resumen="", accion=None, estado_tablero=nombre,
+                                       estado="nueva" if nombre == listo or libre else "fuera", resumen="", accion=None, estado_tablero=nombre,
                                        estado_nombre=(it.get("estado") or "").strip(), estado_desde=ahora(), visto=lectura, **dueno, **self._jerarquia(it))
-                    nuevas += nombre == listo
+                    nuevas += nombre == listo or libre
                 continue
-            dueno["iteracion"] = it.get("iteracion")   # D3: iteracion y sub-tickets, se refrescan en cada lectura
+            dueno["iteracion"] = it.get("iteracion")   # D3: iteracion (los sub-tickets los refresca `_jerarquia`), en cada lectura
             dueno["cerrado"], dueno["razon_cierre"] = bool(it.get("cerrado")), it.get("razon_cierre")      # el issue esta CERRADO en GitHub (Done no basta)
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
@@ -162,6 +221,8 @@ class FuenteTablero(Fuente):
                 validar_ahora = True
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
+            elif libre and loc["estado"] in (*CERRADOS, "fuera"):
+                cambios["estado"] = "nueva"
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
                 self._ingerir_feedback(loc, it, cambios)            # lo moviste de vuelta a listo: el agente la retoma con tu feedback (si nunca salio de listo, no)
             if titulo != loc.get("titulo"):
@@ -186,10 +247,14 @@ class FuenteTablero(Fuente):
         self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura, estados=self._lista_estados()))
         return {"nuevas": nuevas, "descartadas": len(viejas)}
 
-    def _leer_respuesta(self, t: dict, it: dict) -> None:
+    def _coments(self, it: dict) -> list[dict]:
         coments = it.get("comentarios")
         if coments is None:                                         # algunos tableros solo dan los comentarios bajo demanda
             coments = self._comentarios(it["key"])
+        return coments or []
+
+    def _leer_respuesta(self, t: dict, it: dict) -> None:
+        coments = self._coments(it)
         coments = sorted(coments, key=lambda c: c.get("creado", ""))
         ult = max((i for i, c in enumerate(coments) if self.marca in (c.get("texto") or "")), default=-1)
         mios = [c["texto"].strip() for c in coments[ult + 1:] if self.marca not in (c.get("texto") or "") and c.get("texto", "").strip()]
@@ -271,9 +336,12 @@ class FuenteTablero(Fuente):
         self.vigilar_conflictos()
         lectura = self.almacen.meta().get("lectura")
         self._autopilot_liberar(lectura)
+        mio = self._filtro_compartido()
         out = []
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
+                if mio is not None and not mio(t):
+                    continue
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
                             "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []),
                             "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])], "iteracion": int(t.get("feedback_n") or 0),                # n.º de iteraciones de feedback (no es el campo Iteration/sprint del tablero)
@@ -281,17 +349,134 @@ class FuenteTablero(Fuente):
                             "adjuntos": [u for m in self.almacen.mensajes(t["id"]) if m.get("rol") == "usuario" for u in (m.get("adjuntos") or [])][-10:]})
         return out
 
-    def iniciar(self, tarea_id: str) -> None:
-        """El agente empieza a trabajar el item: la tarjeta pasa a `en_curso` (In progress). Sin esto, una tarea que ya contestaste seguia en «Needs info»
-        y una nueva en «Ready» mientras se trabajaba. Si el tablero no tiene ese estado o falla la escritura, no se detiene el trabajo."""
-        t, nuevo = self.almacen.get(tarea_id), self.estados.get("en_curso")
-        if t is None or not nuevo or (t.get("estado_nombre") or "").strip().lower() == nuevo.lower():
-            return
+    @property
+    def compartido(self) -> bool:
+        return _si(self.spec.get("compartido"))
+
+    def _filtro_compartido(self):
+        """E1: en un tablero compartido, una funcion `t -> bool` que dice si el ticket es de esta instancia; None = modo de siempre.
+        Lo que no es mio no se toca (ni tarjeta ni tokens): solo queda `motivo: no_asignado` y `de` (a quien pertenece)."""
+        if not self.compartido:
+            return None
+        from .. import equipos
+        m, aid, sin = equipos.cargar_equipos(self.cfg.ajustes_dir), equipos.agente_id(), _si(self.spec.get("toma_sin_asignar"))
+
+        def mio(t: dict) -> bool:
+            a = equipos.asignacion(t.get("asignados"), t.get("etiquetas"), aid, m, sin)
+            motivo = None if a.mio else "no_asignado"
+            if t.get("motivo") != motivo or (motivo and t.get("de") != a.de):
+                self.almacen.poner(t["id"], motivo=motivo, de=a.de if motivo else None)
+                if motivo:
+                    log.info("%s: not mine (%s belongs to %s)", aid, t["id"], a.de or "nobody")
+                    self.almacen.mensaje(t["id"], "sistema", f"Skipped: assigned to {a.de}" if a.de else "Skipped: not assigned")   # E3
+            return a.mio
+        return mio
+
+    # --- E2: reclamo de un ticket en un tablero compartido (el canal es el propio tablero, sin servidor aparte)
+    @property
+    def reclamo_minutos(self) -> float:
         try:
-            self._mover(t, nuevo)
-            self.almacen.poner(tarea_id, estado_tablero=nuevo.lower(), estado_nombre=nuevo, estado_desde=ahora())            # para no tomarlo como un movimiento tuyo
-        except Exception as e:  # noqa: BLE001 - es informativo: el trabajo sigue aunque el tablero no se deje
-            log.warning("no pude pasar %s a %s: %s", tarea_id, nuevo, e)
+            return max(1.0, float(self.spec.get("reclamo_minutos") or RECLAMO_MINUTOS))
+        except (TypeError, ValueError):
+            return float(RECLAMO_MINUTOS)
+
+    def _releer(self, t: dict) -> list[dict]:
+        """Comentarios frescos del item: se relee el tablero, lo guardado puede estar viejo."""
+        it = next((i for i in self._items() if str(i["key"]) == str(t.get("key"))), None)
+        return self._coments(it) if it else []
+
+    def _marca_reclamo(self, aid: str, corrida_id: str, fin: bool = False) -> str:
+        if fin:
+            return f"{self.marca}\n<!-- memo-agente:claim-fin id={aid} corrida={corrida_id} -->"
+        return f"{self.marca}\n<!-- memo-agente:claim id={aid} corrida={corrida_id} ts={_ts(_utc())} -->"
+
+    def iniciar(self, tarea_id: str, corrida_id: str = "") -> dict:
+        """Empieza a trabajar el item. En un tablero compartido reclama el ticket ANTES de gastar (`{"ok": False, "ya_iniciado_por": <id>}` si otra instancia lo tiene;
+        si dos reclaman a la vez gana el mas antiguo, empate: id menor). Despues la tarjeta pasa a `en_curso` (In progress): sin esto, una tarea que ya contestaste seguia en
+        «Needs info» y una nueva en «Ready» mientras se trabajaba. Si el tablero no tiene ese estado o falla la escritura, no se detiene el trabajo."""
+        t = self.almacen.get(tarea_id)
+        if t is None:
+            return {"ok": True}
+        if self.compartido:
+            from .. import equipos
+            aid = equipos.agente_id()
+            otros = [r for r in vigentes(self._releer(t), self.reclamo_minutos) if r["agente"] != aid]
+            if otros:
+                return self._ceder(t, otros[0]["agente"])
+            self._comentar(t, self._marca_reclamo(aid, corrida_id))
+            ganador = next(iter(vigentes(self._releer(t), self.reclamo_minutos)), None)
+            if ganador and ganador["agente"] != aid:              # carrera: el otro reclamo es mas antiguo; me retiro sin gastar
+                self._comentar(t, self._marca_reclamo(aid, corrida_id, fin=True))
+                return self._ceder(t, ganador["agente"])
+            self.almacen.poner(tarea_id, reclamo={"corrida": corrida_id, "agente": aid}, ya_iniciado_por=None)
+        nuevo = self.estados.get("en_curso")
+        if nuevo and (t.get("estado_nombre") or "").strip().lower() != nuevo.lower():
+            try:
+                self._mover(t, nuevo)
+                self.almacen.poner(tarea_id, estado_tablero=nuevo.lower(), estado_nombre=nuevo, estado_desde=ahora())            # para no tomarlo como un movimiento tuyo
+            except Exception as e:  # noqa: BLE001 - es informativo: el trabajo sigue aunque el tablero no se deje
+                log.warning("no pude pasar %s a %s: %s", tarea_id, nuevo, e)
+        return {"ok": True}
+
+    def _ceder(self, t: dict, otro: str) -> dict:
+        log.info("%s: %s is already being worked by %s", self.id, t["id"], otro)
+        self.almacen.poner(t["id"], ya_iniciado_por=otro)
+        self.almacen.mensaje(t["id"], "sistema", f"Skipped: running on {otro}")   # E3
+        return {"ok": False, "ya_iniciado_por": otro}
+
+    # --- E4: limite del plan compartido (misma suscripcion): se avisa en la epica o en `limite_item`
+    def _item_limite(self, items: list[dict]) -> dict | None:
+        """El item donde se publica el limite: `limite_item` (key, URL o numero de issue) o, si no, la epica (el item con mas
+        sub-issues; empate: la URL menor). Las dos instancias leen el mismo tablero, asi que eligen el mismo."""
+        fijo = str(self.spec.get("limite_item") or "").strip()
+        if fijo:
+            return next((i for i in items if fijo in (str(i.get("key")), str(i.get("url") or ""))
+                         or str(i.get("url") or "").rstrip("/").endswith("/" + fijo.lstrip("#"))), None)
+        epicas = [i for i in items if int(i.get("hijos") or 0) > 0]
+        return min(epicas, key=lambda i: (-int(i.get("hijos") or 0), str(i.get("url") or i.get("key")))) if epicas else None
+
+    def _adoptar_limite(self, items: list[dict]) -> None:
+        from .. import limite_plan
+        it = self._item_limite(items)
+        if it:
+            try:
+                limite_plan.adoptar(self.cfg.workdir, self._coments(it))
+            except ErrorFuente as e:
+                log.warning("%s: could not read the plan-limit marker: %s", self.id, e)
+
+    def publicar_limite(self, hasta: str, agente: str) -> bool:
+        """Comenta la marca `plan-limit` si no hay ya una vigente igual o mas tardia (dos instancias no se pisan ni duplican)."""
+        if not self.compartido:
+            return False
+        from .. import limite_plan
+        it = self._item_limite(self._items())
+        if it is None:
+            log.warning("%s: no epic or `limite_item` to publish the plan limit on", self.id)
+            return False
+        previo = limite_plan.de_comentarios(self._coments(it))
+        if previo and limite_plan._ts(previo["hasta"]) >= hasta:
+            return False
+        self._comentar(it, f"{self.marca}\n{limite_plan.marca(hasta, agente)}\nPlan limit reached on {agente}: paused until {hasta} (UTC).")
+        return True
+
+    def latido(self, tarea_id: str) -> None:
+        """Renueva el reclamo mientras se trabaja (cada `LATIDO_SEGUNDOS`)."""
+        t = self.almacen.get(tarea_id)
+        r = (t or {}).get("reclamo")
+        if self.compartido and r:
+            self._comentar(t, self._marca_reclamo(r["agente"], r["corrida"]))
+
+    def soltar(self, tarea_id: str) -> None:
+        """Cierra el reclamo si sigue abierto (la tarea fallo sin escribir resultado): el ticket queda libre al instante."""
+        t = self.almacen.get(tarea_id)
+        if t:
+            self._cerrar_reclamo(t)
+
+    def _cerrar_reclamo(self, t: dict) -> None:
+        r = t.get("reclamo")
+        if self.compartido and r:
+            self._comentar(t, self._marca_reclamo(r["agente"], r["corrida"], fin=True))
+            self.almacen.poner(t["id"], reclamo=None)
 
     def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
         estado = cuerpo.get("estado")
@@ -322,6 +507,7 @@ class FuenteTablero(Fuente):
             menciones = "".join(f"@{x} " for x in self._dueno(t.get("titulo", ""), t.get("asignados")).notificar)
         try:
             self._comentar(t, f"{self.marca}\n{menciones}**[{estado}]** {mensaje}{extra}")
+            self._cerrar_reclamo(t)                               # E2: el resultado ya esta escrito; el ticket queda libre
             nuevo = self.estados.get(destino)
             if nuevo:
                 self._mover(t, nuevo)
@@ -383,7 +569,10 @@ class FuenteTablero(Fuente):
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
                 "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion"),
-                "cerrado": bool(t.get("cerrado")), "conflicto": bool(t.get("conflicto"))}
+                "cerrado": bool(t.get("cerrado")), "conflicto": bool(t.get("conflicto")),
+                # E3: quien lo tiene (reclamo vigente) y a quien pertenece (E1); solo con `compartido`
+                "compartido": self.compartido, "reclamado_por": t.get("reclamado_por"), "latido": t.get("latido"),
+                "motivo": t.get("motivo"), "de": t.get("de")}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""

@@ -68,18 +68,16 @@ def _ruta_limite(workdir: Path) -> Path:
 
 
 def marcar_limite_plan(workdir: Path, hasta: str, mensaje: str = "") -> None:
-    """El plan de Claude llego a su limite: el agente no corre hasta `hasta` (UTC sin zona). Lo escribe el agente; la interfaz solo lo lee."""
-    escribir_json(_ruta_limite(workdir), {"hasta": hasta, "mensaje": mensaje, "visto": ahora()})
+    """El plan de Claude llego a su limite: el agente no corre hasta `hasta` (UTC sin zona). Comparte archivo con `limite_plan.py` (E4: la otra instancia lo adopta del tablero)."""
+    from .. import limite_plan as lp
+    dt = lp._leer_ts(hasta)
+    if dt:
+        lp.marcar_limite_plan(workdir, dt)
 
 
 def limite_plan(workdir: Path) -> dict | None:
-    d = leer_json(_ruta_limite(workdir), None)
-    try:
-        if d and datetime.fromisoformat(str(d["hasta"])) > _utc():
-            return d
-    except (KeyError, TypeError, ValueError):
-        pass
-    return None
+    from .. import limite_plan as lp
+    return lp.activo(workdir)
 
 COSTES = "costes.jsonl"
 DIAS_COSTES = 90

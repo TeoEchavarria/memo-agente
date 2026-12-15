@@ -5,16 +5,17 @@ import json
 import os
 import re
 import logging
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 
-from . import equipos, eventos, flujo, github, memoria, proyectos, repos, secretos
+from . import equipos, eventos, flujo, github, limite_plan, memoria, proyectos, repos, secretos
 from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import Salida, ejecutar
-from .fuentes.local import limite_plan
 from .esquemas import ESQUEMA_RESULTADO, ESQUEMA_TRIAJE
 
 log = logging.getLogger("agente.corrida")
@@ -62,6 +63,12 @@ def prompt_trabajo(t: dict, triaje: dict | None, sol: "proyectos.Solicitud | Non
 def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     """Devuelve un resumen. Nunca lanza: un fallo se reporta en la corrida."""
     escribir_conexiones(cfg, pol)        # que la interfaz vea que conexiones hay (solo booleanos)
+    lim = limite_plan.activo(cfg.workdir)
+    if lim:                              # E4: ni se abre la corrida; se reintenta sola y retoma tras el reinicio
+        _publicar_limite(cfg, api)
+        log.info("corrida omitida: limite del plan hasta %s", lim["hasta"])
+        _marcar_reanudar(cfg, "limite del plan de Claude")
+        return {"estado": "omitida", "motivo": f"{limite_plan.ETIQUETA} until {lim['hasta']}"}
     try:
         corrida = api.iniciar_corrida(disparador)
     except TopeAgotado as e:
@@ -76,11 +83,19 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     hechas, errores, estado = [], [], "ok"
     gasto_eq: dict[str, float] = {}
     pausados: set[str] = set()
+    plan = None
     try:
         tareas = api.pendientes()
         if tareas and getattr(api, "tiene_memoria", True):
             memoria.bajar(api, cfg.memoria_dir)
         for t in tareas:
+            lim = limite_plan.activo(cfg.workdir)       # E4: propio o adoptado del tablero al sincronizar
+            if lim:
+                _publicar_limite(cfg, api)
+                estado, plan = "recortada", lim["hasta"]
+                log.info("limite del plan hasta %s: el resto de la cola espera al reinicio", plan)
+                _marcar_reanudar(cfg, "limite del plan de Claude")
+                break
             if not _tope_ok(api):
                 estado = "recortada"
                 log.info("tope alcanzado a mitad de corrida")
@@ -104,9 +119,13 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             tope = min(usd_corrida - usd, usd_corrida)
             if est["restante"] is not None:
                 tope = min(tope, est["restante"])
-            if hasattr(api, "iniciar"):                  # el tablero ve que se esta trabajando (In progress), no se queda en Ready / Needs info
-                api.iniciar(t["id"])
-            r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
+            if not _reclamar(api, t, cid):              # E2: otra instancia lo tiene (reclamo vigente): no se gasta
+                continue
+            try:
+                with _latiendo(api, t["id"]):
+                    r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
+            finally:
+                _soltar(api, t["id"])
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
             gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
             _anotar_coste(cfg, t, r, eq)
@@ -115,9 +134,10 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                     api.anotar_gasto(t["id"], r["usd"])
                 except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
                     log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
-            if r["error"] and limite_plan(cfg.workdir):  # se acabo el cupo del plan: no es culpa de la tarea, se reintenta tras el reinicio
+            if r["error"] and (str(r["error"]).startswith(limite_plan.ETIQUETA) or limite_plan.activo(cfg.workdir)):   # se acabo el cupo del plan: no es culpa de la tarea
+                _publicar_limite(cfg, api)               # E4: se avisa a la otra instancia; la cola sigue sola tras el reinicio (`reanudar.json`)
                 errores.append(f"{t['titulo'][:40]}: Claude plan limit reached; waiting for the reset")
-                estado = "recortada"
+                estado, plan = "recortada", (limite_plan.activo(cfg.workdir) or {}).get("hasta") or "reset"
                 _marcar_reanudar(cfg, "limite del plan de Claude")
                 break
             clave_corte = f"{t['id']}#corte"
@@ -147,7 +167,8 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     finally:
         _guardar_fallos(cfg, fallos)
         resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "") \
-            + (f"; en pausa: {', '.join(sorted(pausados))}" if pausados else "")
+            + (f"; en pausa: {', '.join(sorted(pausados))}" if pausados else "") \
+            + (f"; {limite_plan.ETIQUETA} hasta {plan}" if plan else "")
         try:
             api.cerrar_corrida(cid, estado=estado, tokens=tokens,
                                tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
@@ -157,6 +178,66 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
         _encadenar(cfg, api)
     return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
             "pausados": sorted(pausados)}
+
+
+def _publicar_limite(cfg: Config, api) -> None:
+    """E4: si el limite lo vio esta instancia, se avisa a la otra por el tablero compartido (una sola vez)."""
+    d = limite_plan.leer(cfg.workdir)
+    if not d.get("publicar") or not hasattr(api, "publicar_limite"):
+        return
+    try:
+        api.publicar_limite(d["hasta"], d["id"])
+        limite_plan.publicado(cfg.workdir)
+    except Exception as e:  # noqa: BLE001 - se reintenta en la siguiente vuelta
+        log.warning("no pude publicar el limite del plan: %s", e)
+
+
+def _reclamar(api, t: dict, cid: str) -> bool:
+    """E2: en un tablero compartido, reclama el ticket antes de trabajarlo. Las fuentes sin `iniciar` siempre trabajan."""
+    if not hasattr(api, "iniciar"):
+        return True
+    try:
+        r = api.iniciar(t["id"], cid)
+    except Exception as e:  # noqa: BLE001 - sin poder reclamar no se trabaja: otra instancia podria tenerlo
+        log.warning("no pude reclamar %s: %s", t.get("id"), e)
+        return False
+    if not r.get("ok", True):
+        log.info("tarea %s ya la trabaja %s", t.get("id"), r.get("ya_iniciado_por"))
+        return False
+    return True
+
+
+@contextmanager
+def _latiendo(api, tarea_id: str):
+    """E2: renueva el reclamo cada `LATIDO_SEGUNDOS` mientras se trabaja; si el proceso muere, el reclamo caduca solo."""
+    if not hasattr(api, "latido"):
+        yield
+        return
+    from .fuentes.tablero import LATIDO_SEGUNDOS
+    alto = threading.Event()
+
+    def latir():
+        while not alto.wait(LATIDO_SEGUNDOS):
+            try:
+                api.latido(tarea_id)
+            except Exception as e:  # noqa: BLE001 - un latido perdido no corta el trabajo
+                log.warning("latido de %s fallo: %s", tarea_id, e)
+    h = threading.Thread(target=latir, daemon=True, name=f"latido-{tarea_id}")
+    h.start()
+    try:
+        yield
+    finally:
+        alto.set()
+        h.join(timeout=5)
+
+
+def _soltar(api, tarea_id: str) -> None:
+    """E2: si no se llego a escribir el resultado (fallo), el reclamo se cierra igual para no esperar a que caduque."""
+    if hasattr(api, "soltar"):
+        try:
+            api.soltar(tarea_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("no pude soltar el reclamo de %s: %s", tarea_id, e)
 
 
 def _equipo_de(cfg: Config, t: dict) -> str:

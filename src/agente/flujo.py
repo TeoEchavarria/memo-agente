@@ -11,6 +11,7 @@ import dataclasses
 import json
 import logging
 import re
+from pathlib import Path
 
 from . import conflictos, declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
 from .ejecutor import Salida, ejecutar
@@ -91,6 +92,15 @@ def bajar_adjuntos(cfg, v, t: dict, tk: str, cliente=None) -> list[Path]:
         except (httpx.HTTPError, ValueError, OSError, adjuntos.ErrorAdjunto):
             continue
     return out
+
+
+def _evento_merge(p, url_pr: str, checks_ok: bool, ev: dict | None = None) -> bool:
+    """Lee las reglas del ambiente de la primera rama (no un `auto_validate` global) y deja en el evento si el PR puede
+    fusionarse solo o por que no. No fusiona: devuelve la decision."""
+    ok, motivo = proyectos.merge_automatico(p, checks_ok)
+    if p.ramas:
+        eventos.emitir("promocion", ("Eligible for " if ok else "Not auto-merged: ") + motivo, recurso=url_pr, **(ev or {}))
+    return ok
 
 
 def _token(cfg, p) -> str:
@@ -731,6 +741,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
         raise _Fin(responder("espera_usuario", f"The change passed the checks but I could not publish it: {e}\nIt is committed on branch {rama}.", False)) from None
     if ent["pr"]:
         eventos.emitir("pr", f"Draft pull request opened: {ent['pr']}", recurso=ent["pr"], **ev)
+        _evento_merge(v, ent["pr"], res.ok, ev)
         if con_hilo():
             hilos.anadir(p.id, tid, "sistema", f"PR {ent['pr']} · {aut['linea']}", "hito")
     else:

@@ -914,6 +914,29 @@ const TASK_STATE_CLASS = { nueva: "", respondida: "", espera_usuario: "warn", ne
 
 /* D1 · Responsable column: initials + name, "—" without an owner; full name and origin (assignee, lead, personal) in the tooltip. */
 const initials = (s) => String(s || "").split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("") || "?";
+// E3 · who has each ticket on a shared board, and the disabled "Send to agent" when it belongs to another instance
+const hhmm = (iso) => (iso ? new Date(iso).toISOString().slice(11, 16) + " UTC" : "");
+function claimLabel(t, me) {
+  if (!t || !t.shared) return "";
+  if (t.claimed_by && t.claimed_by !== me) return `<span class="pill warn claim">Running on ${esc(t.claimed_by)}</span>`;
+  if (t.claimed_by) return `<span class="pill ok claim" title="Last heartbeat">Running here · ${esc(hhmm(t.heartbeat))}</span>`;
+  if (!t.assigned_to) return `<span class="pill claim">Not assigned</span>`;
+  return t.mine ? `<span class="pill ok claim">Assigned to you (${esc(me || t.assigned_to)})</span>` : `<span class="pill claim">Assigned to ${esc(t.assigned_to)}</span>`;
+}
+function sendButton(t) {
+  if (!t || !t.shared || t.mine) return "";
+  const who = t.claimed_by || t.assigned_to;
+  return `<button class="btn sm send-agent" disabled title="Out of scope: reassign on the board">${who ? `Not assigned to you · belongs to ${esc(who)}` : "Not assigned to you"}</button>`;
+}
+function agentsPanel(host, projectId) {
+  host.innerHTML = loading;
+  S.get(`/projects/${encodeURIComponent(projectId)}/agents`).then((r) => {
+    host.innerHTML = r.agents.length ? `<table><thead><tr><th>Agent</th><th>Last heartbeat</th><th>Current ticket</th><th class="r">Recent spend</th><th class="r">Assigned</th></tr></thead><tbody>${r.agents.map((a) =>
+      `<tr><td><span class="chip mono">${esc(a.id)}</span>${a.me ? ' <span class="muted">(this one)</span>' : ""}</td><td>${a.heartbeat ? esc(fmtAgo(Date.parse(a.heartbeat))) : "–"}</td>
+       <td style="white-space:normal">${a.current ? esc(a.current.title) : '<span class="muted">Idle</span>'}</td><td class="r num">${a.usd == null ? "—" : fmtUsd(a.usd)}</td><td class="r num">${a.assigned}</td></tr>`).join("")}</tbody></table>` : empty("No agents seen", "");
+  }).catch((e) => { host.innerHTML = errorBox(e, "the workspace service"); });
+}
+
 function ownerBadge(x) {
   if (!x || !x.owner) return `<span class="muted" title="${x && x.owner_source ? "No owner · " + esc(x.owner_source) : "No owner"}">—</span>`;
   const name = x.owner_name || x.owner;
@@ -921,10 +944,14 @@ function ownerBadge(x) {
   return `<span class="owner" title="${esc(tip)}"><span class="owner-ini">${esc(initials(name))}</span><span class="owner-name">${esc(name)}</span></span>`;
 }
 
-function activityPanel(host, projectId) {
+function activityPanel(host, projectId, runsHost, onLoad) {      // D4: `runsHost` puts the runs table in the right column; D5: `onLoad` re-reads Active tickets
+  const runsHtml = `<div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
   host.innerHTML = `<div class="toolbar"><button class="btn" id="act-refresh">${ICON.refresh || "↻"} Refresh</button><span class="muted" id="act-note"></span></div>
     <div class="panel"><div class="table-wrap" id="act-tasks">${loading}</div></div>
-    <h3 style="margin:18px 0 8px">Recent runs</h3><div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
+    ${runsHost ? "" : `<h3 style="margin:18px 0 8px">Recent runs</h3>${runsHtml}`}
+    ${projectId ? `<h3 style="margin:18px 0 8px">Agents</h3><div class="panel"><div class="table-wrap" id="act-agents"></div></div>` : ""}`;
+  if (runsHost) runsHost.innerHTML = runsHtml;
+  const runsEl = $("#act-runs", runsHost || host);
   const note = $("#act-note", host), btn = $("#act-refresh", host);
   const teamsOn = ME.scopes.length > 1, inScope = !projectId && scoped();   // a project page is not filtered by scope
   // D1 · "Only mine" only exists with equipos.json (a known login and more than one scope)
@@ -946,7 +973,7 @@ function activityPanel(host, projectId) {
     note.innerHTML = `${esc(fuentes)}.${inScope ? ` Scope: ${esc(scopeLabel())} (${tasks.length} of ${a.total_tasks ?? tasks.length} tasks).` : ""} Checked ${esc(fmtAgo(parseFecha(a.read_at)))}.${ocultas ? ` ${ocultas} not started stay on the board (see Threads).` : ""}${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
     note.style.color = a.sources.some((x) => x.error) || !a.sources.length ? "var(--bad)" : "";
     $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th><th class="owner-col">Owner</th></tr></thead><tbody>${tasks.map((t) =>
-      `<tr${t.project ? ` class="click" data-go="${esc(t.project)}|${esc(t.id)}" title="${t.awaiting ? "Go to where you validate it" : "Open this thread"}"` : ""}><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}<div class="owner-tag">${ownerBadge(t)}</div></td>
+      `<tr${t.project ? ` class="click" data-go="${esc(t.project)}|${esc(t.id)}" title="${t.awaiting ? "Go to where you validate it" : "Open this thread"}"` : ""}><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}<div class="owner-tag">${ownerBadge(t)}</div>${t.shared ? `<div class="claim-row">${claimLabel(t, a.agent_id)} ${sendButton(t)}</div>` : ""}</td>
        <td><span class="chip">${esc(t.source || "")}</span></td>
        <td>${t.project ? `<a class="chip mono" href="#/projects/${encodeURIComponent(t.project)}">${esc(t.project)}${t.repo && t.repo !== t.project ? "·" + esc(t.repo) : ""}</a>` : t.unknown_project ? `<span class="pill bad" title="${esc(t.unknown_project)}">Unknown</span>` : '<span class="muted">None</span>'}</td>
        <td>${t.size ? `<span class="chip">${esc(t.size.toUpperCase())}</span>` : '<span class="muted">–</span>'}</td>
@@ -954,7 +981,7 @@ function activityPanel(host, projectId) {
        <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td><td class="owner-col">${ownerBadge(t)}</td></tr>`).join("")}</tbody></table>`
       : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
-    $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
+    runsEl.innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
       `<tr class="click" data-run="${esc(r.id)}"><td>${when(r.start)}</td><td>${esc(r.trigger || "")}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td>
        <td class="r num">${fmtUsd(r.usd)}</td><td>${r.projects.map((x) => `<span class="chip mono">${esc(x)}</span>`).join(" ") || '<span class="muted">–</span>'}</td><td style="white-space:normal">${esc(r.last_event)}<div class="owner-tag">${ownerBadge(r)}</div></td><td class="owner-col">${ownerBadge(r)}</td></tr>`).join("")}</tbody></table>`
       : empty("No runs yet", "");
@@ -974,6 +1001,8 @@ function activityPanel(host, projectId) {
     try { draw(await S.get(inScope ? withScope(url) : url)); }
     catch (e) { $("#act-tasks", host).innerHTML = errorBox(e, "the workspace service"); }
     finally { btn.disabled = false; btn.classList.remove("busy"); }
+    if (projectId && $("#act-agents", host)) agentsPanel($("#act-agents", host), projectId);   // E3
+    if (onLoad) await onLoad(sync);           // D5: after the sources were read, so Active tickets sees the same data
   };
   btn.onclick = () => load(true);
   load(false);

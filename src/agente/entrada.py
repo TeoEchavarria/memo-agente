@@ -29,6 +29,11 @@ def correr_fuentes(cfg, fuentes, pol, disparador: str) -> dict:
         total["usd"] += float(r.get("usd") or 0)
         total["tokens"] += int(r.get("tokens") or 0)
         total["motivo"] = total["motivo"] or r.get("motivo")
+    if str(total["motivo"] or "").startswith("Paused · plan limit"):    # E4: toda la cola espera al reinicio y se reintenta sola
+        estados.append("omitida")
+        total["estado"] = "omitida"
+        total["usd"] = round(total["usd"], 4)
+        return total
     total["estado"] = "error" if "error" in estados else "recortada" if "recortada" in estados else "omitida" if all(e == "omitida" for e in estados) else "ok"
     total["usd"] = round(total["usd"], 4)
     return total
