@@ -318,6 +318,34 @@ def agentes(d: Path, env: dict, semillas: Path, proyecto: str) -> dict:
     return {"project": proyecto, "me": aid, "agents": sorted(vistos.values(), key=lambda x: (not x["me"], x["id"]))}
 
 
+def limite_plan_vista(env: dict, horas: int = 24) -> dict:
+    """E4 · `GET /plan-limit`: si la suscripcion esta en pausa (`Paused · plan limit`) y los tokens por hora de cada instancia.
+    Esta instancia sale de sus runs locales; la otra solo se conoce por lo que publica en el tablero (por ahora, su marca de limite)."""
+    from datetime import datetime, timedelta, timezone
+    from . import limite_plan
+    work = Path(env.get("WORKDIR", "/work"))
+    aid = equipos.agente_id()
+    ahora = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    cubetas = {(ahora - timedelta(hours=i)).strftime("%Y-%m-%dT%H:00Z"): 0 for i in range(horas - 1, -1, -1)}
+    try:
+        jobs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {})
+    except (OSError, ValueError):
+        jobs = {}
+    for j in jobs.values():
+        for r in j.get("runs", []) if isinstance(j, dict) else []:
+            try:
+                h = datetime.fromisoformat(str(r.get("inicio"))).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00Z")
+            except (TypeError, ValueError):
+                continue
+            if h in cubetas:
+                cubetas[h] += int(r.get("tokens") or 0)
+    est = limite_plan.estado(work)
+    agentes_v = [{"id": aid, "me": True, "hours": [{"hour": h, "tokens": t} for h, t in cubetas.items()]}]
+    if est["by"] and est["by"] != aid:
+        agentes_v.append({"id": est["by"], "me": False, "hours": None})      # la otra instancia: vista por su marca, sin gasto
+    return {**est, "me": aid, "agents": agentes_v}
+
+
 def _responsable_run(r: dict, por_id: dict) -> dict:
     """D1: el responsable de un run es el dueño del ticket que trabajo (campo `tarea` de sus eventos). Sin ticket conocido,
     o con tickets de dueños distintos, va en null (por ejemplo "Agent working in...")."""
@@ -706,6 +734,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
         def _despachar(self, metodo: str, ruta: str):
             if metodo == "GET" and ruta == "/health":
                 return 200, {"ok": True}
+            if metodo == "GET" and ruta == "/plan-limit":                 # E4
+                return 200, limite_plan_vista(env)
             if metodo == "GET" and ruta.startswith("/memo/"):
                 return self._memo(self.path[len("/memo/"):])
             m = re.fullmatch(r"/connections(?:/([a-z]+))?", ruta)

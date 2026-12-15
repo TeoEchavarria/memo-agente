@@ -140,6 +140,8 @@ class FuenteTablero(Fuente):
         except ErrorFuente as e:
             self.almacen.modificar(lambda d: d["meta"].update(error=str(e)[:300], error_en=ahora()))
             raise
+        if self.compartido:
+            self._adoptar_limite(items)
         ctx = self._contexto_dueno() if self.con_dueno else None
         listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
         en_curso = (self.estados.get("en_curso") or "").lower()
@@ -304,6 +306,41 @@ class FuenteTablero(Fuente):
         self.almacen.poner(t["id"], ya_iniciado_por=otro)
         self.almacen.mensaje(t["id"], "sistema", f"Skipped: running on {otro}")   # E3
         return {"ok": False, "ya_iniciado_por": otro}
+
+    # --- E4: limite del plan compartido (misma suscripcion): se avisa en la epica o en `limite_item`
+    def _item_limite(self, items: list[dict]) -> dict | None:
+        """El item donde se publica el limite: `limite_item` (key, URL o numero de issue) o, si no, la epica (el item con mas
+        sub-issues; empate: la URL menor). Las dos instancias leen el mismo tablero, asi que eligen el mismo."""
+        fijo = str(self.spec.get("limite_item") or "").strip()
+        if fijo:
+            return next((i for i in items if fijo in (str(i.get("key")), str(i.get("url") or ""))
+                         or str(i.get("url") or "").rstrip("/").endswith("/" + fijo.lstrip("#"))), None)
+        epicas = [i for i in items if int(i.get("hijos") or 0) > 0]
+        return min(epicas, key=lambda i: (-int(i.get("hijos") or 0), str(i.get("url") or i.get("key")))) if epicas else None
+
+    def _adoptar_limite(self, items: list[dict]) -> None:
+        from .. import limite_plan
+        it = self._item_limite(items)
+        if it:
+            try:
+                limite_plan.adoptar(self.cfg.workdir, self._coments(it))
+            except ErrorFuente as e:
+                log.warning("%s: could not read the plan-limit marker: %s", self.id, e)
+
+    def publicar_limite(self, hasta: str, agente: str) -> bool:
+        """Comenta la marca `plan-limit` si no hay ya una vigente igual o mas tardia (dos instancias no se pisan ni duplican)."""
+        if not self.compartido:
+            return False
+        from .. import limite_plan
+        it = self._item_limite(self._items())
+        if it is None:
+            log.warning("%s: no epic or `limite_item` to publish the plan limit on", self.id)
+            return False
+        previo = limite_plan.de_comentarios(self._coments(it))
+        if previo and limite_plan._ts(previo["hasta"]) >= hasta:
+            return False
+        self._comentar(it, f"{self.marca}\n{limite_plan.marca(hasta, agente)}\nPlan limit reached on {agente}: paused until {hasta} (UTC).")
+        return True
 
     def latido(self, tarea_id: str) -> None:
         """Renueva el reclamo mientras se trabaja (cada `LATIDO_SEGUNDOS`)."""

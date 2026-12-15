@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import corrida, declaracion, entrada, eventos, guiones, jobs as J
+from . import corrida, declaracion, entrada, eventos, guiones, jobs as J, limite_plan
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
 from .ejecutor import ejecutar
@@ -169,6 +169,9 @@ def _tarea_agente(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
     if servidores:
         lectura = {s: ctx.pol.servidores_mcp.get(s, ()) for s in servidores}
         mcp_tarea = (declaracion.subconjunto_mcp(cfg.ajustes_dir, cfg.config_dir, servidores, rundir / "mcp.json"), lectura)
+    lim = limite_plan.activo(cfg.workdir)
+    if lim:                                                             # E4: sin llamar a Claude; se reintenta tras el reinicio
+        return {"estado": "Skipped", "error": f"{limite_plan.ETIQUETA} until {lim['hasta']}", "reintentar": True}
     try:
         corrida_memo = ctx.api.iniciar_corrida(f"job:{job.clave}")      # el tope de consumo lo impone Memo
     except TopeAgotado as e:
@@ -181,6 +184,8 @@ def _tarea_agente(ctx: Ctx, job: J.Job, t: J.Tarea, params: dict, valores: dict)
                                tokens_cache_lectura=s.tokens_cache_lectura, usd=round(s.usd, 4), resumen=f"{job.clave}/{t.key}")
     except Exception as e:  # noqa: BLE001
         log.error("no pude cerrar la corrida %s: %s", corrida_memo.get("corrida_id"), e)
+    if not s.datos and str(s.error or "").startswith(limite_plan.ETIQUETA):
+        return {"estado": "Skipped", "error": s.error, "usd": s.usd, "tokens": s.tokens, "reintentar": True}
     if not s.datos:
         return {"estado": "Failed", "error": s.error or "No result", "usd": s.usd, "tokens": s.tokens}
     return {"estado": "Succeeded", "usd": s.usd, "tokens": s.tokens, "valores": {"output": str(s.datos.get("result", ""))}}

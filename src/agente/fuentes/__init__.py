@@ -92,7 +92,7 @@ def cargar(cfg) -> Fuentes:
 _CAMPOS = {
     "memo": (),
     "google_tasks": ("lista", "siguientes"),
-    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar", "reclamo_minutos"),
+    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar", "reclamo_minutos", "limite_item"),
     "azure_devops": ("organizacion", "proyecto", "wiql", "estados", "proyecto_agente", "repo_defecto"),
 }
 _ESTADOS = ("listo", "en_curso", "pregunta", "revision", "hecho")

@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import secretos
+from . import limite_plan, secretos
+from .limite_plan import marcar_limite_plan
 from .config import Config, Politica
 
 
@@ -115,6 +116,9 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
              correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo,
              skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None,
              env_extra: dict | None = None) -> Salida:
+    lim = limite_plan.activo(cfg.workdir)
+    if lim:                                       # E4: con el limite del plan vigente no se llama a Claude hasta el reinicio
+        return Salida(error=f"{limite_plan.ETIQUETA} until {lim['hasta']}")
     cwd.mkdir(parents=True, exist_ok=True)
     cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo, con_herramientas=con_herramientas,
                             sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea)
@@ -128,4 +132,9 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
     s = interpretar(p.stdout)
     if s.error and p.returncode != 0 and not p.stdout.strip():
         s.error = f"claude fallo (codigo {p.returncode}): {p.stderr.strip()[:300]}"
+    if s.error and not s.datos:
+        hasta = limite_plan.detectar(f"{s.error}\n{p.stderr or ''}")
+        if hasta:
+            marcar_limite_plan(cfg.workdir, hasta)
+            s.error = f"{limite_plan.ETIQUETA} until {limite_plan._ts(hasta)}"
     return s
