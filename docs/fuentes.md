@@ -158,3 +158,16 @@ Comandos (dentro del contenedor, `docker compose exec agente python -m agente ..
 - **Crear / editar / eliminar** (solo GitHub Projects; Google Tasks conserva su *New*): *New* pide repo, épica padre y estado inicial (**Backlog** o **Ready = al agente ya**) y crea el issue, lo añade al tablero y lo cuelga de la épica.
   El lápiz edita título, descripción (se lee **completa** del issue, nunca recortada) y talla, conservando el prefijo `[proyecto]`. La papelera **borra el issue para siempre** (hace falta ser admin del repo): se confirma escribiendo su número (`#43`) y desaparece al instante de la
   pantalla (`/ajustes/eliminados.json`); el agente purga su almacén e hilo en la siguiente sincronización.
+
+
+## Merge conflicts: se resuelven en el mismo PR
+
+En cada sincronizacion del agente (`conflictos.vigilar`), los tickets entregados cuyo PR sigue abierto se comprueban en GitHub (`mergeable_state == dirty`).
+Si hay conflicto, el ticket vuelve a la cola como una **iteracion en la misma rama y el mismo PR** (la tarjeta pasa a Ready, se comenta en el issue y el bucle pide una corrida; respeta los topes):
+
+1. Se trae la rama base del PR a su rama (`git merge origin/<base>`; la base nunca se toca).
+2. Si git lo une solo, no se gasta nada; si quedan archivos en conflicto, un agente resolutor los arregla conservando la intencion de ambos lados.
+3. Se validan las comprobaciones del repo y se empuja a la rama `claude/*` del PR. El PR es el mismo: no se abre otro.
+
+Limites: solo ramas `claude/*`; maximo 3 intentos por ticket (luego se avisa una vez y se deja de gastar; un PR limpio 10 minutos los restablece); un ticket cerrado no se vigila.
+Si no se puede resolver, el ticket pasa a «Needs info» diciendo que archivos chocan; la rama queda intacta. En la interfaz el boton Merge muestra «Resolving merge conflicts…» (con animacion) mientras tanto.

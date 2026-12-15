@@ -386,7 +386,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
                                  "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
-                                 "closed": bool(t.get("cerrado")), "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
+                                 "closed": bool(t.get("cerrado")), "resolving_conflict": bool(t.get("conflicto")), "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
                                  # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
@@ -619,7 +619,7 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
-                    "closed": bool(t.get("closed")), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
+                    "closed": bool(t.get("closed")), "resolving_conflict": bool(t.get("resolving_conflict")), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
     for r in out:                                                   # ya contestaste: la pregunta de antes (que quedo como resumen) no debe seguir bajo el titulo

@@ -107,8 +107,9 @@ def _h(token: str) -> dict:
 
 
 def info_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> dict:
-    """{state: open | draft | merged | closed, base, head}; todo vacio si no se puede saber (sin token, red, permisos)."""
-    vacio = {"state": "", "base": "", "head": ""}
+    """{state: open | draft | merged | closed, base, head, sha, conflicts}; todo vacio si no se puede saber (sin token, red, permisos).
+    `conflicts` = GitHub dice que el PR no se puede mergear por conflictos (`mergeable_state == dirty`); mientras GitHub lo calcula (`unknown`) es False."""
+    vacio = {"state": "", "base": "", "head": "", "sha": "", "conflicts": False}
     ref = partir_url(url_pr)
     if not ref or not token:
         return vacio
@@ -120,7 +121,8 @@ def info_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> dic
         return vacio
     d = r.json()
     estado = "merged" if d.get("merged") else "closed" if d.get("state") == "closed" else "draft" if d.get("draft") else "open"
-    return {"state": estado, "base": (d.get("base") or {}).get("ref", ""), "head": (d.get("head") or {}).get("ref", "")}
+    return {"state": estado, "base": (d.get("base") or {}).get("ref", ""), "head": (d.get("head") or {}).get("ref", ""),
+            "sha": (d.get("head") or {}).get("sha", ""), "conflicts": estado in ("open", "draft") and d.get("mergeable_state") == "dirty"}
 
 
 def checks_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> dict:

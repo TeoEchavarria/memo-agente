@@ -12,7 +12,7 @@ import json
 import logging
 import re
 
-from . import declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
+from . import conflictos, declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
 from .ejecutor import Salida, ejecutar
 from .esquemas import ESQUEMA_PLAN, ESQUEMA_RESULTADO
 from .hilos import Hilos, frase, limpiar_titulo
@@ -52,9 +52,11 @@ def iteracion_de(cfg, t: dict, v, tk: str) -> dict:
     if int(e.get("iteracion") or 0) >= n:                       # esta iteracion ya se entrego: un reintento no la rehace
         return base
     base["rehacer"] = True
-    estado = entrega.info_pr(e.get("pr") or "", tk)["state"] if e.get("pr") and tk else ""
-    if estado in ("open", "draft") and e.get("rama"):
-            base.update(rama=e["rama"], desde=f"origin/{e['rama']}")
+    pr = e.get("pr") or next((u for u in t.get("prs") or [] if (entrega.partir_url(u) or ("",))[0].lower() == v.repo.lower()), "")      # las marcas se borran al entregar: el PR sale del ticket
+    info = entrega.info_pr(pr, tk) if pr and tk else {}
+    rama_pr = e.get("rama") or str(info.get("head") or "")
+    if info.get("state") in ("open", "draft") and rama_pr.startswith("claude/"):
+        base.update(rama=rama_pr, desde=f"origin/{rama_pr}")
     else:
         base["rama"] = f"{rama_de(t)}-v{n + 1}"
     return base
@@ -381,6 +383,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     usd_max = min(usd_max, talla.usd_max)
     ev = {"tarea": t["titulo"][:80]}
     hilos, tid = Hilos(cfg.hilos_dir), str(t["id"])
+    conf = conflictos.conflicto_de(t)                          # el PR ya entregado tiene merge conflict: se resuelve en su misma rama (conflictos.py)
 
     def gasto(s: Salida) -> None:
         out["tokens"] += s.tokens
@@ -455,7 +458,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
         # 1. valorar (con herramientas de solo lectura sobre un worktree desprendido: nunca puede escribir)
         plan = None
         supuestos: list = []
-        if talla.valorar and cfg.triaje_previo:
+        if talla.valorar and cfg.triaje_previo and not conf:           # un conflicto no se valora ni se pregunta: se resuelve
             ya = max(sum(1 for m in hilos.leer(p.id, tid, 200) if m.get("tipo") == "pregunta") if con_hilo() else 0,
                  sum(1 for m in t.get("hilo") or [] if m.get("rol") == "agente"))          # tambien sin hilo propio: las preguntas que ya se hicieron
             ro = None
@@ -503,6 +506,8 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
 
         # 2-4. por cada repo tocado: ejecutar -> validar -> entregar
         vistas = _repos_en_juego(sol, plan)
+        if conf:                                               # solo el repo del PR con conflicto (los demas PR de la solicitud no se tocan)
+            vistas = [p.vista(r) for r in p.repos if r.repo.lower() == conflictos.repo_de(conf["pr"])] or vistas
         entregados: list[dict] = []
         marcas = cfg.espacio_dir / tid                         # un repo ya entregado deja una marca: si la tarea se reintenta no se rehace ni se reempuja
         for v in vistas:
@@ -532,6 +537,17 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
                 return f.out
     except _Fin as f:
         return f.out
+
+    if conf and entregados:                                    # conflicto resuelto: el PR es el mismo, no hay descripcion nueva ni se reabre la entrega entera
+        e = entregados[0]
+        urls = list(t.get("prs") or ([e["pr"]] if e["pr"] else []))
+        if con_hilo():
+            hilos.anadir(p.id, tid, "entrega", f"Merge conflicts with {conf['base']} resolved on {e['rama']}: {e['mensaje'][:300]} | checks: {e['checks'][:200]}", "hito")
+        eventos.emitir("resultado", f"hecha: {e['mensaje'][:200]}", **ev)
+        for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
+            m.unlink(missing_ok=True)
+        return responder("hecha", f"{e['mensaje']}\n\n" + (f"PR: {e['pr']}\n" if e["pr"] else "") + f"Checks: {e['checks']}", True, prs=urls,
+                         auto_validar=bool(urls) and bool(p.auto_validate), pr=e["pr"] or None)
 
     # 5. enlazar los PR entre si, cerrar el hilo (squash al universal) y, si el proyecto tiene memoria, que el agente de memoria la guarde
     mensaje_agente = entregados[0]["mensaje"] if len(entregados) == 1 else "\n".join(f"[{e['alias']}] {e['mensaje']}" for e in entregados)
@@ -584,6 +600,43 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
                      pr=prs[0]["pr"] if prs else None)
 
 
+def _fusionar_base(cfg, pol, sistema, t, sol, v, wt, rama, conf, tk, env, hilos, tid, talla, restante, responder, fallo, con_hilo, out, ev) -> str:
+    """Trae la rama base del PR a su rama (merge, sin tocar la base) y, si quedan archivos en conflicto, un agente resolutor los arregla ahi mismo. Devuelve el mensaje
+    de lo hecho; el commit de la fusion queda en el worktree y el flujo normal valida y empuja. Lanza `_Fin` si no hay nada que resolver o no se pudo."""
+    p, base = sol.proyecto, conf["base"]
+    try:
+        repos.alinear_con_remoto(wt, rama, tk)
+        repos.git(["fetch", "origin", base], wt, tk)
+        antes = repos.git(["rev-parse", "HEAD"], wt)
+        limpio = repos.fusionar(wt, f"origin/{base}", f"Merge {base} into {rama}")
+    except repos.ErrorGit as e:
+        raise fallo(str(e)) from None
+    if limpio:
+        if repos.git(["rev-parse", "HEAD"], wt) == antes:      # la rama ya tiene todo lo de la base: GitHub aun no recalculo o ya lo arreglaste tu
+            raise _Fin(responder("hecha", f"`{rama}` already contains everything in `{base}`, so there were no merge conflicts to resolve here.", False))
+        eventos.emitir("rama", f"Merged origin/{base} into {rama} without conflicts", recurso=rama, **ev)
+        return f"Merged `{base}` into the branch; there were no conflicting changes."
+    archivos = repos.conflictos(wt)
+    eventos.emitir("rama", f"Merging origin/{base} into {rama}: {len(archivos)} conflicted file(s)", recurso=rama, **ev)
+    if con_hilo():
+        hilos.anadir(p.id, tid, "sistema", f"Merge with {base} conflicts in: {', '.join(archivos[:10])}", "aviso")
+    tot = {"usd": 0.0, "tokens": 0}
+    contexto = (f"Context: this is pull request «{limpiar_titulo(sol.titulo)}». The branch `{rama}` (the feature) is being merged with `origin/{base}` (what changed in the base since). "
+                "Keep the intent of the feature AND the changes already in the base: do not drop either side, and do not delete files to make a conflict go away. "
+                "Where both sides edit the same lines, combine them so the result still builds.")
+    ok = paralelo._resolver(cfg, pol, sistema, agente, wt, f"origin/{base}", restante(), talla.segundos, env, tot, contexto)
+    out["usd"] += tot["usd"]
+    out["tokens"] += tot["tokens"]
+    if not ok:
+        repos.abortar_fusion(wt)
+        msg = (f"I could not resolve the merge conflicts with `{base}` on my own ({', '.join(archivos[:6])}). The branch `{rama}` is untouched. "
+               "Tell me in this thread which side should win in each file, or resolve them in the pull request, and I will continue.")
+        if con_hilo():
+            hilos.anadir(p.id, tid, "agente-1", msg, "pregunta")
+        raise _Fin(responder("espera_usuario", msg, False))
+    return f"Resolved the merge conflicts with `{base}` in {len(archivos)} file(s): {', '.join(archivos[:6])}."
+
+
 def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla, talla_k, tallas, con_hilo, gasto, restante, responder, fallo,
                    nota_mem, mcp, sondeo, out, ev, supuestos=None) -> dict:
     """Ejecuta, valida y entrega UN repo. Lanza `_Fin` si hay que parar (pregunta, fallo, comprobaciones rotas)."""
@@ -592,6 +645,10 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     solr = dataclasses.replace(sol, vista=v)
     tk = _token(cfg, v)
     it = iteracion_de(cfg, t, v, tk)
+    conf = conflictos.conflicto_de(t)
+    conf = conf if conf and conflictos.repo_de(conf["pr"]) == v.repo.lower() else None
+    if conf and it["desde"] is None:                           # el PR se fusiono o se cerro mientras tanto: no queda nada que resolver
+        raise _Fin(responder("hecha", f"The pull request is no longer open (merged or closed), so there are no merge conflicts left to resolve.", False))
     try:
         wt = corrida.preparar_checkout(cfg, t, solr, rama=it["rama"], desde=it["desde"])
     except repos.ErrorGit as e:
@@ -609,7 +666,9 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     plan_r = {**plan, "subtareas": sub} if plan else None
     usar_paralelo = bool(plan_r and plan_r["decision"] == "paralelo" and len(sub) > 1 and min(talla.agentes, p.max_agentes) > 1)
     mensaje_agente, datos_agente = "", {}
-    if usar_paralelo:
+    if conf:
+        mensaje_agente = _fusionar_base(cfg, pol, sistema, t, sol, v, wt, rama, conf, tk, env, hilos, tid, talla, restante, responder, fallo, con_hilo, out, ev)
+    elif usar_paralelo:
         r = paralelo.ejecutar(cfg=cfg, pol=pol, sistema=sistema, t=t, p=v, plan=plan_r, integracion=wt, rama=rama, agente=agente, hilos=hilos,
                               base_prompt=prompt_agente(t, solr, plan_r, "", "", sondeo=sondeo, vista=v, supuestos=supuestos), usd_max=restante(), segundos=talla.segundos,
                               max_agentes=min(talla.agentes, p.max_agentes), env=env, mcp=mcp, nota_mem=nota_mem)

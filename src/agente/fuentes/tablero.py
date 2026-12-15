@@ -261,8 +261,14 @@ class FuenteTablero(Fuente):
         if t is not None and usd > 0:
             self.almacen.marcar([tarea_id], gasto_usd=round(float(t.get("gasto_usd") or 0) + float(usd), 4))
 
+    def vigilar_conflictos(self) -> list[str]:
+        """Los PR entregados con merge conflict vuelven a la cola para resolverse en su misma rama (`conflictos.py`). Solo el agente (la interfaz no escribe en /work)."""
+        from .. import conflictos
+        return conflictos.vigilar(self)
+
     def pendientes(self) -> list[dict]:
         self.sincronizar()
+        self.vigilar_conflictos()
         lectura = self.almacen.meta().get("lectura")
         self._autopilot_liberar(lectura)
         out = []
@@ -271,6 +277,7 @@ class FuenteTablero(Fuente):
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
                             "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []),
                             "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])], "iteracion": int(t.get("feedback_n") or 0),                # n.º de iteraciones de feedback (no es el campo Iteration/sprint del tablero)
+                            "prs": list((t.get("entrega") or {}).get("prs") or []), "conflicto": t.get("conflicto") or None,
                             "adjuntos": [u for m in self.almacen.mensajes(t["id"]) if m.get("rol") == "usuario" for u in (m.get("adjuntos") or [])][-10:]})
         return out
 
@@ -298,10 +305,12 @@ class FuenteTablero(Fuente):
         mensaje = str(cuerpo.get("mensaje", ""))[:5500]
         prs = [str(u) for u in (cuerpo.get("prs") or []) if str(u).startswith("http")][:8]
         if estado == "hecha" and prs:
-            self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or "")[:1800], "titular": str(cuerpo.get("hilo_titular") or "")[:140]})
+            previa = t.get("entrega") or {}                         # una iteracion sin descripcion nueva (p. ej. resolver un conflicto) conserva la de la entrega
+            self.almacen.poner(tarea_id, entrega={"prs": prs, "resumen": str(cuerpo.get("hilo_resumen") or previa.get("resumen") or "")[:1800],
+                                                  "titular": str(cuerpo.get("hilo_titular") or previa.get("titular") or "")[:140]})
         self.almacen.mensaje(tarea_id, "agente", mensaje, corrida_id=cuerpo.get("corrida_id"), avance=bool(cuerpo.get("avance")), accion=cuerpo.get("accion"))
         self.almacen.poner(tarea_id, estado=estado, resumen=resumen_de(mensaje), intentos=int(t.get("intentos", 0)) + 1, ultima_corrida=ahora(),
-                           accion=cuerpo.get("accion") if estado == "necesita_ok" else None,
+                           accion=cuerpo.get("accion") if estado == "necesita_ok" else None, conflicto=None,       # el conflicto se resolvio (o se dijo por que no)
                            **({"pr": str(cuerpo["pr"])[:300]} if cuerpo.get("pr") else {}))      # C4: el PR entregado, para la vista del lider
         t = self.almacen.get(tarea_id)
         extra = "\n\nReply SI or NO in a comment." if estado == "necesita_ok" else ("\n\nAnswer in a comment." if estado == "espera_usuario" else "")
@@ -374,7 +383,7 @@ class FuenteTablero(Fuente):
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
                 "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion"),
-                "cerrado": bool(t.get("cerrado"))}
+                "cerrado": bool(t.get("cerrado")), "conflicto": bool(t.get("conflicto"))}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""

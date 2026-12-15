@@ -209,6 +209,8 @@ def _sincronizar_fuentes(cfg: Config) -> None:
             continue
         try:
             f.sincronizar()
+            if hasattr(f, "vigilar_conflictos"):                                   # un PR entregado con merge conflict vuelve a la cola para resolverse en su rama
+                f.vigilar_conflictos()
         except Exception as e:  # noqa: BLE001 - el error ya queda en la fuente; las demas siguen
             log.warning("no pude sincronizar %s: %s", getattr(f, "id", "?"), e)
     _sincronizar_config(cfg)

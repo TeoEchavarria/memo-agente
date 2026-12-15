@@ -144,7 +144,7 @@ const stopTip = (s) => s.kind === "plan"
 /* Done NO es el final: el agente termino, pero solo esta completo cuando el issue esta CERRADO. */
 const doneChip = (r) => (r.closed ? '<span class="est ok solid" title="Closed on GitHub: accepted">Closed</span>'
   : '<span class="est half" title="The agent finished. It is complete only when you close the ticket.">Done · awaiting close</span>');
-const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> Checks running</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> ${esc(prGate(r).chip || "Checks running")}</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
   : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
@@ -156,7 +156,9 @@ const prGate = (r) => {
   const cs = openPrs(r).map((q) => ({ q, c: q.checks })).filter((x) => x.c);
   const run = cs.find((x) => x.c.state === "pending");
   if (run) return { kind: "wait", text: `Waiting for checks · ${run.c.total - run.c.pending}/${run.c.total}`, tip: "The pull request's checks are still running. You can merge when they finish; this updates by itself." };
-  if (cs.some((x) => x.c.conflicts)) return { kind: "bad", text: "Merge conflicts", tip: "GitHub reports conflicts in this pull request. Resolve them there, then merge." };
+  if (cs.some((x) => x.c.conflicts)) return r.resolving_conflict
+    ? { kind: "wait", chip: "Resolving conflicts", text: "Resolving merge conflicts…", tip: "The agent is merging the base branch into this pull request's branch and resolving the conflicts there. This updates by itself." }
+    : { kind: "bad", text: "Merge conflicts", tip: "GitHub reports conflicts in this pull request. The agent picks it up on its next sync and resolves them on the same branch (no action needed); you can also resolve them in GitHub." };
   if (cs.some((x) => x.c.state === "failure")) return { kind: "bad", text: "Checks failed", tip: "At least one check failed on this pull request. Open it to see which." };
   return null;
 };
