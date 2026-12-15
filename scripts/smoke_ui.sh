@@ -45,6 +45,9 @@ espera POST /api/settings/projects/web/promote  403   # promover a produccion si
 espera POST /api/settings/projects/web/requests 403   # crear un thread sin la cabecera X-Requested-With
 espera POST /api/settings/projects/web/requests/x/merge 403   # aceptar un PR sin la cabecera X-Requested-With
 espera POST /api/settings/projects/web/requests/x/reply 403   # sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/feedback 403   # feedback con adjuntos sin la cabecera X-Requested-With
+espera PUT  /api/settings/projects/web/requests/x 403   # editar un ticket sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/delete 403   # borrar un issue sin la cabecera X-Requested-With
 espera PUT  /api/settings/sources/google        403   # sin la cabecera X-Requested-With
 espera DELETE /api/settings/sources/google      403
 espera PUT  /api/settings/connections/github    403   # sin la cabecera X-Requested-With

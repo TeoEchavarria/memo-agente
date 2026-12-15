@@ -83,7 +83,7 @@ def herramientas_permitidas(pol: Politica, mcp: Path | None, modo: str, servidor
 
 def construir_comando(cfg: Config, pol: Politica, *, esquema: dict, usd_max: float, modo: str,
                       con_herramientas: bool, sistema: str, skills_texto: str = "",
-                      mcp_tarea: tuple[Path | None, dict] | None = None) -> list[str]:
+                      mcp_tarea: tuple[Path | None, dict] | None = None, dirs_extra: tuple = ()) -> list[str]:
     """`mcp_tarea` = (mcp.json solo con los servidores de esa task, {servidor: herramientas de lectura}) para las
     tareas de un job; sin el, se usa el mcp.json completo (el comportamiento de la corrida de Google Tasks)."""
     cmd = [cfg.claude_bin, "-p", "--output-format", "json", "--no-session-persistence",
@@ -99,6 +99,8 @@ def construir_comando(cfg: Config, pol: Politica, *, esquema: dict, usd_max: flo
     if mcp:
         cmd += ["--mcp-config", str(mcp)]
     cmd += ["--add-dir", str(cfg.memoria_dir)]
+    for dx in dirs_extra:                                    # p. ej. los adjuntos del usuario (capturas, PDF): el agente los abre con Read
+        cmd += ["--add-dir", str(dx)]
     return cmd
 
 
@@ -154,10 +156,10 @@ def ejecutar(cfg: Config, pol: Politica, prompt: str, *, esquema: dict, sistema:
              con_herramientas: bool, cwd: Path, usd_max: float, timeout: int,
              correr: Callable[..., subprocess.CompletedProcess] = correr_en_grupo,
              skills_texto: str = "", mcp_tarea: tuple[Path | None, dict] | None = None,
-             env_extra: dict | None = None) -> Salida:
+             env_extra: dict | None = None, dirs_extra: tuple = ()) -> Salida:
     cwd.mkdir(parents=True, exist_ok=True)
     cmd = construir_comando(cfg, pol, esquema=esquema, usd_max=usd_max, modo=modo, con_herramientas=con_herramientas,
-                            sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea)
+                            sistema=sistema, skills_texto=skills_texto, mcp_tarea=mcp_tarea, dirs_extra=dirs_extra)
     env = {**{k: v for k, v in os.environ.items() if k not in secretos.PRIVADAS}, "CLAUDE_CODE_DISABLE_AUTOUPDATE": "1", **(env_extra or {})}
     try:
         p = correr(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)

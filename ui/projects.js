@@ -134,14 +134,17 @@ const INTERNAL = new Set(["entrega", "sistema", "planificador", "validador"]);  
 const whoOf = (de) => WHO[de] || (String(de).startsWith("agente") ? "Agent" : de);
 const estChip = (st) => `<span class="est ${REQ_STATE[st].kind}">${esc(REQ_STATE[st].label)}</span>`;
 /* El estado que se muestra es el PROPIO de la fuente (Backlog, In review… en GitHub Projects; los de Azure DevOps…); lo que te necesita a ti se destaca con nuestra etiqueta. */
-const stLabel = (r) => r.native || REQ_STATE[r.state].label;
+const stLabel = (r) => (r.closed ? "Closed" : r.native || REQ_STATE[r.state].label);
 /* Una solicitud que el agente debe trabajar pero no avanza (tope de tokens, o ya tiene tu respuesta y espera su turno): la etiqueta de la fuente («Needs info»…) engaña. */
 const stopTip = (s) => s.kind === "plan"
   ? `Your Claude plan limit was reached.${s.resume_at ? ` It resets around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : ""} The agent waits and then runs everything in the queue by itself. Nothing extra is charged.`
   : s.kind === "budget"
   ? `${s.reason.charAt(0).toUpperCase() + s.reason.slice(1)}: ${Number(s.used).toLocaleString("en-US")} of ${Number(s.cap).toLocaleString("en-US")} tokens.${s.resume_at ? ` It resumes by itself around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or raise the limit.` : " Raise the limit to continue."}`
   : s.reason;
-const stChip = (r) => (prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> Checks running</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+/* Done NO es el final: el agente termino, pero solo esta completo cuando el issue esta CERRADO. */
+const doneChip = (r) => (r.closed ? '<span class="est ok solid" title="Closed on GitHub: accepted">Closed</span>'
+  : '<span class="est half" title="The agent finished. It is complete only when you close the ticket.">Done · awaiting close</span>');
+const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> Checks running</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
   : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
@@ -197,7 +200,9 @@ async function pageProject(id, query) {
     <div class="pp-cols" id="p-threads" hidden><aside class="pp-left"><div class="pp-lh"><strong id="lcount">Threads</strong><span class="lh-r"><label class="small muted"><input type="checkbox" id="closed"> Show closed</label>${teamsOn && ME.login ? `<label class="small muted mine-only"><input type="checkbox" id="mine-only" ${SCOPE === "mine" ? "checked" : ""}> Only my threads</label>` : ""}${canWrite() ? `<button type="button" class="btn small primary" id="newth-open">${ICON.plus || "+"} New</button>` : ""}</span></div>
       <div class="stf-row"><select id="stfilter" aria-label="Filter by status"><option value="">All statuses</option></select></div>
       <form class="newth" id="newth" hidden><input name="title" placeholder="What should the agent do?" maxlength="140" autocomplete="off" required>
-        <textarea name="text" rows="3" maxlength="1500" placeholder="Details (optional)"></textarea>
+        <textarea name="text" rows="3" maxlength="6000" placeholder="Details (optional, markdown)"></textarea>
+        <div class="nrow ngh" hidden><select name="repo" aria-label="Repository"></select><select name="parent" aria-label="Epic"></select>
+          <select name="state" aria-label="Initial state"><option value="backlog">Start in Backlog</option><option value="ready">Send to the agent now (Ready)</option></select></div>
         <div class="nrow"><select name="size" aria-label="Size"><option value="">Size: project default</option><option value="xs">XS: direct</option><option value="s">S: simple</option><option value="m">M: standard</option><option value="l">L: large</option></select>
           <span class="sp"></span><button type="button" class="btn small" id="newth-cancel">Cancel</button><button type="submit" class="btn small primary">Create thread</button></div></form>
       <div class="pp-list" id="left">${loading}</div></aside>
@@ -218,7 +223,7 @@ async function pageProject(id, query) {
   $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono" title="${esc(r.repo)}">${esc(r.alias)}</span>`).join(" ")} <span class="muted small">size ${esc(p.talla.toUpperCase())} · ${p.max_agentes} agent(s)</span>`;
   if ($("#edit")) $("#edit").onclick = () => projectDialog(data, p, () => pageProject(id));
 
-  let REQS = [], SEL = null, SHOW_CLOSED = false, CURTAB = "activity", ENVS = [], STATUS = "", SRC_STATES = [], FAST = null, PROMOTING = "";
+  let REQS = [], SEL = null, SHOW_CLOSED = false, CURTAB = "activity", ENVS = [], STATUS = "", SRC_STATES = [], SRCS = [], FAST = null, PROMOTING = "";
   const OPENEP = new Set();                                                 // epicas desplegadas en la lista
   const BUSY = new Map();                                                   // solicitud -> lo que se esta haciendo ("Merging…"): la tarjeta lo muestra con un spinner
   const bodyOf = (q, patch) => ({ repos: q.repos.map((r) => ({ repo: r.repo, alias: r.alias, ramas: r.ramas, validar: r.validar })), talla: q.talla, talla_minima: q.talla_minima,
@@ -350,11 +355,15 @@ async function pageProject(id, query) {
   };
   const stamp = (r) => `${r.updated}|${r.thread.messages}|${r.state}`;
   const progress = (r) => {
-    const total = Math.max(r.children_total || 0, (r.children || []).length), done = Math.min(total, Math.max(r.children_done || 0, kids(r).filter((k) => k.state === "done").length));
-    return total ? `<span class="prog" title="${done} of ${total} done"><span class="bar"><span style="width:${Math.round((100 * done) / total)}%"></span></span><span class="muted small">${done}/${total}</span></span>` : "";
+    const total = Math.max(r.children_total || 0, (r.children || []).length);
+    const hijos = kids(r);
+    const hechas = Math.min(total, Math.max(r.children_done || 0, hijos.filter((k) => k.state === "done").length));
+    const cerradas = Math.min(hechas, Math.max(r.children_closed || 0, hijos.filter((k) => k.closed).length));
+    const abiertas = hechas - cerradas, pc = (100 * cerradas) / (total || 1), pd = (100 * abiertas) / (total || 1);
+    return total ? `<span class="prog" title="${cerradas} closed · ${abiertas} done, awaiting close · ${total} in total"><span class="bar"><span class="seg-c" style="width:${pc.toFixed(1)}%"></span><span class="seg-d" style="width:${pd.toFixed(1)}%"></span></span><span class="muted small">${cerradas}/${total}${abiertas ? ` <span class="prog-d">+${abiertas}</span>` : ""}</span></span>` : "";
   };
   const leftCard = (r, hijo) => `<div class="th ${r.epic ? "epic" : ""} ${hijo ? "kid" : ""} ${r.id === SEL ? "sel" : ""} ${needsYou(r) ? "need" : ""}" role="button" tabindex="0" data-sel="${esc(r.id)}">
-    <div class="t">${r.state === "done" && !r.epic ? `<span class="tick" title="Done">${ICON.check}</span>` : ""}${r.epic ? `<button type="button" class="chev ${OPENEP.has(r.id) ? "open" : ""}" data-toggle="${esc(r.id)}" aria-label="${OPENEP.has(r.id) ? "Collapse" : "Expand"} the epic" aria-expanded="${OPENEP.has(r.id)}">${ICON.caret}</button>` : ""}${esc(r.title)}</div>
+    <div class="t">${r.state === "done" && !r.epic ? `<span class="tick ${r.closed ? "" : "half"}" title="${r.closed ? "Closed" : "Done, awaiting close"}">${ICON.check}</span>` : ""}${r.epic ? `<button type="button" class="chev ${OPENEP.has(r.id) ? "open" : ""}" data-toggle="${esc(r.id)}" aria-label="${OPENEP.has(r.id) ? "Collapse" : "Expand"} the epic" aria-expanded="${OPENEP.has(r.id)}">${ICON.caret}</button>` : ""}${esc(r.title)}</div>
     <div class="m">${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}${r.epic ? progress(r) + (r.autopilot && r.autopilot.active ? `<span class="chip ap-chip ${r.autopilot.status}" title="Autopilot: ${esc(r.autopilot.reason)}">${r.autopilot.status === "running" ? '<span class="spin" aria-hidden="true"></span> ' : ""}auto</span>` : "") : `<span class="muted small">${r.prs.length ? r.prs.length + (r.prs.length === 1 ? " PR" : " PRs") : "no PR yet"}</span>`}${extLink(r.url, "Open the ticket")}</div></div>`;
   const leftTree = (r) => leftCard(r, false) + (r.epic && OPENEP.has(r.id) ? `<div class="kids">${kids(r).filter((k) => visible(k) || (!STATUS && k.state === "done")).map((k) => leftCard(k, true)).join("") || '<div class="muted small kid-none">No tasks match.</div>'}</div>` : "");
   /* Modo autonomo: el agente recorre las tareas de la epica una tras otra hasta terminar, pararse o llegar al tope de gasto. */
@@ -369,7 +378,7 @@ async function pageProject(id, query) {
   const epicCard = (r) => {
     const cuenta = new Map();
     kids(r).forEach((k) => cuenta.set(stLabel(k), (cuenta.get(stLabel(k)) || 0) + 1));
-    return `<article class="up epic-head" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${extLink(r.url, "Open the epic")}</div>
+    return `<article class="up epic-head" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${extLink(r.url, "Open the epic")}${tkActions(r)}</div>
       <div class="r2">${progress(r)} <span class="muted small">${[...cuenta].map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}</span></div>${autopilotRow(r)}</div></article>`;
   };
 
@@ -382,6 +391,9 @@ async function pageProject(id, query) {
     if (BUSY.has(r.id)) return spinning(BUSY.get(r.id));
     if (SENT.has(r.id)) return `<div class="req-sent">${ICON.send} Sent. The agent picks it up in a few seconds.</div>`;
     if (!canWrite()) return "";
+    if (!r.epic && r.state === "done") return r.closed
+      ? `<div class="acts"><button class="btn small" data-act="reopen">Reopen</button><span class="muted small">Closed on GitHub. Reopen it if it needs more work.</span></div>`
+      : `<div class="acts"><button class="btn primary small" data-act="close">${ICON.check} Close ticket</button><span class="muted small">Done is not final: close it when it is what you expected, or describe the changes you still want.</span></div>`;
     if (r.stopped && r.stopped.kind === "budget") {                                   // detenida por el tope de tokens: se sube desde aqui mismo y sigue
       const key = /hourly/.test(r.stopped.reason) ? "tokens_hora" : "tokens_dia", cap = Number(r.stopped.cap) || 0, sug = Math.max(10000, Math.ceil((cap * 1.5) / 10000) * 10000);
       return `<div class="raise"><span class="small muted">${esc(stopTip(r.stopped))}</span><div class="acts"><label class="small">${key === "tokens_hora" ? "Tokens per hour" : "Tokens per day"} <input type="number" class="cap" min="0" step="10000" value="${sug}" data-limit="${key}" aria-label="New token limit"></label>
@@ -398,17 +410,99 @@ async function pageProject(id, query) {
     return "";
   };
 
+  /* Chat de feedback: en cualquier ticket (Done, Closed, en curso...) se escribe lo que se espera que cambie, con adjuntos; el agente itera en el mismo ticket. */
+  const FB = {};                                                                 // ticket -> {text, files:[{name, size, data}]}
+  const FB_OK = /\.(png|jpe?g|gif|webp|pdf|txt|md|log|json)$/i, FB_MAX = 5 * 1024 * 1024;
+  const fbState = (rid) => (FB[rid] = FB[rid] || { text: "", files: [] });
+  const fbFiles = (rid) => {
+    const s = fbState(rid);
+    return s.files.map((f, i) => `<span class="fb-chip" title="${esc(f.name)} · ${Math.round(f.size / 1024)} KB">${/\.(png|jpe?g|gif|webp)$/i.test(f.name) ? `<img alt="" src="data:${esc(f.type)};base64,${f.data}">` : ICON.ext}<span>${esc(f.name)}</span><button type="button" data-fbrm="${esc(rid)}|${i}" aria-label="Remove ${esc(f.name)}">×</button></span>`).join("");
+  };
+  const fbWarn = (r, s) => (s.files.length ? `<div class="fb-warn">${ICON.warn} Attachments are committed to the <code>memo-adjuntos</code> branch of the repository: anyone who can see the repo can see them. Do not attach anything private.</div>` : "");
+  const composer = (r) => {
+    if (!canWrite() || r.epic || !r.url || ["idle", "answer", "approve"].includes(r.state)) return "";
+    const s = fbState(r.id);
+    return `<form class="fb" data-fb="${esc(r.id)}"><div class="fb-h"><strong>Feedback</strong><span class="muted small">${r.closed ? "This ticket is closed: sending feedback reopens it." : r.state === "done" ? "Not what you expected? Describe the changes: the agent iterates on this same ticket." : "Add what you expect to change; the agent takes it into account."}</span></div>
+      <textarea rows="2" placeholder="What do you expect to change? Paste or drop screenshots here." data-fbtext>${esc(s.text)}</textarea>
+      <div class="fb-files" data-fbfiles="${esc(r.id)}">${fbFiles(r.id)}</div><div data-fbwarn="${esc(r.id)}">${fbWarn(r, s)}</div>
+      <div class="fb-bar"><label class="btn small"><input type="file" hidden multiple accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.log,.json" data-fbfile>${ICON.plus || "+"} Attach</label><span class="muted small">up to 5 files · 5 MB each</span><span class="sp"></span><button class="btn primary small" type="submit">${ICON.send} Send feedback</button></div></form>`;
+  };
+  const fbRefresh = (rid) => {
+    const a = view.querySelector(`[data-fbfiles="${rid}"]`), w = view.querySelector(`[data-fbwarn="${rid}"]`), r = byId(rid);
+    if (a) a.innerHTML = fbFiles(rid);
+    if (w && r) w.innerHTML = fbWarn(r, fbState(rid));
+  };
+  const fbAdd = async (rid, lista) => {
+    const s = fbState(rid);
+    for (const f of lista) {
+      if (s.files.length >= 5) { toast("At most 5 attachments per message.", "bad"); break; }
+      if (!FB_OK.test(f.name)) { toast(`${f.name}: that file type is not allowed.`, "bad"); continue; }
+      if (f.size > FB_MAX) { toast(`${f.name} is larger than 5 MB.`, "bad"); continue; }
+      const data = await new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(",")[1] || ""); fr.onerror = no; fr.readAsDataURL(f); });
+      s.files.push({ name: f.name, size: f.size, type: f.type || "application/octet-stream", data });
+    }
+    fbRefresh(rid);
+  };
+  const fbSend = (rid) => {
+    const s = fbState(rid), r = byId(rid);
+    if (!s.text.trim() && !s.files.length) { toast("Write what you expect to change, or attach a file.", "bad"); return; }
+    const go = async () => {
+      const txt = s.text, files = s.files.slice();
+      try {
+        await withBusy(rid, "Sending your feedback…", async () => {
+          await S.post(`${base}/requests/${enc(rid)}/feedback`, { text: txt, attachments: files.map((f) => ({ name: f.name, data: f.data })) });
+          delete FB[rid]; SENT.add(rid);
+          const det = DET[rid]; if (det && det.messages) det.messages.push({ t: new Date().toISOString(), de: "usuario", tipo: "respuesta", texto: txt || "(attachments)", resumen: "Your feedback · sent", pendiente: true });
+          await load(true);
+        });
+        toast(r && r.closed ? "Feedback sent. The ticket was reopened and the agent will iterate." : "Feedback sent. The agent will iterate on this ticket.");
+      } catch (e) { toast(e.message, "bad"); }
+    };
+    if (s.files.length) confirmBox("Upload attachments", `${s.files.length} file${s.files.length === 1 ? "" : "s"} will be committed to the <code>memo-adjuntos</code> branch of this repository and linked in the ticket. <strong>Anyone who can see the repository can see them.</strong>`, "Upload and send", go);
+    else go();
+  };
+  /* Editar y eliminar un ticket (GitHub Projects). Eliminar es PERMANENTE: se confirma escribiendo su numero. */
+  const tkActions = (r) => (canWrite() && r.url && /\/issues\/\d+/.test(r.url) ? `<span class="tk-acts"><button type="button" class="icon-btn" data-tk="edit|${esc(r.id)}" title="Edit the ticket" aria-label="Edit the ticket">${ICON.pencil}</button><button type="button" class="icon-btn danger" data-tk="delete|${esc(r.id)}" title="Delete the ticket forever" aria-label="Delete the ticket">${ICON.trash}</button></span>` : "");
+  const editTicket = async (rid) => {
+    let cur;
+    try { cur = await S.get(`${base}/requests/${enc(rid)}?body=1`); } catch (e) { toast(e.message, "bad"); return; }
+    openForm({ title: `Edit ${cur.key || "ticket"}`, wide: true, submit: "Save changes", html: `<label class="field">Title<input name="title" value="${esc(cur.title)}" maxlength="140" autocomplete="off" required></label>
+        <label class="field">Description <span class="muted small">(markdown)</span><textarea name="text" rows="10" maxlength="6000" class="mono">${esc(cur.body)}</textarea></label>
+        <label class="field">Size<select name="size"><option value="">Project default</option>${["xs", "s", "m", "l"].map((x) => `<option value="${x}" ${cur.size === x ? "selected" : ""}>${x.toUpperCase()}</option>`).join("")}</select></label>
+        <p class="muted small">The <code>[project]</code> tag is kept for you. Editing a ticket the agent is working on takes effect on its next read.</p>`,
+      onSubmit: async (f, close) => {
+        await S.put(`${base}/requests/${enc(rid)}`, { title: f.elements.title.value, text: f.elements.text.value, size: f.elements.size.value });
+        close(); toast("Ticket updated."); await load(true); draw(true);
+      } });
+  };
+  const deleteTicket = (rid) => {
+    const r = byId(rid);
+    if (!r) return;
+    const key = r.key || "";
+    const dlg = openForm({ title: `Delete ${key || "this ticket"} forever`, submit: "Delete forever", html: `<p>This <strong>permanently deletes the GitHub issue</strong> “${esc(r.title)}” with all its comments. It cannot be undone, and the agent loses its thread.</p>
+        ${r.epic ? `<p class="fb-warn">${ICON.warn} This is an epic: its ${r.children_total || (r.children || []).length} tasks stay on the board without a parent.</p>` : ""}
+        <label class="field">Type <b class="mono">${esc(key)}</b> to confirm<input name="confirm" autocomplete="off" placeholder="${esc(key)}"></label>`,
+      onSubmit: async (f, close) => {
+        await S.post(`${base}/requests/${enc(rid)}/delete`, { confirm: f.elements.confirm.value });
+        close(); toast(`${key} deleted.`);
+        if (SEL === rid) SEL = null;
+        await load(true); draw(true);
+      } });
+    const btn = $("button[type=submit]", dlg.dlg), inp = $('input[name="confirm"]', dlg.dlg);
+    btn.disabled = true; btn.classList.add("danger");
+    inp.addEventListener("input", () => { btn.disabled = inp.value.trim().replace(/^#/, "") !== key.replace(/^#/, ""); });
+  };
   const upCard = (r) => {
     const det = DET[r.id], f = (det && det.ficha) || {}, ms = det ? det.messages : null;
     const vis = (ms || []).filter((m) => !INTERNAL.has(m.de)), internal = (ms || []).filter((m) => INTERNAL.has(m.de));
     const av = (f.avisos || [])[0];
     const conv = !ms ? `<div class="muted small">${loading}</div>` : vis.length ? `<div class="conv">${vis.map((m, i) => { const k = r.id + ":" + i; return bubbleHtml(m, k, MK.has(k) ? MK.get(k) : i === vis.length - 1 && m.texto.length <= 400); }).join("")}</div>` : `<div class="muted small">No messages yet.</div>`;
     const tabs = techPanels(f, internal), cur = TAB[r.id] || "";
-    return `<article class="up" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${prChips(r.prs)}${extLink(r.url, "Open the ticket")}</div>
+    return `<article class="up" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${prChips(r.prs)}${extLink(r.url, "Open the ticket")}${tkActions(r)}</div>
       ${r.state === "answer" && r.question ? `<div class="r2 md">${md(r.question)}</div>` : r.summary ? `<div class="r2 muted">${esc(r.summary)}</div>` : ""}
       ${av ? `<div class="aviso">${ICON.warn} <span>${mdInline(av)}${(f.avisos || []).length > 1 ? ` <span class="muted">(+${f.avisos.length - 1} more)</span>` : ""}</span></div>` : ""}${actions(r)}</div>
       <div class="ub">${conv}${tabs.length ? `<div class="tabs" role="tablist">${tabs.map((t) => `<button type="button" role="tab" data-tab="${t.k}" class="${cur === t.k ? "on" : ""}">${esc(t.label)}</button>`).join("")}</div>
-        ${tabs.map((t) => `<div class="tp" data-p="${t.k}" ${cur === t.k ? "" : "hidden"}>${t.html}</div>`).join("")}` : ""}</div></article>`;
+        ${tabs.map((t) => `<div class="tp" data-p="${t.k}" ${cur === t.k ? "" : "hidden"}>${t.html}</div>`).join("")}` : ""}</div>${composer(r)}</article>`;
   };
 
   let CHK = null;
@@ -428,13 +522,15 @@ async function pageProject(id, query) {
     const sf = $("#stfilter");
     if (STATUS && !cuenta.has(STATUS)) STATUS = "";
     sf.innerHTML = `<option value="">All statuses (${REQS.length})</option>` + orden.map((x) => `<option value="${esc(x)}" ${x === STATUS ? "selected" : ""}>${esc(x)} (${cuenta.get(x)})</option>`).join("");
-    if (SEL && !(byId(SEL) && (visible(byId(SEL)) || shownTop(byId(SEL))))) SEL = null;        // el hilo elegido ya no esta a la vista: se muestra lo que necesita algo
+    const eligible = (r) => r && (visible(r) || shownTop(r) || (!STATUS && r.state === "done" && r.parent && byId(r.parent)));       // un ticket Done dentro de su epica se puede abrir (para dar feedback o cerrarlo)
+    if (SEL && !eligible(byId(SEL))) SEL = null;        // el hilo elegido ya no esta a la vista: se muestra lo que necesita algo
     SENT.forEach((rid) => { const r = REQS.find((x) => x.id === rid); if (!r || !needsYou(r)) SENT.delete(rid); });
     $("#lcount").textContent = `Threads · ${raices.filter((r) => r.state !== "done").length}`;
     L.innerHTML = raices.length ? raices.map(leftTree).join("") : empty("No active threads", REQS.length ? "Everything is closed." : "Write a task such as <code>[" + esc(id) + "] #s Do something</code> in one of your task sources.");
     const list = shown(), sel = SEL && byId(SEL);
     const cabeza = sel && sel.epic ? epicCard(sel) : "";
-    R.innerHTML = cabeza + (list.length ? list.map(upCard).join("") : cabeza ? `<div class="pp-none">No tasks match the filter.</div>` : `<div class="pp-none">${ICON.check} Nothing needs you right now. Pick an epic or a task on the left.</div>`);
+    R.innerHTML = cabeza + (list.length ? list.map(upCard).join("") : cabeza ? `<div class="pp-none">${(() => { const hs = sel ? kids(sel) : [], hechas = hs.filter((k) => k.state === "done"), abiertas = hechas.filter((k) => !k.closed).length;
+      return hechas.length && hechas.length === hs.length ? `${ICON.check} All ${hs.length} tasks are Done${abiertas ? `, ${abiertas} still awaiting close` : " and closed"}. Open one from the list on the left to close it, send feedback or edit it.` : "No tasks match the filter."; })()}</div>` : `<div class="pp-none">${ICON.check} Nothing needs you right now. Pick an epic or a task on the left.</div>`);
     L.scrollTop = ls; R.scrollTop = rs;
   };
 
@@ -457,6 +553,7 @@ async function pageProject(id, query) {
       if (gone()) return;
       REQS = r.requests;
       SRC_STATES = [...new Set(r.sources.flatMap((s) => s.states || []))];
+      SRCS = r.sources;
       const err = r.sources.find((s) => s.error);
       $("#note").textContent = r.sources.length ? (err ? `${err.label}: ${err.error}` : `${r.sources.map((s) => s.label).join(" · ")} · ${sync ? "read just now" : "up to date"}`) : "No task source is connected.";
       $("#note").style.color = err || !r.sources.length ? "var(--bad)" : "";
@@ -503,14 +600,15 @@ async function pageProject(id, query) {
     });
   };
   const send = async (rid, action, text) => {
-    const txt = { validate: "Validating…", start: "Sending to the agent…", changes: "Sending your changes…", answer: "Sending your answer…", approve: "Approving…", reject: "Rejecting…" }[action] || "Sending…";
+    const txt = { close: "Closing the ticket…", reopen: "Reopening the ticket…", validate: "Validating…", start: "Sending to the agent…", changes: "Sending your changes…", answer: "Sending your answer…", approve: "Approving…", reject: "Rejecting…" }[action] || "Sending…";
     try {
       await withBusy(rid, txt, async () => {
         await S.post(`${base}/requests/${enc(rid)}/reply`, { action, text });
         SENT.add(rid); delete DRAFT[rid]; REPLY.delete(rid);
         await load(false);
       });
-      toast("Sent. The agent will pick it up in a few seconds.");
+      if (action === "close" || action === "reopen") { await load(true); draw(true); toast(action === "close" ? "Ticket closed on GitHub." : "Ticket reopened."); }
+      else toast("Sent. The agent will pick it up in a few seconds.");
     } catch (e) { toast(e.message, "bad"); }
   };
 
@@ -543,7 +641,7 @@ async function pageProject(id, query) {
     const node = (r) => {
       const ev = ult.get(r.id), done = r.state === "done", vivo = r.state === "working" && !r.stopped && /progress/i.test(r.native || "");
       const prs = (r.prs || []).map(prRow).join("");
-      return `<details class="tr-n ${done ? "done" : ""}" ${done ? "" : "open"}><summary><span class="tr-ico ${done ? "ok" : ""}">${done ? ICON.check : vivo ? '<span class="spin" aria-hidden="true"></span>' : "•"}</span>
+      return `<details class="tr-n ${done ? "done" : ""}" ${done ? "" : "open"}><summary><span class="tr-ico ${done && r.closed ? "ok" : done ? "half" : ""}">${done ? ICON.check : vivo ? '<span class="spin" aria-hidden="true"></span>' : "•"}</span>
         <span class="tr-t" data-go="${esc(r.id)}" role="button" tabindex="0">${esc(r.title)}</span>${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}
         <span class="muted small tr-when">${esc(fmtAgo(parseFecha((ev && ev.t) || r.updated)))}</span></summary>
         ${ev ? `<div class="tr-ev muted small">${esc(ev.text)}</div>` : ""}${prs ? `<div class="tr-prs">${prs}</div>` : (done ? "" : '<div class="tr-prs"><div class="tr-pr muted small">No pull request yet</div></div>')}</details>`;
@@ -618,10 +716,19 @@ async function pageProject(id, query) {
     if (name === "activity") pane.activity(); else if (name === "memory") pane.memory($("#p-memory"));
   };
 
-  view.addEventListener("input", (ev) => { const t = ev.target.closest("textarea[data-draft]"); if (t) DRAFT[t.dataset.draft] = t.value; });
+  view.addEventListener("input", (ev) => { const t = ev.target.closest("textarea[data-draft]"); if (t) DRAFT[t.dataset.draft] = t.value; const f = ev.target.closest("textarea[data-fbtext]"); if (f) fbState(f.closest("[data-fb]").dataset.fb).text = f.value; });
+  view.addEventListener("change", (ev) => { const i = ev.target.closest("input[data-fbfile]"); if (i) { const rid = i.closest("[data-fb]").dataset.fb; fbAdd(rid, [...i.files]).then(() => { i.value = ""; }); } });
+  view.addEventListener("paste", (ev) => { const f = ev.target.closest("textarea[data-fbtext]"); if (!f) return; const imgs = [...(ev.clipboardData ? ev.clipboardData.files : [])].filter((x) => x.type.startsWith("image/")); if (!imgs.length) return; ev.preventDefault(); fbAdd(f.closest("[data-fb]").dataset.fb, imgs.map((x, k) => new File([x], x.name && x.name !== "image.png" ? x.name : `pasted-${Date.now()}-${k + 1}.png`, { type: x.type }))); });
+  view.addEventListener("dragover", (ev) => { if (ev.target.closest("[data-fb]")) ev.preventDefault(); });
+  view.addEventListener("drop", (ev) => { const f = ev.target.closest("[data-fb]"); if (!f) return; ev.preventDefault(); fbAdd(f.dataset.fb, [...ev.dataTransfer.files]); });
+  view.addEventListener("submit", (ev) => { const f = ev.target.closest("form[data-fb]"); if (!f) return; ev.preventDefault(); fbSend(f.dataset.fb); });
   view.addEventListener("click", (ev) => {
     const pr = ev.target.closest("[data-promote]");
     if (pr) { promoteFlow(pr.dataset.promote, pr.dataset.to); return; }
+    const tk = ev.target.closest("[data-tk]");
+    if (tk) { const [k, rid] = tk.dataset.tk.split("|"); (k === "edit" ? editTicket : deleteTicket)(rid); return; }
+    const rm = ev.target.closest("[data-fbrm]");
+    if (rm) { const [rid, k] = rm.dataset.fbrm.split("|"); fbState(rid).files.splice(Number(k), 1); fbRefresh(rid); return; }
     const cfg = ev.target.closest("[data-cfg]");
     if (cfg) {
       const k = cfg.dataset.cfg;
@@ -695,16 +802,28 @@ async function pageProject(id, query) {
   view.addEventListener("keydown", (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches("[data-sel]")) { ev.preventDefault(); ev.target.click(); } });
   const nf = $("#newth");
   if (nf) {
-    $("#newth-open").onclick = () => { nf.hidden = !nf.hidden; if (!nf.hidden) nf.elements.title.focus(); };
+    const fillNew = () => {                                                                // con GitHub Projects el ticket nace como issue: repo, epica padre y estado
+      const gh = (SRCS || []).some((s) => s.type === "github_projects");
+      nf.querySelector(".ngh").hidden = !gh;
+      nf.querySelector('[type="submit"]').textContent = gh ? "Create ticket" : "Create thread";
+      if (!gh) return;
+      nf.elements.repo.innerHTML = p.repos.map((r) => `<option value="${esc(r.alias)}">${esc(r.alias)} → ${esc(r.repo)}</option>`).join("");
+      nf.elements.repo.hidden = p.repos.length < 2;
+      nf.elements.parent.innerHTML = '<option value="">No epic</option>' + REQS.filter((x) => x.epic).map((x) => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
+    };
+    $("#newth-open").onclick = () => { nf.hidden = !nf.hidden; if (!nf.hidden) { fillNew(); nf.elements.title.focus(); } };
     $("#newth-cancel").onclick = () => { nf.hidden = true; nf.reset(); };
     nf.onsubmit = async (ev) => {
       ev.preventDefault();
       const btn = nf.querySelector('[type="submit"]');
       btn.disabled = true;
       try {
-        const r = await S.post(`${base}/requests`, { title: nf.elements.title.value, text: nf.elements.text.value, size: nf.elements.size.value });
+        const gh = !nf.querySelector(".ngh").hidden;
+        const r = await S.post(`${base}/requests`, { title: nf.elements.title.value, text: nf.elements.text.value, size: nf.elements.size.value,
+          ...(gh ? { repo: nf.elements.repo.value, parent: nf.elements.parent.value || undefined, state: nf.elements.state.value } : {}) });
+        const ready = gh && nf.elements.state.value === "ready";
         nf.hidden = true; nf.reset();
-        toast("Thread created. The agent picks it up in a few seconds.");
+        toast(gh ? `Ticket #${r.number} created${ready ? ": the agent picks it up now." : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
         SEL = r.id; SHOW_CLOSED = false; $("#closed").checked = false;
         await load(true);                                                       // lee la fuente ahora: el thread nuevo aparece sin esperar la vuelta del agente
         setTab("threads"); draw(true);

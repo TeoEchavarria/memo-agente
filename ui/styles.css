@@ -701,3 +701,26 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .pipe.success { border-color: var(--ok); color: var(--ok); } .pipe.failure { border-color: var(--bad); color: var(--bad); } .pipe.running, .pipe.queued { border-color: var(--run); color: var(--run); }
 .pipe a { color: inherit; text-decoration: none; } .pipe a:hover { text-decoration: underline; }
 .linkish { background: none; border: 0; color: var(--primary); cursor: pointer; font: inherit; font-size: 12px; padding: 0; } .linkish:disabled { opacity: .5; cursor: default; }
+
+/* Done (el agente termino) vs Closed (aceptado): solo Closed esta completo */
+.est.half { background: transparent; color: var(--warn); border: 1px dashed var(--warn); } .est.solid { font-weight: 600; }
+.th .tick.half, .tr-ico.half { color: var(--warn); opacity: .75; }
+.prog .bar { display: inline-flex; } .prog .bar .seg-c { background: var(--ok); } .prog .bar .seg-d { background: var(--ok); opacity: .35; }
+.prog-d { color: var(--warn); }
+
+/* Chat de feedback por ticket */
+.fb { display: grid; gap: 8px; padding: 12px 16px 14px; border-top: 1px solid var(--line-soft); }
+.fb-h { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; } .fb textarea { width: 100%; resize: vertical; min-height: 52px; }
+.fb-files { display: flex; gap: 8px; flex-wrap: wrap; } .fb-files:empty { display: none; }
+.fb-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--card-2); font-size: 12px; max-width: 220px; }
+.fb-chip img { width: 26px; height: 26px; object-fit: cover; border-radius: 4px; } .fb-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fb-chip button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 16px; line-height: 1; padding: 0 4px; } .fb-chip button:hover { color: var(--bad); }
+.fb-warn { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; color: var(--warn); } .fb-warn svg { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+.fb-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; } .fb-bar label { cursor: pointer; }
+
+/* Editar / eliminar un ticket desde su cabecera */
+.tk-acts { margin-left: auto; display: inline-flex; gap: 4px; }
+.icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.icon-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line); } .icon-btn.danger:hover { color: var(--bad); border-color: var(--bad); } .icon-btn svg { width: 15px; height: 15px; }
+.btn.danger { border-color: var(--bad); color: var(--bad); } .btn.danger:not(:disabled):hover { background: var(--bad); color: #fff; }
+.newth .ngh { gap: 8px; flex-wrap: wrap; }

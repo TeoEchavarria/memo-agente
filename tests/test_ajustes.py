@@ -887,3 +887,43 @@ def test_el_editor_valida_en_vivo_genera_la_plantilla_y_solo_propone_un_pr(srv, 
                         lambda repo, rama, ruta, texto, tk, titulo="", cliente=None: abiertos.append((repo, rama, ruta)) or {"url": "https://x/pull/1", "number": 1, "branch": "memo-config/x"})
     r = c.post("/projects/fime/config/propose", json={"text": "version: 1\nflujo:\n  - {ambiente: dev, rama: dev}\n"}, headers=H)
     assert r.status_code == 200 and r.json()["number"] == 1 and abiertos == [("u/fime", "dev", ".memo-agente.yml")]                   # contra la rama de entrada del repo elegido
+
+
+def test_la_ruta_de_feedback_exige_cabecera_valida_adjuntos_y_conoce_la_solicitud(srv, monkeypatch):
+    import base64 as b
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    u = "/projects/fime/requests/g-A1/feedback"
+    assert c.post(u, json={"text": "hola"}).status_code == 403                                                              # exige la cabecera
+    assert c.post("/projects/fime/requests/g-nope/feedback", json={"text": "hola"}, headers=H).status_code == 404
+    malo = c.post(u, json={"text": "hola", "attachments": [{"name": "virus.exe", "data": b.b64encode(b"MZ").decode()}]}, headers=H)
+    assert malo.status_code == 400 and "not allowed" in malo.json()["detail"]
+    falso = c.post(u, json={"text": "hola", "attachments": [{"name": "a.png", "data": b.b64encode(b"no soy png").decode()}]}, headers=H)
+    assert falso.status_code == 400 and "real .png" in falso.json()["detail"]
+    r = c.post(u, json={"text": "hola"}, headers=H)                                                                         # Google Tasks no sabe del feedback: se dice
+    assert r.status_code == 404
+
+
+def test_crear_editar_y_eliminar_exigen_cabecera_y_una_fuente_que_sepa(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)                                              # solo Google Tasks: no sabe editar ni borrar
+    u = "/projects/fime/requests/g-A1"
+    assert c.put(u, json={"title": "Nuevo titulo"}).status_code == 403
+    assert c.post(u + "/delete", json={"confirm": "#1"}).status_code == 403
+    r = c.put(u, json={"title": "Nuevo titulo", "text": ""}, headers=H)
+    assert r.status_code == 400 and "use GitHub Projects" in r.json()["detail"]
+    r = c.post(u + "/delete", json={"confirm": "#1"}, headers=H)
+    assert r.status_code == 400 and "use GitHub Projects" in r.json()["detail"]
+    assert c.get(u + "?body=1").status_code == 400
+    assert c.put("/projects/fime/requests/g-nope", json={"title": "Nuevo titulo"}, headers=H).status_code == 404
+    assert c.put(u, json={"title": "x"}, headers=H).status_code == 400                       # titulo demasiado corto
+
+
+def test_un_ticket_borrado_desaparece_de_la_actividad_con_su_lapida(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    antes = {r["id"] for r in c.get("/projects/fime/requests").json()["requests"]}
+    assert "g-A1" in antes
+    (d / "eliminados.json").write_text(json.dumps({"g-A1": __import__("time").time()}))
+    despues = {r["id"] for r in c.get("/projects/fime/requests").json()["requests"]}
+    assert "g-A1" not in despues and antes - despues == {"g-A1"}

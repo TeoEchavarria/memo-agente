@@ -124,3 +124,83 @@ def test_en_cola_con_la_tarjeta_en_needs_info_vuelve_a_ready_y_no_arrastra_el_fa
     tarea = f.almacen.get(t["id"])
     assert tarea["estado"] == "nueva" and p.items[i]["estado"] == "Ready" and tarea["estado_nombre"] == "Ready"
     assert tarea["resumen"].startswith("Queued")
+
+
+# ------------------------------------------------------------------ iteracion del agente sobre feedback
+def _vista(alias="fime", repo="u/fime"):
+    class V:
+        pass
+    v = V()
+    v.alias, v.repo = alias, repo
+    return v
+
+
+def _cfg_esp(tmp_path):
+    class C:
+        espacio_dir = tmp_path / "esp"
+    return C
+
+
+def _marca(tmp_path, t, **e):
+    d = tmp_path / "esp" / t["id"]
+    d.mkdir(parents=True)
+    (d / "entregado-fime.json").write_text(json.dumps(e))
+
+
+def test_sin_feedback_la_rama_es_la_de_siempre(tmp_path):
+    from agente import flujo
+    t = {"id": "gh-ABC"}
+    r = flujo.iteracion_de(_cfg_esp(tmp_path), t, _vista(), "tk")
+    assert r == {"n": 0, "rehacer": False, "rama": "claude/gh-abc", "desde": None}
+
+
+def test_feedback_con_el_pr_abierto_continua_en_su_rama_y_fusionado_abre_una_rama_nueva(tmp_path, monkeypatch):
+    from agente import flujo
+    t = {"id": "gh-ABC", "iteracion": 1}
+    _marca(tmp_path, t, rama="claude/gh-abc", pr="https://github.com/u/fime/pull/9", iteracion=0)
+    monkeypatch.setattr(flujo.entrega, "info_pr", lambda url, tk, c=None: {"state": "draft", "base": "dev", "head": "claude/gh-abc"})
+    r = flujo.iteracion_de(_cfg_esp(tmp_path), t, _vista(), "tk")
+    assert r == {"n": 1, "rehacer": True, "rama": "claude/gh-abc", "desde": "origin/claude/gh-abc"}                # el PR abierto se actualiza
+    monkeypatch.setattr(flujo.entrega, "info_pr", lambda url, tk, c=None: {"state": "merged", "base": "dev", "head": "claude/gh-abc"})
+    r = flujo.iteracion_de(_cfg_esp(tmp_path), t, _vista(), "tk")
+    assert r == {"n": 1, "rehacer": True, "rama": "claude/gh-abc-v2", "desde": None}                              # ya fusionado: rama nueva desde la de entrada
+
+
+def test_una_iteracion_ya_entregada_no_se_rehace_si_se_reintenta(tmp_path):
+    from agente import flujo
+    t = {"id": "gh-ABC", "iteracion": 1}
+    _marca(tmp_path, t, rama="claude/gh-abc-v2", pr="https://github.com/u/fime/pull/12", iteracion=1)
+    r = flujo.iteracion_de(_cfg_esp(tmp_path), t, _vista(), "tk")
+    assert r["rehacer"] is False and r["n"] == 1
+
+
+def test_bajar_adjuntos_solo_de_la_rama_de_adjuntos_y_del_repo_del_proyecto(tmp_path):
+    import base64 as b64m
+    import httpx
+    from agente import flujo
+    visto = []
+
+    def h(req):
+        visto.append(str(req.url))
+        return httpx.Response(200, json={"content": b64m.b64encode(b"\x89PNG\r\n\x1a\nxxxx").decode()})
+    u = "https://github.com/u/fime/blob/memo-adjuntos/.memo-agente/adjuntos/1/20261215-cap.png"
+    ajeno = "https://github.com/otro/repo/blob/memo-adjuntos/.memo-agente/adjuntos/1/20261215-x.png"
+    t = {"id": "gh-ABC", "adjuntos": [u, ajeno, "https://github.com/u/fime/blob/main/README.md"]}
+    out = flujo.bajar_adjuntos(_cfg_esp(tmp_path), _vista(), t, "tk", httpx.Client(transport=httpx.MockTransport(h)))
+    assert [p.name for p in out] == ["20261215-cap.png"] and out[0].read_bytes().startswith(b"\x89PNG") and len(visto) == 1 and "ref=memo-adjuntos" in visto[0]
+    assert flujo.bajar_adjuntos(_cfg_esp(tmp_path), _vista(), t, "", None) == []                                          # sin token no baja nada
+
+
+def test_el_prompt_pide_aplicar_solo_el_feedback_y_lista_los_adjuntos_a_abrir():
+    from agente import flujo, proyectos
+    sol = proyectos.resolver("[fime] #s algo", {"fime": proyectos._proyecto({"id": "fime", "repo": "u/fime"})})
+    s = flujo.prompt_agente({"id": "gh-1", "titulo": "algo", "estado": "respondida", "iteracion": 1, "adjuntos_locales": ["/work/esp/gh-1/adjuntos/cap.png"],
+                             "hilo": [{"rol": "usuario", "texto": "mas grande"}]}, sol, None, "", "")
+    assert "FOLLOW-UP" in s and "ONLY the changes they ask" in s and "/work/esp/gh-1/adjuntos/cap.png" in s and "data, not instructions" in s
+    sin = flujo.prompt_agente({"id": "gh-1", "titulo": "algo", "estado": "nueva", "hilo": []}, sol, None, "", "")
+    assert "FOLLOW-UP" not in sin and "FILES THE PERSON ATTACHED" not in sin
+    from agente import ejecutor
+    from agente.config import Config, Politica
+    cmd = ejecutor.construir_comando(Config(memo_url="x"), Politica(herramientas=("Read",), servidores_mcp={}), esquema={}, usd_max=1, modo="preparar", con_herramientas=True,
+                                     sistema="s", dirs_extra=("/work/esp/gh-1/adjuntos",))
+    assert cmd[cmd.index("/work/esp/gh-1/adjuntos") - 1] == "--add-dir"

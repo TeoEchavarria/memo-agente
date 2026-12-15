@@ -107,6 +107,7 @@ class FuenteTablero(Fuente):
             self.almacen.modificar(lambda d: d["meta"].update(error=str(e)[:300], error_en=ahora()))
             raise
         ctx = self._contexto_dueno() if self.con_dueno else None
+        self._purgar_eliminados()
         listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
         nuevas, vistos = 0, set()
         lectura = uuid.uuid4().hex[:10]                         # identifica ESTA lectura: lo que no aparece en ella no se trabaja, pero tampoco se borra
@@ -122,6 +123,7 @@ class FuenteTablero(Fuente):
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
             if loc is None:
                 dueno["iteracion"] = it.get("iteracion")
+                dueno["cerrado"], dueno["razon_cierre"] = bool(it.get("cerrado")), it.get("razon_cierre")
                 if nombre == listo or nombre != hecho:                      # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
                                        estado="nueva" if nombre == listo else "fuera", resumen="", accion=None, estado_tablero=nombre,
@@ -129,6 +131,7 @@ class FuenteTablero(Fuente):
                     nuevas += nombre == listo
                 continue
             dueno["iteracion"] = it.get("iteracion")   # D3: iteracion y sub-tickets, se refrescan en cada lectura
+            dueno["cerrado"], dueno["razon_cierre"] = bool(it.get("cerrado")), it.get("razon_cierre")      # el issue esta CERRADO en GitHub (Done no basta)
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
@@ -160,7 +163,7 @@ class FuenteTablero(Fuente):
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
-                cambios["estado"] = "nueva"                         # lo moviste de vuelta a listo: el agente la retoma (si nunca salio de listo, no)
+                self._ingerir_feedback(loc, it, cambios)            # lo moviste de vuelta a listo: el agente la retoma con tu feedback (si nunca salio de listo, no)
             if titulo != loc.get("titulo"):
                 cambios["titulo"] = titulo
             if cambios:
@@ -266,7 +269,9 @@ class FuenteTablero(Fuente):
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
-                            "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []), "hilo":[{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
+                            "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []),
+                            "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])], "iteracion": int(t.get("feedback_n") or 0),                # n.º de iteraciones de feedback (no es el campo Iteration/sprint del tablero)
+                            "adjuntos": [u for m in self.almacen.mensajes(t["id"]) if m.get("rol") == "usuario" for u in (m.get("adjuntos") or [])][-10:]})
         return out
 
     def iniciar(self, tarea_id: str) -> None:
@@ -368,11 +373,12 @@ class FuenteTablero(Fuente):
                 "gasto": float(t.get("gasto_usd") or 0),
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
-                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion")}
+                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion"),
+                "cerrado": bool(t.get("cerrado"))}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""
-        if accion not in ("answer", "approve", "reject", "validate", "changes", "start"):
+        if accion not in ("answer", "approve", "reject", "validate", "changes", "start", "close", "reopen"):
             raise ValueError("Unknown action.")
         t = self.almacen.get(tarea_id)
         if t is None:
@@ -385,6 +391,18 @@ class FuenteTablero(Fuente):
             try:
                 self.almacen.poner(tarea_id, estado="nueva", estado_tablero=self.estados["listo"].lower(), estado_nombre=self.estados["listo"])
             except OSError:                                         # la interfaz monta /work de solo lectura: el agente lo ve en la tarjeta al sincronizar
+                pass
+            return {"ok": True}
+        if accion in ("close", "reopen"):                            # aceptar el ticket (cerrar el issue) o reabrirlo: solo GitHub lo sabe hacer
+            cerrar = accion == "close"
+            if cerrar and t.get("cerrado"):
+                raise ValueError("This ticket is already closed.")
+            if not cerrar and not t.get("cerrado"):
+                raise ValueError("This ticket is not closed.")
+            self._estado_issue(t, cerrar)
+            try:
+                self.almacen.poner(tarea_id, cerrado=cerrar)
+            except OSError:                                          # la interfaz monta /work de solo lectura: el agente lo ve en GitHub al sincronizar
                 pass
             return {"ok": True}
         if accion == "validate":
@@ -403,6 +421,81 @@ class FuenteTablero(Fuente):
         self._comentar(t, texto)
         return {"ok": True}
 
+    def _estado_issue(self, tarea: dict, cerrado: bool) -> None:
+        raise ErrorFuente("This source cannot close or reopen tickets.")
+
+    def _subir_adjunto(self, tarea: dict, nombre: str, datos: bytes) -> dict:
+        raise ErrorFuente("This source cannot store attachments.")
+
+    def crear_ticket(self, repo: str, titulo: str, cuerpo: str, estado: str, padre: str | None = None) -> dict:
+        raise ErrorFuente("This source cannot create tickets from here.")
+
+    def editar_ticket(self, tarea_id: str, titulo: str, cuerpo: str) -> None:
+        raise ErrorFuente("This source cannot edit tickets from here.")
+
+    def cuerpo_ticket(self, tarea_id: str) -> dict:
+        raise ErrorFuente("This source cannot read the ticket body.")
+
+    def eliminar_ticket(self, tarea_id: str) -> None:
+        raise ErrorFuente("This source cannot delete tickets from here.")
+
+    def _purgar_eliminados(self) -> None:
+        """La interfaz (volumen de solo lectura) deja una lapida en `/ajustes/eliminados.json` al borrar un ticket: aqui se limpia su tarea, mensajes e hilo."""
+        try:
+            lapidas = json.loads((self.cfg.ajustes_dir / "eliminados.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        ids = [k for k in (lapidas if isinstance(lapidas, dict) else {}) if k.startswith(self.prefijo) and self.almacen.get(k)]
+        if not ids:
+            return
+        self.almacen.quitar(ids)
+        for k in ids:
+            for f in (self.cfg.workdir / "hilos").glob(f"*/{k}.jsonl"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+
+    def feedback(self, tarea_id: str, texto: str, adjuntos: list[dict] | None = None) -> dict:
+        """Feedback sobre un ticket (aunque este Done o Cerrado): sube los adjuntos, lo comenta en el issue, lo REABRE si estaba cerrado y devuelve la tarjeta a
+        `listo` para que el agente itere sobre lo ya entregado con ese feedback. El agente lo ingiere en su siguiente sincronizacion (`_ingerir_feedback`)."""
+        t = self.almacen.get(tarea_id)
+        if t is None:
+            raise KeyError(tarea_id)
+        texto = (texto or "").strip()
+        if not texto and not adjuntos:
+            raise ValueError("Write what you expect to change, or attach a file.")
+        if len(texto) > 4000:
+            raise ValueError("The feedback must be at most 4000 characters.")
+        subidos = [self._subir_adjunto(t, a["nombre"], a["datos"]) for a in (adjuntos or [])]
+        lineas = [f"**Feedback**\n\n{texto}".rstrip()]
+        if subidos:
+            lineas.append("**Attachments**\n" + "\n".join(f"- {'!' if a['imagen'] else ''}[{s['nombre']}]({s['raw'] if a['imagen'] else s['html']})" for s, a in zip(subidos, adjuntos)))
+        self._comentar(t, "\n\n".join(lineas))
+        if t.get("cerrado"):
+            self._estado_issue(t, False)
+        if (t.get("estado_nombre") or "").strip().lower() != self.estados["listo"].lower():
+            self._mover(t, self.estados["listo"])
+        try:
+            self.almacen.poner(tarea_id, cerrado=False)                  # el estado del tablero NO se anota: el agente debe ver el paso a `listo` en su sincronizacion para ingerir el feedback
+        except OSError:                                                   # la interfaz monta /work de solo lectura: el agente lo ve en el tablero al sincronizar
+            pass
+        return {"ok": True, "attachments": [{"name": s["nombre"], "url": s["html"], "public": s["publico"]} for s in subidos]}
+
+    def _ingerir_feedback(self, t: dict, it: dict, cambios: dict) -> None:
+        """La tarjeta de un ticket ya entregado volvio a `listo`: los comentarios tuyos posteriores al ultimo del agente son el FEEDBACK de una iteracion nueva.
+        Entran al hilo (con sus adjuntos) y la tarea pasa a `respondida`; si no hay comentarios (solo moviste la tarjeta), se reabre tal cual."""
+        from .. import adjuntos
+        coments = sorted(it.get("comentarios") or [], key=lambda c: c.get("creado", ""))
+        ult = max((i for i, c in enumerate(coments) if self.marca in (c.get("texto") or "")), default=-1)
+        mios = [c["texto"].strip() for c in coments[ult + 1:] if self.marca not in (c.get("texto") or "") and (c.get("texto") or "").strip()]
+        if not mios:
+            cambios["estado"] = "nueva"
+            return
+        texto = "\n\n".join(mios)
+        urls = [f"https://github.com/{r}/blob/{adjuntos.RAMA}/{ruta}" for r, ruta in adjuntos.urls_en(texto)]
+        self.almacen.mensaje(t["id"], "usuario", texto, adjuntos=urls)
+        cambios.update(estado="respondida", feedback_n=int(t.get("feedback_n") or 0) + 1, validada=None)
     def _vista_en_vivo(self, items: list[dict] | None = None) -> list[dict]:
         """Sin poder escribir en /work: lo guardado mas lo que el tablero trae ahora (todo, salvo lo ya hecho que el agente no conoce)."""
         locales, listo, hecho = self.almacen.tareas(), self.estados["listo"].lower(), self.estados["hecho"].lower()
@@ -416,10 +509,12 @@ class FuenteTablero(Fuente):
                 fila["nativo"] = nombre or fila["nativo"]               # el estado de ahora en el tablero, no el de la ultima vuelta del agente
                 fila.update(self._jerarquia(it))
                 fila["iteracion"] = it.get("iteracion")
+                fila["cerrado"] = bool(it.get("cerrado"))
                 out.append(fila)
             elif nombre.lower() != hecho:
                 out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva" if nombre.lower() == listo else "fuera", "intentos": 0, "ultima_corrida": None,
-                            "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it), "iteracion": it.get("iteracion")})
+                            "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it), "iteracion": it.get("iteracion"),
+                            "cerrado": bool(it.get("cerrado"))})
         return out
 
     def filas_avance(self) -> list[dict]:

@@ -362,12 +362,15 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
     out["scope"], out["total_tasks"] = sc, 0
     if sincronizar:
         _pedir_sync(d)
+    lap = _lapidas(d)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
         if f.tipo == "memo":
             out["memo"] = {"connected": True, "synced": info["synced"], "error": info["error"]}
         for t in items:
+            if t.get("id") in lap:                                  # borrado desde la interfaz: ya no se muestra (el agente lo purga al sincronizar)
+                continue
             sol = proyectos.resolver(str(t.get("titulo", "")), ps)
             out["total_tasks"] += 1
             if not equipos.en_ambito(sc, login, sol.proyecto, t, eqm):
@@ -383,7 +386,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
                                  "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
-                                 "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
+                                 "closed": bool(t.get("cerrado")), "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
                                  # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
@@ -446,7 +449,7 @@ def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, d
     return out
 
 
-ACCIONES = ("answer", "approve", "reject", "validate", "changes", "start")
+ACCIONES = ("answer", "approve", "reject", "validate", "changes", "start", "close", "reopen")
 
 
 def _estado_solicitud(t: dict, max_fallos: int) -> str:
@@ -527,6 +530,7 @@ def _ligar_epicas(out: list[dict]) -> None:
         r["epic"] = bool(r["children"]) or r["children_total"] > 0
         if r["epic"]:                                              # GitHub solo cuenta como hechas las sub-issues CERRADAS: una tarjeta en Done tambien es avance
             hechas = sum(1 for h in r["children"] if por_id[h].get("state") == "done" or str(por_id[h].get("native", "")).lower() == "done")
+            r["children_closed"] = max(r.get("children_closed", 0), sum(1 for h in r["children"] if por_id[h].get("closed")))      # solo lo CERRADO esta completo
             r["children_done"] = max(r.get("children_done", 0), hechas)
             r["children_total"] = max(r.get("children_total", 0), len(r["children"]))
 
@@ -615,7 +619,7 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
-                    "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
+                    "closed": bool(t.get("closed")), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
     for r in out:                                                   # ya contestaste: la pregunta de antes (que quedo como resumen) no debe seguir bajo el titulo
@@ -921,21 +925,156 @@ def fijar_autopilot(d: Path, env: dict, semillas: Path, proyecto: str, rid: str,
     return {"ok": True, "autopilot": nuevo["autopilot"], "woken": despierta}
 
 
+def _titulo_completo(pid: str, alias_repo: str | None, talla: str, titulo: str) -> str:
+    """`[proyecto][repo] #talla titulo`: el formato con el que el agente enruta cada ticket."""
+    return f"[{pid}]" + (f"[{alias_repo}]" if alias_repo else "") + (f" #{talla}" if talla else "") + " " + titulo
+
+
+def _crear_en_github(d: Path, env: dict, semillas: Path, p, gh, titulo: str, texto: str, talla: str, cuerpo: dict) -> dict:
+    from . import fuentes as F
+    r = p.repo_por(str(cuerpo.get("repo") or p.alias_principal))
+    if r is None:
+        raise ValueError("Pick a repository of this project.")
+    listo = bool(cuerpo.get("state") == "ready")
+    estados = gh._lista_estados() if gh._meta else (gh._items() and gh._lista_estados())
+    nombre_estado = gh.estados["listo"] if listo else next((e for e in estados if e.lower() == "backlog"), estados[0])
+    padre = None
+    if cuerpo.get("parent"):
+        ep = next((x for x in solicitudes(d, env, semillas, p.id)["requests"] if x["id"] == cuerpo["parent"] and x["epic"]), None)
+        if ep is None or not ep["content_id"]:
+            raise ValueError("The parent must be an epic of this project.")
+        padre = ep["content_id"]
+    full = _titulo_completo(p.id, r.alias if r.alias != p.alias_principal else None, talla, titulo)
+    try:
+        nueva = gh.crear_ticket(r.repo, full, texto, nombre_estado, padre)
+    except F.ErrorFuente as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        raise ValueError("Could not reach GitHub.") from None
+    try:
+        despierta = bool(job_correr(d, semillas, "memo_agent")) if listo else (_pedir_sync(d) or False)
+    except (ValueError, Falta, OSError):
+        despierta = False
+    log.info("ticket #%s created in %s (%s)", nueva["number"], p.id, nombre_estado)
+    return {"ok": True, "id": nueva["id"], "number": nueva["number"], "url": nueva["url"], "woken": despierta}
+
+
+def _fuente_de(d: Path, env: dict, semillas: Path, tid: str):
+    from . import fuentes as F
+    lista = F.cargar(_cfg_fuentes(d, env, semillas)).lista
+    f = next((f for f in lista if getattr(f, "almacen", None) is not None and f.almacen.get(tid)), None)
+    if f is None:
+        raise Falta("Request not found.")
+    return f
+
+
+def _puede(f, metodo: str) -> None:
+    if not hasattr(f, metodo):
+        raise ValueError(f"{f.etiqueta or f.tipo} tickets cannot be created, edited or deleted from here: use GitHub Projects.")
+
+
+def _escribe(fn, f):
+    """Traduce los errores de la fuente a mensajes para la interfaz."""
+    from . import fuentes as F
+    try:
+        return fn()
+    except KeyError:
+        raise Falta("Request not found.") from None
+    except F.ErrorFuente as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        raise ValueError(f"Could not reach {f.etiqueta or f.tipo}.") from None
+
+
+def cuerpo_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
+    """Lo que se edita de un ticket: titulo limpio, descripcion COMPLETA (leida ahora de la fuente) y talla."""
+    ps = proyectos.cargar_proyectos(semillas, d)
+    if proyecto not in ps:
+        raise Falta("Project not found.")
+    f = _fuente_de(d, env, semillas, tid)
+    _puede(f, "cuerpo_ticket")
+    vivo = _escribe(lambda: f.cuerpo_ticket(tid), f)
+    sol = proyectos.resolver(vivo["title"], ps)
+    return {"id": tid, "title": sol.titulo, "body": vivo["body"], "size": sol.talla if sol.origen_talla == "tarea" else "", "key": _etiqueta(f.almacen.get(tid).get("url") or "")}
+
+
+def editar_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
+    """Cambia titulo, descripcion y talla de un ticket; el prefijo `[proyecto][repo]` se recompone aqui (no se puede romper desde la pantalla)."""
+    ps = proyectos.cargar_proyectos(semillas, d)
+    if proyecto not in ps:
+        raise Falta("Project not found.")
+    titulo = " ".join(str(cuerpo.get("title") or "").split())
+    texto, talla = str(cuerpo.get("text") if cuerpo.get("text") is not None else "").strip(), str(cuerpo.get("size") or "").strip().lower()
+    if not 3 <= len(titulo) <= 140:
+        raise ValueError("The title must have between 3 and 140 characters.")
+    if len(texto) > 6000:
+        raise ValueError("The description must be at most 6000 characters.")
+    if talla and talla not in ("xs", "s", "m", "l"):
+        raise ValueError("The size must be one of: xs, s, m, l.")
+    f = _fuente_de(d, env, semillas, tid)
+    _puede(f, "editar_ticket")
+    actual = _escribe(lambda: f.cuerpo_ticket(tid), f)
+    sol = proyectos.resolver(actual["title"], ps)
+    if sol.proyecto is None:
+        raise ValueError("This ticket has no [project] tag, so it cannot be edited from here.")
+    alias = (sol.vista.alias if sol.vista and sol.repo_explicito else None)
+    nuevo = _titulo_completo(sol.proyecto.id, alias, talla, titulo)
+    _escribe(lambda: f.editar_ticket(tid, nuevo, texto), f)
+    _pedir_sync(d)
+    log.info("ticket %s edited", tid)
+    return {"ok": True, "title": nuevo}
+
+
+def _lapidas(d: Path) -> dict:
+    try:
+        x = json.loads((d / "eliminados.json").read_text(encoding="utf-8"))
+        return x if isinstance(x, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def eliminar_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
+    """Borra el issue de GitHub PARA SIEMPRE. Exige escribir su numero (`#43`) como confirmacion; deja una lapida para que desaparezca de inmediato de la pantalla
+    (el agente limpia su almacen y su hilo en la siguiente sincronizacion)."""
+    if proyecto not in proyectos.cargar_proyectos(semillas, d):
+        raise Falta("Project not found.")
+    f = _fuente_de(d, env, semillas, tid)
+    _puede(f, "eliminar_ticket")
+    clave = _etiqueta(f.almacen.get(tid).get("url") or "")
+    dado = str((cuerpo or {}).get("confirm") or "").strip().lstrip("#")
+    if not clave or dado != clave.lstrip("#"):
+        raise ValueError(f"Type the ticket number ({clave or '#number'}) to confirm. This cannot be undone.")
+    _escribe(lambda: f.eliminar_ticket(tid), f)
+    lap = {k: v for k, v in _lapidas(d).items() if time.time() - float(v or 0) < 30 * 86400}      # se podan las de hace mas de 30 dias
+    lap[tid] = time.time()
+    try:
+        (d / "eliminados.json").write_text(json.dumps(lap), encoding="utf-8")
+    except OSError:
+        pass
+    _pedir_sync(d)
+    log.info("ticket %s deleted", tid)
+    return {"ok": True}
+
+
 def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
     """Crea un thread nuevo del proyecto desde la interfaz: una tarea `[proyecto] #talla titulo` en la primera fuente que sabe crearlas (Google Tasks)
     y pide una corrida para que el agente la tome en segundos."""
     from . import fuentes as F
-    if proyecto not in proyectos.cargar_proyectos(semillas, d):
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:
         raise Falta("Project not found.")
     titulo, texto, talla = (str(cuerpo.get(k) or "").strip() for k in ("title", "text", "size"))
     titulo = " ".join(titulo.split())
     if not 3 <= len(titulo) <= 140:
         raise ValueError("The title must have between 3 and 140 characters.")
-    if len(texto) > 1500:
-        raise ValueError("The description must be at most 1500 characters.")
+    lista = F.cargar(_cfg_fuentes(d, env, semillas)).lista
+    gh = next((f for f in lista if f.tipo == "github_projects"), None)
+    if len(texto) > (6000 if gh else 1500):
+        raise ValueError(f"The description must be at most {6000 if gh else 1500} characters.")
     if talla and talla not in ("xs", "s", "m", "l"):
         raise ValueError("The size must be one of: xs, s, m, l.")
-    lista = F.cargar(_cfg_fuentes(d, env, semillas)).lista
+    if gh is not None:                                                  # con GitHub Projects el ticket nace como issue del repo, en el tablero
+        return _crear_en_github(d, env, semillas, p, gh, titulo, texto, talla, cuerpo)
     dueno = next((f for f in lista if f.tipo == "google_tasks"), None)
     if dueno is None:
         raise ValueError("Connect Google Tasks first: new threads are created there.")
@@ -951,6 +1090,38 @@ def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         despierta = False
     log.info("thread created in %s", proyecto)
     return {"ok": True, "id": nueva["id"], "woken": despierta}
+
+
+def feedback_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
+    """Feedback (con adjuntos) sobre un ticket en cualquier estado: la propia fuente lo comenta, lo reabre si estaba cerrado y lo devuelve a Ready; el agente itera."""
+    from . import adjuntos as AD, fuentes as F
+    if proyecto not in proyectos.cargar_proyectos(semillas, d):
+        raise Falta("Project not found.")
+    texto = (cuerpo or {}).get("text", "")
+    if not isinstance(texto, str):
+        raise ValueError("The text must be text.")
+    try:
+        archivos = AD.validar((cuerpo or {}).get("attachments"))
+    except AD.ErrorAdjunto as e:
+        raise ValueError(str(e)) from None
+    lista = F.cargar(_cfg_fuentes(d, env, semillas)).lista
+    dueno = next((f for f in lista if getattr(f, "almacen", None) is not None and f.almacen.get(tid)), None)
+    if dueno is None or not hasattr(dueno, "feedback"):
+        raise Falta("Request not found.")
+    try:
+        res = dueno.feedback(tid, texto, archivos)
+    except KeyError:
+        raise Falta("Request not found.") from None
+    except F.ErrorFuente as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        raise ValueError(f"Could not reach {dueno.etiqueta or dueno.tipo}.") from None
+    try:
+        despierta = bool(job_correr(d, semillas, "memo_agent"))
+    except (ValueError, Falta, OSError):
+        despierta = False
+    log.info("feedback on %s/%s (%d attachment(s))", proyecto, tid, len(archivos))
+    return {**res, "woken": despierta}
 
 
 def responder_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
@@ -982,7 +1153,7 @@ def responder_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: 
     except httpx.HTTPError:
         raise ValueError(f"Could not reach {dueno.etiqueta or dueno.tipo}.") from None
     try:
-        if accion == "validate":                                    # validar solo hay que reconocerlo (sincronizar): no gasta una corrida del agente
+        if accion in ("validate", "close", "reopen"):               # validar/cerrar/reabrir solo hay que reconocerlo (sincronizar): no gasta una corrida del agente
             declaracion.pedir_sincronizacion(d)
             despierta = True
         else:                                                       # responder/aprobar/pedir cambios/enviar al agente: el agente tiene que trabajar
@@ -1401,7 +1572,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
-            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply|/merge)?)?", ruta)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply|/merge|/feedback|/delete)?)?", ruta)
             if m:
                 if metodo == "GET" and not m.group(2):
                     return 200, solicitudes(d, env, semillas, m.group(1), parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
@@ -1409,8 +1580,16 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2))
                 if metodo == "POST" and not m.group(2):
                     return 200, crear_solicitud(d, env, semillas, m.group(1), self._cuerpo())
+                if metodo == "GET" and m.group(2) and not m.group(3) and parse_qs(urlsplit(self.path).query).get("body", ["0"])[0] == "1":
+                    return 200, cuerpo_solicitud(d, env, semillas, m.group(1), m.group(2))
                 if metodo == "GET" and not m.group(3):
                     return 200, solicitud_detalle(d, env, semillas, m.group(1), m.group(2))
+                if metodo == "PUT" and m.group(2) and not m.group(3):
+                    return 200, editar_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+                if metodo == "POST" and m.group(3) == "/delete":
+                    return 200, eliminar_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+                if metodo == "POST" and m.group(3) == "/feedback":
+                    return 200, feedback_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
                 if metodo == "POST" and m.group(3) == "/reply":
                     return 200, responder_solicitud(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/(environments|promote)", ruta)

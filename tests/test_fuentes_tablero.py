@@ -29,13 +29,17 @@ class ProyectoFalso:
         self.n = 0
         self.reloj = 0
         self.llamadas = []
+        self.rest_llamadas = []
+        self.ramas = {"main"}
+        self.ramas_creadas = []
+        self.archivos = {}
         self.opciones = {"Ready": "o1", "In progress": "o2", "Needs info": "o3", "In review": "o4", "Done": "o5"}
 
     def item(self, titulo, repo="u/fime", estado="Ready", cuerpo="", tipo="Issue"):
         self.n += 1
         i = f"PVTI_{self.n}"
         self.items[i] = {"id": i, "estado": estado, "content": {"__typename": tipo, "id": f"I_{self.n}", "title": titulo, "body": cuerpo, "url": f"https://github.com/{repo}/issues/{self.n}",
-                                                              "repository": {"nameWithOwner": repo}, "comments": {"nodes": []}}}
+                                                              "repository": {"nameWithOwner": repo}, "comments": {"nodes": []}, "state": "OPEN", "stateReason": None}}
         return i
 
     def tick(self):
@@ -45,8 +49,36 @@ class ProyectoFalso:
     def comentar(self, i, texto, autor="teo", t=None):
         self.items[i]["content"]["comments"]["nodes"].append({"id": "c", "body": texto, "createdAt": t or self.tick(), "author": {"login": autor}})
 
+    def rest(self, req):
+        """La parte REST del fake (cerrar/reabrir issues...): {metodo, ruta, cuerpo} queda en `self.rest_llamadas`."""
+        cuerpo = json.loads(req.content) if req.content else {}
+        self.rest_llamadas.append((req.method, req.url.path, cuerpo))
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)", req.url.path)
+        if m and req.method == "PATCH":
+            i = next((i for i, x in self.items.items() if x["content"]["url"].endswith(f"/{m.group(1)}/issues/{m.group(2)}")), None)
+            if i is None:
+                return httpx.Response(404, json={})
+            self.items[i]["content"]["state"] = "CLOSED" if cuerpo.get("state") == "closed" else "OPEN"
+            self.items[i]["content"]["stateReason"] = (cuerpo.get("state_reason") or "").upper() or None
+            return httpx.Response(200, json={"number": int(m.group(2))})
+        if req.method == "GET" and re.fullmatch(r"/repos/[^/]+/[^/]+", req.url.path):
+            return httpx.Response(200, json={"default_branch": "main", "private": getattr(self, "privado", False)})
+        if req.method == "GET" and "/git/ref/heads/" in req.url.path:
+            rama = req.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json={"object": {"sha": "sha-" + rama}}) if rama in self.ramas else httpx.Response(404, json={})
+        if req.method == "POST" and req.url.path.endswith("/git/refs"):
+            self.ramas.add(cuerpo["ref"].rsplit("/", 1)[-1])
+            self.ramas_creadas.append((cuerpo["ref"], cuerpo["sha"]))
+            return httpx.Response(201, json={})
+        if req.method == "PUT" and "/contents/" in req.url.path:
+            self.archivos[req.url.path] = (cuerpo["branch"], base64.b64decode(cuerpo["content"]))
+            return httpx.Response(201, json={})
+        return httpx.Response(404, json={})
+
     def __call__(self, req):
         self.llamadas.append(req.headers["authorization"])
+        if req.url.host == "api.github.com" and req.url.path.startswith("/repos/"):
+            return self.rest(req)
         d = json.loads(req.content)
         q, v = d["query"], d["variables"]
         if "updateProjectV2ItemFieldValue" in q:
@@ -572,3 +604,250 @@ def test_tareas_guardadas_sin_owner_siguen_funcionando(gh):
     f.resultado(f._tid(a), {"estado": "espera_usuario", "mensaje": "¿Algo?"})       # sin owner guardado: sin mención, sin error
     assert p.items[a]["content"]["comments"]["nodes"][-1]["body"].split("\n")[1].startswith("**[espera_usuario]**")
     assert f.tareas()["items"][0]["owner"] is None
+
+
+
+# ------------------------------------------------------------------ Done no es Closed: solo un issue CERRADO esta completo
+def test_el_cierre_del_issue_se_lee_y_done_no_basta(gh):
+    p, f = gh
+    a = p.item("[fime] Hecha", estado="Done")
+    b = p.item("[fime] Cerrada", estado="Done")
+    f.sincronizar()                                                      # lo ya hecho que el agente nunca conocio no se importa: se importan al verlas por primera vez abiertas
+    p.items[a]["estado"] = "Ready"
+    p.items[b]["estado"] = "Ready"
+    f.sincronizar()
+    p.items[a]["estado"] = "Done"
+    p.items[b]["estado"] = "Done"
+    p.items[b]["content"]["state"], p.items[b]["content"]["stateReason"] = "CLOSED", "COMPLETED"                  # alguien lo cierra en GitHub
+    f.sincronizar()
+    filas = {t["titulo"]: t for t in f.tareas()["items"]}
+    assert filas["[fime] Hecha"]["cerrado"] is False and filas["[fime] Cerrada"]["cerrado"] is True
+    assert f.almacen.get(f._tid(b))["razon_cierre"] == "completed"
+
+
+def test_cerrar_y_reabrir_un_ticket_desde_la_interfaz(gh):
+    p, f = gh
+    i = p.item("[fime] Entregada", estado="Ready")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    assert f.responder(tid, "close") == {"ok": True}
+    assert p.rest_llamadas[-1] == ("PATCH", "/repos/u/fime/issues/1", {"state": "closed", "state_reason": "completed"})
+    assert p.items[i]["content"]["state"] == "CLOSED" and f.almacen.get(tid)["cerrado"] is True
+    with pytest.raises(ValueError, match="already closed"):
+        f.responder(tid, "close")
+    assert f.responder(tid, "reopen") == {"ok": True} and p.items[i]["content"]["state"] == "OPEN" and f.almacen.get(tid)["cerrado"] is False
+    with pytest.raises(ValueError, match="not closed"):
+        f.responder(tid, "reopen")
+
+
+def test_cerrar_sin_permiso_o_un_draft_da_un_motivo_claro(gh, monkeypatch):
+    p, f = gh
+    p.item("[fime] A", estado="Ready")
+    d = p.item("[fime] Borrador", estado="Ready", tipo="DraftIssue")
+    p.items[d]["content"]["url"] = None
+    f.sincronizar()
+    ids = {v["titulo"]: k for k, v in f.almacen.tareas().items()}
+    with pytest.raises(ErrorFuente, match="not a GitHub issue"):
+        f.responder(ids["[fime] Borrador"], "close")
+    orig = p.rest
+    monkeypatch.setattr(p, "rest", lambda req: httpx.Response(403, json={}))
+    with pytest.raises(ErrorFuente, match="write access"):
+        f.responder(ids["[fime] A"], "close")
+
+
+def test_cerrar_en_la_vista_en_vivo_no_revienta_con_el_volumen_de_solo_lectura(gh, monkeypatch):
+    p, f = gh
+    p.item("[fime] A", estado="Ready")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    monkeypatch.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
+    assert f.responder(tid, "close") == {"ok": True}                     # el issue SI se cerro en GitHub aunque no se pudo anotar
+
+
+# ------------------------------------------------------------------ feedback con adjuntos sobre un ticket (Done o Cerrado) y su ingesta por el agente
+PNG_ = b"\x89PNG\r\n\x1a\n" + b"x" * 16
+
+
+def _adj(nombre="captura.png", datos=PNG_, imagen=True):
+    return {"nombre": nombre, "datos": datos, "imagen": imagen}
+
+
+def _entregado(p, f, titulo="[fime] Hecha"):
+    """Un ticket que el agente entrego, se dio por Done y alguien cerro en GitHub."""
+    i = p.item(titulo, estado="Ready")
+    f.sincronizar()
+    tid = next(k for k, v in f.almacen.tareas().items() if v["titulo"] == titulo)
+    f.resultado(tid, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": ["https://github.com/u/fime/pull/9"]})
+    p.items[i]["estado"] = "Done"
+    p.items[i]["content"]["state"] = "CLOSED"
+    f.sincronizar()
+    return i, tid
+
+
+def test_feedback_sube_adjuntos_comenta_reabre_y_devuelve_la_tarjeta_a_ready(gh):
+    p, f = gh
+    i, tid = _entregado(p, f)
+    assert f.almacen.get(tid)["cerrado"] is True
+    r = f.feedback(tid, "El boton debe ser azul", [_adj(), _adj("nota.md", b"# ver", False)])
+    assert r["ok"] and [a["name"] for a in r["attachments"]] == ["captura.png", "nota.md"] and r["attachments"][0]["public"] is True
+    assert "memo-adjuntos" in p.ramas and p.ramas_creadas == [("refs/heads/memo-adjuntos", "sha-main")]              # nace de la rama por defecto
+    assert all(rama == "memo-adjuntos" and ".memo-agente/adjuntos/1/" in ruta for ruta, (rama, _) in p.archivos.items()) and len(p.archivos) == 2            # NUNCA a la rama de entrada
+    cuerpo = p.items[i]["content"]["comments"]["nodes"][-1]["body"]
+    assert "<!-- memo-agente -->" not in cuerpo and "El boton debe ser azul" in cuerpo and "![captura.png](https://github.com/u/fime/raw/memo-adjuntos/" in cuerpo and "[nota.md](https://github.com/u/fime/blob/memo-adjuntos/" in cuerpo
+    assert p.items[i]["content"]["state"] == "OPEN" and p.items[i]["estado"] == "Ready"                              # reabierto y de vuelta a Ready
+
+
+def test_el_agente_ingiere_el_feedback_como_una_iteracion_nueva_con_sus_adjuntos(gh):
+    p, f = gh
+    i, tid = _entregado(p, f)
+    f.feedback(tid, "Falta el modo oscuro", [_adj()])
+    f.sincronizar()                                                       # la siguiente vuelta del agente
+    t = f.almacen.get(tid)
+    assert t["estado"] == "respondida" and t["feedback_n"] == 1 and not t.get("validada")
+    m = f.almacen.mensajes(tid)[-1]
+    assert m["rol"] == "usuario" and "Falta el modo oscuro" in m["texto"] and m["adjuntos"] == [f"https://github.com/u/fime/blob/memo-adjuntos/{p.archivos and next(iter(p.archivos)).split('/contents/')[1]}"]
+    (pend,) = f.pendientes()
+    assert pend["id"] == tid and pend["iteracion"] == 1 and pend["adjuntos"] == m["adjuntos"] and "Falta el modo oscuro" in pend["hilo"][-1]["texto"]
+    f.sincronizar()
+    assert f.almacen.get(tid)["feedback_n"] == 1                          # no se ingiere dos veces
+
+
+def test_mover_la_tarjeta_a_ready_sin_comentar_reabre_la_tarea_como_antes(gh):
+    p, f = gh
+    i, tid = _entregado(p, f)
+    p.items[i]["estado"] = "Ready"
+    f.sincronizar()
+    assert f.almacen.get(tid)["estado"] == "nueva" and not f.almacen.get(tid).get("feedback_n")
+
+
+def test_feedback_vacio_demasiado_largo_o_en_un_borrador_da_motivos_claros(gh):
+    p, f = gh
+    i, tid = _entregado(p, f)
+    with pytest.raises(ValueError, match="Write what you expect"):
+        f.feedback(tid, "  ", [])
+    with pytest.raises(ValueError, match="at most 4000"):
+        f.feedback(tid, "x" * 4001, [])
+    with pytest.raises(KeyError):
+        f.feedback("gh-nada", "hola", [])
+    d = p.item("[fime] Borrador", estado="Ready", tipo="DraftIssue")
+    p.items[d]["content"]["url"] = None
+    f.sincronizar()
+    did = next(k for k, v in f.almacen.tareas().items() if v["titulo"] == "[fime] Borrador")
+    with pytest.raises(ErrorFuente, match="not a GitHub issue"):
+        f.feedback(did, "hola", [_adj()])
+
+
+def test_un_repo_privado_se_avisa_como_no_publico(gh):
+    p, f = gh
+    p.privado = True
+    i, tid = _entregado(p, f)
+    assert f.feedback(tid, "ok", [_adj()])["attachments"][0]["public"] is False
+
+
+# ------------------------------------------------------------------ crear, editar y eliminar tickets (GitHub Projects)
+def _fake_crear(p, monkeypatch):
+    """Amplia el fake: POST /issues, PATCH con titulo/cuerpo, GET issue, y las mutaciones GraphQL de crear item, sub-issue y borrar."""
+    orig_rest, orig_call = p.rest, p.__class__.__call__
+    p.creados, p.borrados, p.subs = [], [], []
+
+    def rest(req):
+        cuerpo = json.loads(req.content) if req.content else {}
+        if req.method == "POST" and re.fullmatch(r"/repos/[^/]+/[^/]+/issues", req.url.path):
+            repo = "/".join(req.url.path.split("/")[2:4])
+            i = p.item(cuerpo["title"], repo=repo, estado="Backlog", cuerpo=cuerpo.get("body", ""))
+            p.items.pop(i)                                           # todavia no esta en el tablero
+            p.creados.append((repo, cuerpo["title"], cuerpo.get("body", ""), i))
+            p.pendiente = (i, {"id": i, "estado": "Backlog", "content": {"__typename": "Issue", "id": f"I_{p.n}", "title": cuerpo["title"], "body": cuerpo.get("body", ""),
+                                                                          "url": f"https://github.com/{repo}/issues/{p.n}", "repository": {"nameWithOwner": repo},
+                                                                          "comments": {"nodes": []}, "state": "OPEN", "stateReason": None}})
+            return httpx.Response(201, json={"node_id": f"I_{p.n}", "number": p.n, "html_url": f"https://github.com/{repo}/issues/{p.n}"})
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)/issues/(\d+)", req.url.path)
+        if m and req.method == "GET":
+            x = next((x for x in p.items.values() if x["content"]["url"].endswith(f"/{m.group(1)}/issues/{m.group(2)}")), None)
+            return httpx.Response(200, json={"title": x["content"]["title"], "body": x["content"]["body"] or ""}) if x else httpx.Response(404, json={})
+        if m and req.method == "PATCH" and ("title" in cuerpo or "body" in cuerpo):
+            x = next(x for x in p.items.values() if x["content"]["url"].endswith(f"/{m.group(1)}/issues/{m.group(2)}"))
+            x["content"]["title"], x["content"]["body"] = cuerpo.get("title", x["content"]["title"]), cuerpo.get("body", x["content"]["body"])
+            return httpx.Response(200, json={})
+        return orig_rest(req)
+    p.rest = rest
+
+    def call(self, req):
+        if req.url.host == "api.github.com" and req.url.path == "/graphql" or "graphql" in str(req.url):
+            d = json.loads(req.content)
+            q, v = d["query"], d["variables"]
+            if "addProjectV2ItemById" in q:
+                i, x = p.pendiente
+                p.items[i] = x
+                return httpx.Response(200, json={"data": {"addProjectV2ItemById": {"item": {"id": i}}}})
+            if "addSubIssue" in q:
+                p.subs.append((v["padre"], v["hijo"]))
+                hijo = next(x for x in p.items.values() if x["content"]["id"] == v["hijo"])
+                hijo["content"]["parent"] = {"id": v["padre"]}
+                return httpx.Response(200, json={"data": {"addSubIssue": {}}})
+            if "deleteIssue" in q:
+                if getattr(p, "sin_admin", False):
+                    return httpx.Response(200, json={"errors": [{"message": "Resource not accessible by personal access token"}]})
+                i = next(i for i, x in p.items.items() if x["content"]["id"] == v["id"])
+                p.borrados.append(v["id"])
+                p.items.pop(i)
+                return httpx.Response(200, json={"data": {"deleteIssue": {}}})
+        return orig_call(self, req)
+    monkeypatch.setattr(p.__class__, "__call__", call)
+
+
+def test_crear_un_ticket_lo_agrega_al_tablero_en_backlog_y_como_hijo_de_una_epica(gh, monkeypatch):
+    p, f = gh
+    _con_backlog(p)
+    epica = p.item("[fime] Epica", estado="Backlog")
+    f.sincronizar()
+    _fake_crear(p, monkeypatch)
+    r = f.crear_ticket("u/fime", "[fime] #m Nuevo ticket", "Descripcion larga", "Backlog", p.items[epica]["content"]["id"])
+    assert r["number"] == p.n and r["url"].endswith(f"/issues/{p.n}") and r["id"].startswith("gh-PVTI_")
+    assert p.creados[0][:3] == ("u/fime", "[fime] #m Nuevo ticket", "Descripcion larga")
+    nuevo = p.items[p.creados[0][3]]
+    assert nuevo["estado"] == "Backlog" and nuevo["content"]["parent"] == {"id": p.items[epica]["content"]["id"]}
+    f.sincronizar()
+    assert f.pendientes() == []                                         # en Backlog no lo toma el agente
+    assert any(t["titulo"] == "[fime] #m Nuevo ticket" for t in f.almacen.tareas().values())
+    r2 = f.crear_ticket("u/fime", "[fime] Para ya", "", "Ready")
+    f.sincronizar()
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Para ya"]   # en Ready si
+
+
+def test_editar_un_ticket_cambia_titulo_y_descripcion_y_lee_el_cuerpo_completo(gh, monkeypatch):
+    p, f = gh
+    p.item("[fime] Vieja", estado="Ready", cuerpo="x" * 3000)           # el almacen guarda solo 2000: el cuerpo vivo viene entero
+    f.sincronizar()
+    _fake_crear(p, monkeypatch)
+    tid = next(iter(f.almacen.tareas()))
+    vivo = f.cuerpo_ticket(tid)
+    assert vivo["title"] == "[fime] Vieja" and len(vivo["body"]) == 3000 and len(f.almacen.get(tid)["notas"]) == 2000
+    f.editar_ticket(tid, "[fime] #s Nueva", "otro cuerpo")
+    assert f.cuerpo_ticket(tid) == {"title": "[fime] #s Nueva", "body": "otro cuerpo"}
+
+
+def test_eliminar_borra_el_issue_y_la_lapida_purga_el_almacen_y_el_hilo(gh, monkeypatch, tmp_path):
+    p, f = gh
+    p.item("[fime] A borrar", estado="Ready")
+    f.sincronizar()
+    _fake_crear(p, monkeypatch)
+    tid = next(iter(f.almacen.tareas()))
+    hilo = f.cfg.workdir / "hilos" / "fime" / f"{tid}.jsonl"
+    hilo.parent.mkdir(parents=True)
+    hilo.write_text("{}\n")
+    f.eliminar_ticket(tid)
+    assert p.borrados and not p.items
+    (f.cfg.ajustes_dir / "eliminados.json").write_text(json.dumps({tid: 1.0}))                 # la lapida que deja la interfaz
+    f.sincronizar()
+    assert f.almacen.get(tid) is None and not hilo.exists()
+
+
+def test_eliminar_sin_ser_admin_da_un_motivo_claro(gh, monkeypatch):
+    p, f = gh
+    p.item("[fime] A", estado="Ready")
+    f.sincronizar()
+    _fake_crear(p, monkeypatch)
+    p.sin_admin = True
+    with pytest.raises(ErrorFuente, match="admin of the repository"):
+        f.eliminar_ticket(next(iter(f.almacen.tareas())))

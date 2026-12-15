@@ -345,13 +345,15 @@ def _token(cfg: Config, p) -> str:
     return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
 
 
-def preparar_checkout(cfg: Config, t: dict, sol) -> "Path | None":
+def preparar_checkout(cfg: Config, t: dict, sol, rama: str | None = None, desde: str | None = None) -> "Path | None":
     """Con proyecto: clon compartido + worktree propio de esta tarea en una rama `claude/...` (el agente nunca toca el clon)."""
     p = sol.vista or sol.proyecto                         # el proyecto reducido al repo elegido (`[proyecto][repo]`)
     repos.asegurar_clon(cfg.repos_dir, p, _token(cfg, p))
-    rama = "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
+    rama = rama or "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
     carpeta = "repo" if not p.carpeta or p.carpeta == p.id else f"repo-{p.alias}"
-    return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, reutilizar=True)
+    if desde:                                              # iteracion sobre un PR aun abierto: se continua en su rama (hay que traerla)
+        repos.git(["fetch", "origin", rama], repos.dir_proyecto(cfg.repos_dir, p), _token(cfg, p))
+    return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, desde=desde, reutilizar=True)
 
 
 def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max, sol=None) -> Salida:
