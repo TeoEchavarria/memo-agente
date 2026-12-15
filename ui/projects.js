@@ -5,27 +5,37 @@ async function pageProjects() {
   crumbs.innerHTML = "Agent / Projects";
   view.innerHTML = `<h1>Projects</h1><p class="sub">Each project is a GitHub repository the agent can change. In Google Tasks, write <code>[project-id] #s Change the footer</code> to point a task at one and pick how much process it gets (xs, s, m or l).</p>
     <div class="toolbar">${canWrite() ? `<button class="btn primary" id="add">${ICON.plus} Add project</button>` : ""}</div>
+    <p class="muted showing" id="showing" hidden></p>
     <div class="panel"><div class="table-wrap" id="grid">${loading}</div></div>
     <h2 style="margin-top:24px">Recent activity</h2><div id="activity"></div>
     <h2 style="margin-top:24px">Sizes</h2><div class="panel"><div class="table-wrap" id="sizes"></div></div>`;
   let data = { projects: [], sizes: [] };
+  const teamsOn = ME.scopes.length > 1;
   const draw = () => {
-    $("#grid").innerHTML = data.projects.length ? `<table><thead><tr><th>Id</th><th>Repositories</th><th>Base</th><th>Size</th><th>Min size</th><th class="r">Agents</th><th>Environments</th><th>Token</th></tr></thead><tbody>${data.projects.map((p) =>
-      `<tr class="click" data-id="${esc(p.id)}"><td><a href="#/projects/${encodeURIComponent(p.id)}"><b class="mono">${esc(p.id)}</b></a></td><td>${p.repos.map((r, i) => `<span class="chip mono" title="${i === 0 ? "default repository" : "pick it with [" + esc(p.id) + "][" + esc(r.alias) + "]"}">${esc(r.alias)} → ${esc(r.repo)}</span>`).join(" ")}</td><td class="mono">${esc(p.rama_base)}</td>
+    const sh = $("#showing");
+    sh.hidden = !scoped();
+    if (scoped()) sh.innerHTML = `Showing ${data.projects.length} of ${data.total ?? data.projects.length} projects · ${esc(scopeLabel())} · <a href="#" id="see-all">See All teams</a>`;
+    const seeAll = $("#see-all");
+    if (seeAll) seeAll.onclick = (ev) => { ev.preventDefault(); setScope("all"); };
+    $("#grid").innerHTML = data.projects.length ? `<table><thead><tr><th>Id</th>${teamsOn ? "<th>Teams</th>" : ""}<th>Repositories</th><th>Base</th><th>Size</th><th>Min size</th><th class="r">Agents</th><th>Environments</th><th>Token</th></tr></thead><tbody>${data.projects.map((p) =>
+      `<tr class="click" data-id="${esc(p.id)}"><td><a href="#/projects/${encodeURIComponent(p.id)}"><b class="mono">${esc(p.id)}</b></a></td>${teamsOn ? `<td>${teamChips(p)}</td>` : ""}<td>${p.repos.map((r, i) => `<span class="chip mono" title="${i === 0 ? "default repository" : "pick it with [" + esc(p.id) + "][" + esc(r.alias) + "]"}">${esc(r.alias)} → ${esc(r.repo)}</span>`).join(" ")}</td><td class="mono">${esc(p.rama_base)}</td>
         <td><span class="chip">${esc(p.talla.toUpperCase())}</span></td><td><span class="chip">${esc(p.talla_minima.toUpperCase())}</span></td><td class="r num">${p.max_agentes}</td>
         <td>${p.ambientes.length ? p.ambientes.map((a) => `<span class="chip">${esc(a)}</span>`).join(" ") : '<span class="muted">None</span>'}</td>
         <td>${p.token ? '<span class="pill ok">Own token</span>' : '<span class="muted">Shared GitHub token</span>'}</td></tr>`).join("")}</tbody></table>`
+      : scoped() ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
       : empty("No projects yet", canWrite() ? "Add a repository so tasks can target it." : "");
     $("#grid").onclick = (ev) => { const tr = ev.target.closest("tr[data-id]"); if (tr && !ev.target.closest("a")) location.hash = "#/projects/" + encodeURIComponent(tr.dataset.id); };
     $("#sizes").innerHTML = `<table><thead><tr><th>Size</th><th>What it does</th><th class="r">Agents</th><th>Assesses first</th><th>Reviewer</th><th class="r">Max USD</th></tr></thead><tbody>${data.sizes.map((s) =>
       `<tr><td><span class="chip">${esc(s.key.toUpperCase())}</span></td><td style="white-space:normal">${esc(s.description)}</td><td class="r num">${s.agents}</td><td>${s.assess ? "Yes" : "No"}</td><td>${s.reviewer ? "Yes" : "No"}</td><td class="r num">$${Number(s.max_usd).toFixed(2)}</td></tr>`).join("")}</tbody></table>`;
   };
-  const reload = async (d) => { data = d && d.projects ? d : await S.get("/projects"); draw(); };
+  const reload = async () => { data = await S.get(withScope("/projects")); draw(); };   // after a save, re-read with the scope
   try { await reload(); } catch (e) { $("#grid").innerHTML = errorBox(e, "the workspace service"); }
   const add = $("#add");
   if (add) add.onclick = () => projectDialog(data, null, reload);
   activityPanel($("#activity"), null);
 }
+
+const teamChips = (p) => (p.teams && p.teams.length ? p.teams.map((t) => `<span class="chip">${esc(t.name)}</span>`).join(" ") : '<span class="muted">Personal</span>');
 
 function projectDialog(data, p, done) {
   const isNew = !p;
@@ -117,6 +127,13 @@ async function pageProject(id) {
   try { data = await S.get("/projects"); } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); return; }
   const p = data.projects.find((x) => x.id === id);
   if (!p) { view.innerHTML = `<h1>${esc(id)}</h1>${empty("Project not found", '<a href="#/projects">Back to projects</a>')}`; return; }
+  const teamsOn = ME.scopes.length > 1;
+  if (teamsOn) $("#psub").insertAdjacentHTML("beforebegin", `<p class="team-chips">${teamChips(p)}</p>`);
+  if (scoped()) {        // the project page is not filtered; it only warns when the project is outside the current scope
+    S.get(withScope("/projects")).then((s) => {
+      if (!s.projects.some((x) => x.id === id)) $("#psub").insertAdjacentHTML("afterend", `<p class="muted">Not in ${esc(scopeLabel())} · <a href="#" onclick="setScope('all');return false">switch to All teams</a></p>`);
+    }).catch(() => {});
+  }
   $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono">${esc(r.alias)} → ${esc(r.repo)} (${esc(r.rama_base)})</span>`).join(" ")} · size <span class="chip">${esc(p.talla.toUpperCase())}</span> · up to ${p.max_agentes} agent(s)${p.memoria ? " · memory on" : ""}${p.repos.some((r) => r.validar.length) ? ` · ${p.repos.reduce((n, r) => n + r.validar.length, 0)} check command(s)` : ""}`;
   const edit = $("#edit");
   if (edit) edit.onclick = () => projectDialog(data, p, () => pageProject(id));
@@ -128,14 +145,20 @@ async function pageProject(id) {
         <span class="tl-x">${THREAD_LABEL[x.tipo] ? `<b>${THREAD_LABEL[x.tipo]}:</b> ` : ""}${esc(x.texto)}</span></li>`).join("")}</ul>` : empty("Empty thread", "");
     } catch (e) { $("#msgs").innerHTML = errorBox(e, "the workspace service"); }
   };
-  try {
-    const t = (await S.get(`/projects/${encodeURIComponent(id)}/threads`)).threads.sort((a, b) => (b.universal ? 1 : 0) - (a.universal ? 1 : 0));
-    $("#threads").innerHTML = t.length ? `<table><thead><tr><th>Thread</th><th class="r">Messages</th><th>State</th></tr></thead><tbody>${t.map((x) =>
-      `<tr class="click" data-id="${esc(x.id)}"><td>${x.universal ? "<b>Universal</b> <span class='muted'>(project history)</span>" : `<span class="mono">${esc(x.id)}</span>`}</td><td class="r num">${x.mensajes}</td><td>${x.universal ? "" : x.cerrado ? '<span class="pill ok">Closed</span>' : '<span class="pill">Open</span>'}</td></tr>`).join("")}</tbody></table>`
+  // "Only my threads" (C3): checked by default in My work; the universal thread is always listed
+  if (teamsOn && ME.login) $("#threads").closest(".panel").insertAdjacentHTML("afterend", `<label class="mine-only"><input type="checkbox" id="mine-only" ${SCOPE === "mine" ? "checked" : ""}> Only my threads</label>`);
+  const mineBox = $("#mine-only");
+  const loadThreads = async () => { try {
+    const mine = mineBox && mineBox.checked ? "?mine=1" : "";
+    const t = (await S.get(`/projects/${encodeURIComponent(id)}/threads${mine}`)).threads.sort((a, b) => (b.universal ? 1 : 0) - (a.universal ? 1 : 0));
+    $("#threads").innerHTML = t.length ? `<table><thead><tr><th>Thread</th>${teamsOn ? "<th>Owner</th>" : ""}<th class="r">Messages</th><th>State</th></tr></thead><tbody>${t.map((x) =>
+      `<tr class="click" data-id="${esc(x.id)}"><td>${x.universal ? "<b>Universal</b> <span class='muted'>(project history)</span>" : `<span class="mono">${esc(x.id)}</span>`}</td>${teamsOn ? `<td>${x.owner ? esc(x.owner) : '<span class="muted">–</span>'}</td>` : ""}<td class="r num">${x.mensajes}</td><td>${x.universal ? "" : x.cerrado ? '<span class="pill ok">Closed</span>' : '<span class="pill">Open</span>'}</td></tr>`).join("")}</tbody></table>`
       : empty("No threads yet", "Requests of size M and L keep a thread. Closing one adds a single summary to the universal thread.");
     $("#threads").onclick = (ev) => { const tr = ev.target.closest("tr[data-id]"); if (tr) open(tr.dataset.id); };
     if (t.length) open((t.find((x) => x.universal) || t[0]).id);
-  } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); }
+  } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); } };
+  if (mineBox) mineBox.onchange = loadThreads;
+  await loadThreads();
 }
 
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.
@@ -147,20 +170,23 @@ function activityPanel(host, projectId) {
     <div class="panel"><div class="table-wrap" id="act-tasks">${loading}</div></div>
     <h3 style="margin:18px 0 8px">Recent runs</h3><div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
   const note = $("#act-note", host), btn = $("#act-refresh", host);
+  const teamsOn = ME.scopes.length > 1, inScope = !projectId && scoped();   // a project page is not filtered by scope
+  const ownerCell = (t) => (t.owner ? esc(t.owner_name || t.owner) : t.owner_source === "lead" ? '<span class="muted">— lead</span>' : '<span class="muted">–</span>');
   const draw = (a) => {
     const tasks = a.tasks.filter((t) => !projectId || t.project === projectId);
     const runs = a.runs.filter((r) => !projectId || r.projects.includes(projectId));
     const when = (iso) => (iso ? fmtAgo(Date.parse(iso.endsWith("Z") ? iso : iso + "Z")) : "–");
     const fuentes = a.sources.length ? a.sources.map((x) => `${x.label || x.id}: ${x.error ? x.error : x.synced ? "read just now" : "as last stored"}`).join(" · ") : "No task source is connected (see Connections).";
-    note.innerHTML = `${esc(fuentes)}. Checked ${esc(fmtAgo(Date.parse(a.read_at) || Date.now()))}.${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
+    note.innerHTML = `${esc(fuentes)}.${inScope ? ` Scope: ${esc(scopeLabel())} (${tasks.length} of ${a.total_tasks ?? tasks.length} tasks).` : ""} Checked ${esc(fmtAgo(Date.parse(a.read_at) || Date.now()))}.${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
     note.style.color = a.sources.some((x) => x.error) || !a.sources.length ? "var(--bad)" : "";
-    $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th></tr></thead><tbody>${tasks.map((t) =>
+    $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th>${teamsOn ? "<th>Owner</th>" : ""}<th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th></tr></thead><tbody>${tasks.map((t) =>
       `<tr><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}</td>
-       <td><span class="chip">${esc(t.source || "")}</span></td>
+       ${teamsOn ? `<td>${ownerCell(t)}</td>` : ""}<td><span class="chip">${esc(t.source || "")}</span></td>
        <td>${t.project ? `<a class="chip mono" href="#/projects/${encodeURIComponent(t.project)}">${esc(t.project)}${t.repo && t.repo !== t.project ? "·" + esc(t.repo) : ""}</a>` : t.unknown_project ? `<span class="pill bad" title="${esc(t.unknown_project)}">Unknown</span>` : '<span class="muted">None</span>'}</td>
        <td>${t.size ? `<span class="chip">${esc(t.size.toUpperCase())}</span>` : '<span class="muted">–</span>'}</td>
        <td><span class="pill ${TASK_STATE_CLASS[t.state] || ""}">${esc(t.state_label)}</span></td><td class="r num">${t.attempts}</td>
        <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td></tr>`).join("")}</tbody></table>`
+      : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
     $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th></tr></thead><tbody>${runs.map((r) =>
       `<tr class="click" data-run="${esc(r.id)}"><td>${when(r.start)}</td><td>${esc(r.trigger || "")}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td>
@@ -170,7 +196,8 @@ function activityPanel(host, projectId) {
   };
   const load = async (sync) => {
     btn.disabled = true;
-    try { draw(await S.get("/projects/activity" + (sync ? "?sync=1" : ""))); }
+    const url = "/projects/activity" + (sync ? "?sync=1" : "");
+    try { draw(await S.get(inScope ? withScope(url) : url)); }
     catch (e) { $("#act-tasks", host).innerHTML = errorBox(e, "the workspace service"); }
     finally { btn.disabled = false; }
   };

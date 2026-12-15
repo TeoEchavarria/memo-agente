@@ -98,13 +98,49 @@ def _en_uso(d: Path, semillas: Path) -> dict[str, list[str]]:
     return uso
 
 
-def lista_proyectos(d: Path, semillas: Path) -> dict:
+def _owner_fuente(d: Path, env: dict, semillas: Path) -> str:
+    """El `owner` de la primera fuente que lo declara (hoy GitHub Projects de Teo). Sin red: solo lee la configuracion."""
+    from . import fuentes as F
+    try:
+        for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
+            o = (getattr(f, "spec", None) or {}).get("owner") or getattr(f, "owner", "")
+            if o:
+                return str(o)
+    except Exception:  # noqa: BLE001 - sin fuentes no hay owner: el ambito sigue funcionando
+        log.debug("no source owner", exc_info=True)
+    return ""
+
+
+def yo_actual(d: Path, env: dict, semillas: Path, m: equipos.Modelo) -> str:
+    return equipos.yo(m, None) or equipos.yo(m, _owner_fuente(d, env, semillas))
+
+
+def _scope(m: equipos.Modelo, scope: str | None) -> str:
+    """`scope` ausente = `all` (Android y la web de Memo no lo mandan). Desconocido: ValueError -> 400."""
+    scope = (scope or "").strip() or equipos.TODOS
+    if not equipos.ambito_valido(scope, m):
+        raise ValueError("Unknown scope.")
+    return scope
+
+
+def yo_vista(d: Path, env: dict, semillas: Path) -> dict:
+    """`GET /me` (C3): quien soy y que ambitos ofrece el selector. Ajuste local, no sirve para autorizar (C5)."""
+    m = equipos.cargar_equipos(d)
+    login = yo_actual(d, env, semillas, m)
+    p = m.personas.get(login)
+    return {"login": login or None, "name": p.nombre if p else (login or None), "scopes": equipos.ambitos(login, m)}
+
+
+def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
     ps = proyectos.cargar_proyectos(semillas, d)
     tallas = proyectos.cargar_tallas(semillas)
     m, error = equipos.leer(d)
+    sc = _scope(m, scope)
+    login = yo_actual(d, env or {}, semillas, m) if sc == equipos.MIO else ""
     return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id)),
                           "teams": [{"id": e, "name": m.equipos[e].nombre} for e in p.equipos if e in m.equipos]}  # ids borrados a mano: se ignoran
-                         for p in ps.values()],
+                         for p in ps.values() if equipos.en_ambito(sc, login, p, None, m)],
+            "scope": sc, "total": len(ps),
             "teams_error": error or None,
             "sizes": [{"key": k, "description": t.descripcion, "agents": t.agentes, "assess": t.valorar,
                        "reviewer": t.revisor, "max_usd": t.usd_max} for k, t in tallas.items()]}
@@ -141,7 +177,7 @@ def _estado_fuente(f, sincronizar: bool) -> tuple[dict, list]:
     return info, []
 
 
-def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> dict:
+def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, scope: str | None = None) -> dict:
     """Lo que el agente esta leyendo de TODAS las fuentes de tareas (Google Tasks, GitHub Projects, Azure DevOps, Memo), los reintentos y los
     ultimos runs. Solo lectura: `sincronizar` le pide a cada fuente que lea su origen ahora; sin eso devuelve lo ultimo que ya tenia."""
     from . import fuentes as F
@@ -156,6 +192,9 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
         pass
     ps = proyectos.cargar_proyectos(semillas, d)
     eqm = equipos.cargar_equipos(d)
+    sc = _scope(eqm, scope)                                      # antes de leer fuentes: un ambito malo no gasta lecturas
+    login = yo_actual(d, env, semillas, eqm) if sc == equipos.MIO else ""
+    out["scope"], out["total_tasks"] = sc, 0
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
@@ -163,6 +202,9 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
             out["memo"] = {"connected": True, "synced": info["synced"], "error": info["error"]}
         for t in items:
             sol = proyectos.resolver(str(t.get("titulo", "")), ps)
+            out["total_tasks"] += 1
+            if not equipos.en_ambito(sc, login, sol.proyecto, t, eqm):
+                continue
             # C2: dueño guardado en la sincronizacion; los validadores se calculan al vuelo (un cambio de rol aplica enseguida)
             owner = t.get("owner")
             validadores = equipos.dueno(t.get("asignados"), sol.proyecto, eqm, None).validadores if t.get("owner_origen") else []
@@ -176,7 +218,10 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
         runs = []
+    del_ambito = {pid for pid, p in ps.items() if equipos.en_ambito(sc, login, p, None, eqm)}
     for r in runs[:8]:
+        if sc != equipos.TODOS and not eqm.vacio and not del_ambito & set((r.get("recursos") or {}).get("proyectos", [])):
+            continue                                             # solo los runs que tocaron proyectos del ambito
         out["runs"].append({"id": r.get("id"), "start": r.get("inicio"), "state": r.get("estado"), "trigger": r.get("disparador"),
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
                             "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
@@ -549,7 +594,10 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/google/callback" and metodo == "GET":
                 return self._google_callback()
             if ruta == "/projects/activity" and metodo == "GET":
-                return 200, actividad(d, env, semillas, parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
+                sync, scope = self._qs("sync", "scope")
+                return 200, actividad(d, env, semillas, sync == "1", scope)
+            if ruta == "/me" and metodo == "GET":
+                return 200, yo_vista(d, env, semillas)
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):
@@ -559,7 +607,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 except httpx.HTTPError:
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
-                return 200, lista_proyectos(d, semillas)
+                return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
             if ruta == "/teams" and metodo == "GET":
                 return 200, lista_equipos(d, semillas)
             if ruta == "/teams" and metodo == "PUT":                    # el archivo entero; la cabecera la exige `_atender`
@@ -571,7 +619,11 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
                 if m.group(2):
                     return 200, {"id": m.group(2), "messages": hilos.leer(m.group(1), m.group(2), 200)}
-                return 200, {"threads": hilos.listar(m.group(1))}
+                hs = hilos.listar(m.group(1))
+                if self._qs("mine")[0] == "1":                         # C3: "Only my threads"; el universal siempre se ve
+                    login = yo_actual(d, env, semillas, equipos.cargar_equipos(d))
+                    hs = [h for h in hs if h["universal"] or (login and h.get("owner") == login)]
+                return 200, {"threads": hs}
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
             if m and metodo == "PUT":
                 c = self._cuerpo()

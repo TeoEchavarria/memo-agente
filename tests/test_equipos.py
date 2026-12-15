@@ -132,3 +132,104 @@ def test_dueno_personal_sin_proyecto_o_con_equipo_borrado():
 
 def test_dueno_ignora_logins_invalidos():
     assert E.dueno(["@todos y mas", "ana-dev"], FIME, M).owner == "ana-dev"
+
+
+# ------------------------------------------------------------------ C3: ámbito (docs/propuestas/equipos-alcance.md)
+PS = {"memo-agente": P.Proyecto("memo-agente", "a/b", equipos=("plataforma",)),
+      "fime": P.Proyecto("fime", "a/c", equipos=("plataforma", "movil")),
+      "memo": P.Proyecto("memo", "a/d")}
+ANA = "ana-dev"
+
+
+def _vis(scope, login=ANA, m=M):
+    return [pid for pid, p in PS.items() if E.en_ambito(scope, login, p, None, m)]
+
+
+def test_yo_del_archivo_o_owner_de_la_fuente():
+    assert E.yo(E.validar({**EJEMPLO, "yo": "Ana-Dev"}), "TeoEchavarria") == ANA
+    assert E.yo(M, "TeoEchavarria") == "teoechavarria"
+    assert E.yo(E.Modelo(), None) == ""
+    with pytest.raises(ValueError, match="yo"):
+        E.validar({**EJEMPLO, "yo": "mal login"})
+    assert E.a_dict(E.validar({**EJEMPLO, "yo": "ana-dev"}))["yo"] == ANA and "yo" not in E.a_dict(M)
+
+
+def test_ambitos_de_persona_en_dos_equipos():
+    assert E.ambitos(ANA, M) == [{"id": "mine", "label": "My work"},
+                                 {"id": "plataforma", "label": "Plataforma", "role": "dev"},
+                                 {"id": "movil", "label": "App móvil", "role": "lead"},
+                                 {"id": "all", "label": "All teams"}]
+    assert [a["id"] for a in E.ambitos("nadie", M)] == ["mine", "all"]
+    assert E.ambito_valido("movil", M) and E.ambito_valido("mine", M) and not E.ambito_valido("otro", M)
+
+
+def test_proyectos_por_ambito_y_proyecto_en_dos_equipos():
+    assert _vis("mine") == ["memo-agente", "fime", "memo"]           # sus equipos + personales
+    assert _vis("mine", "luis-qa") == ["fime", "memo"]
+    assert _vis("plataforma") == ["memo-agente", "fime"]
+    assert _vis("movil") == ["fime"]                                 # fime sale en los dos equipos
+    assert _vis("all") == list(PS)                                   # y una sola vez en all
+
+
+@pytest.mark.parametrize("scope, proyecto, owner, entra", [
+    ("mine", "fime", ANA, True),                 # asignada a mí
+    ("mine", "fime", "teoechavarria", False),    # de otro
+    ("mine", "fime", None, True),                # sin dueño donde soy lead (movil)
+    ("mine", "memo-agente", None, False),        # sin dueño donde solo soy dev
+    ("mine", None, ANA, True),                   # sin proyecto pero mía
+    ("mine", None, None, False),
+    ("plataforma", "memo-agente", "teoechavarria", True),
+    ("movil", "memo-agente", ANA, False),
+    ("movil", None, ANA, False),                 # sin proyecto: solo all (y mine)
+    ("all", None, None, True),
+])
+def test_tareas_por_ambito(scope, proyecto, owner, entra):
+    assert E.en_ambito(scope, ANA, PS.get(proyecto), {"owner": owner}, M) is entra
+
+
+def test_sin_equipos_todo_entra():
+    vacio = E.Modelo()
+    assert E.ambitos("teo", vacio) == [{"id": "all", "label": "All teams"}]
+    assert _vis("mine", "teo", vacio) == list(PS)
+    assert E.en_ambito("mine", "teo", None, {"owner": "otro"}, vacio)
+
+
+class _Fuente:
+    id, tipo, etiqueta = "gh", "github_projects", "GitHub"
+
+    def tareas(self, sincronizar):
+        return {"items": [{"id": "1", "titulo": "[fime] de Ana", "owner": ANA, "owner_origen": "assignee"},
+                          {"id": "2", "titulo": "[fime] sin asignar", "owner": None, "owner_origen": "lead"},
+                          {"id": "3", "titulo": "[memo-agente] de Teo", "owner": "teoechavarria", "owner_origen": "assignee"},
+                          {"id": "4", "titulo": "sin proyecto", "owner": None}]}
+
+
+@pytest.mark.parametrize("scope, ids, runs", [("mine", ["1", "2"], ["r1", "r2"]), ("movil", ["1", "2"], ["r1"]),
+                                              ("plataforma", ["1", "2", "3"], ["r1", "r2"]), ("all", ["1", "2", "3", "4"], ["r1", "r2", "r3"]),
+                                              (None, ["1", "2", "3", "4"], ["r1", "r2", "r3"])])
+def test_actividad_filtra_por_ambito(tmp_path, monkeypatch, scope, ids, runs):
+    from types import SimpleNamespace
+
+    from agente import ajustes, fuentes
+    (tmp_path / "equipos.json").write_text(json.dumps({**EJEMPLO, "yo": ANA}), encoding="utf-8")
+    (tmp_path / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "r1", "recursos": {"proyectos": ["fime"]}}, {"id": "r2", "recursos": {"proyectos": ["memo-agente"]}},
+        {"id": "r3", "recursos": {}}]}}}), encoding="utf-8")
+    monkeypatch.setattr(fuentes, "cargar", lambda cfg: SimpleNamespace(lista=[_Fuente()]))
+    monkeypatch.setattr(P, "cargar_proyectos", lambda *a, **k: PS)
+    a = ajustes.actividad(tmp_path, {"WORKDIR": str(tmp_path)}, tmp_path, scope=scope)
+    assert [t["id"] for t in a["tasks"]] == ids and a["total_tasks"] == 4
+    assert [r["id"] for r in a["runs"]] == runs
+    with pytest.raises(ValueError, match="Unknown scope"):
+        ajustes.actividad(tmp_path, {"WORKDIR": str(tmp_path)}, tmp_path, scope="nada")
+
+
+def test_hilo_guarda_owner_en_la_cabecera(tmp_path):
+    from agente.hilos import UNIVERSAL, Hilos
+    h = Hilos(tmp_path)
+    h.abrir("fime", "t1", "Ana-Dev")
+    h.anadir("fime", "t1", "usuario", "hola")
+    h.abrir("fime", "t1", "otro")                                    # no pisa la cabecera
+    h.anadir("fime", UNIVERSAL, "x", "cierre", "cierre")
+    assert [m["texto"] for m in h.leer("fime", "t1")] == ["hola"]
+    assert {x["id"]: x["owner"] for x in h.listar("fime")} == {"t1": ANA, UNIVERSAL: None}

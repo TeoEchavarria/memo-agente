@@ -45,6 +45,7 @@ class Equipo:
 class Modelo:
     personas: dict[str, Persona] = field(default_factory=dict)
     equipos: dict[str, Equipo] = field(default_factory=dict)
+    yo: str = ""                  # C3: login de quien usa esta interfaz (ajuste local, no autoriza nada)
 
     @property
     def vacio(self) -> bool:
@@ -104,7 +105,10 @@ def validar(cuerpo) -> Modelo:
         if not any(m.rol == "lead" for m in ms):
             raise ValueError(f"Team {eid}: needs at least one lead.")
         equipos[eid] = Equipo(eid, _nombre(x.get("nombre"), f"team {eid}"), tuple(ms))
-    return Modelo(personas, equipos)
+    yo = str(cuerpo.get("yo") or "").strip().lower()
+    if yo and not LOGIN.fullmatch(yo):
+        raise ValueError(f"Invalid `yo` login: {yo!r}.")
+    return Modelo(personas, equipos, yo)
 
 
 def leer(ajustes_dir: Path) -> tuple[Modelo, str]:
@@ -126,7 +130,7 @@ def cargar_equipos(ajustes_dir: Path) -> Modelo:
 
 
 def a_dict(m: Modelo) -> dict:
-    return {"version": 1,
+    return {"version": 1, **({"yo": m.yo} if m.yo else {}),
             "personas": [{"login": p.login, "nombre": p.nombre} for p in m.personas.values()],
             "equipos": [{"id": e.id, "nombre": e.nombre, "miembros": [{"login": x.login, "rol": x.rol} for x in e.miembros]}
                         for e in m.equipos.values()]}
@@ -212,3 +216,42 @@ def dueno(asignados, proyecto, m: Modelo, owner_fuente: str | None = None) -> Du
     notificar = _unicos(asignados + ([] if origen == "assignee" else ls))
     validadores = _unicos([a for a in asignados if es_miembro(a)] + ls)
     return Dueno(owner, origen, notificar, validadores)
+
+
+# ------------------------------------------------------------------ ámbito en la interfaz (C3, `docs/propuestas/equipos-alcance.md`)
+TODOS, MIO = "all", "mine"
+
+
+def yo(m: Modelo, owner_fuente: str | None = None) -> str:
+    """Quién usa la interfaz: `yo` de equipos.json o, si falta, el owner de la fuente. Ajuste local: no sirve para autorizar."""
+    return m.yo or (owner_fuente or "").strip().lower()
+
+
+def ambitos(login: str, m: Modelo) -> list[dict]:
+    """Opciones del selector: My work · un ámbito por equipo de la persona · All teams. Sin equipos: solo `all`."""
+    if m.vacio:
+        return [{"id": TODOS, "label": "All teams"}]
+    eqs = [{"id": e, "label": m.equipos[e].nombre, "role": rol_en(m, login, e)} for e in equipos_de(m, login)]
+    return [{"id": MIO, "label": "My work"}, *eqs, {"id": TODOS, "label": "All teams"}]
+
+
+def ambito_valido(scope: str, m: Modelo) -> bool:
+    """`mine`, `all` o un equipo existente (sin permisos hasta C5: un equipo ajeno se permite, el selector no lo ofrece)."""
+    return scope in (MIO, TODOS) or scope in m.equipos
+
+
+def en_ambito(scope: str, login: str, proyecto, tarea: dict | None, m: Modelo) -> bool:
+    """¿Entra en el ámbito? Con `tarea=None` decide sobre el proyecto; con tarea, sobre la tarea (por `owner`) de ese proyecto.
+    Pura. Sin equipos todo entra (se ve como hoy)."""
+    if scope == TODOS or m.vacio:
+        return True
+    eqs = [e for e in getattr(proyecto, "equipos", ()) if e in m.equipos] if proyecto is not None else []
+    if scope != MIO:                                            # un equipo: sus proyectos y todas sus tareas
+        return scope in eqs
+    login = (login or "").strip().lower()
+    if tarea is None:                                           # mis equipos + los personales
+        return proyecto is not None and (not eqs or bool(set(eqs) & set(equipos_de(m, login))))
+    owner = str(tarea.get("owner") or "").strip().lower()
+    if owner:
+        return bool(login) and owner == login
+    return any(rol_en(m, login, e) == "lead" for e in eqs)     # sin dueño: a los leads (C2)
