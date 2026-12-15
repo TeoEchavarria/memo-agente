@@ -58,6 +58,7 @@ Un ambiente es una rama de la cadena del proyecto (`ramas` en `PUT /projects/<id
 
 ## Proyecto compartido
 Varias instancias del agente (p. ej. `mac` y `pc-auxiliar`) pueden leer el mismo tablero sin pisarse.
+Montaje de la segunda máquina y escenarios de prueba: [compartido.md](compartido.md).
 - **Quién soy**: variable `AGENTE_ID`; si falta, el nombre de la máquina. Se ve en la barra de la interfaz y en `GET /api/settings/me` (`agent.id`, `agent.aliases`).
 - **Alias** en `equipos.json`: `"agentes": [{"id": "mac", "alias": ["teoechavarria"]}, {"id": "pc-auxiliar", "alias": ["teo-bot"]}]`.
   Sin entrada, el único alias es el propio id.
