@@ -79,6 +79,39 @@ def entregar(worktree: Path, p: Proyecto, rama: str, titulo: str, cuerpo: str, t
     return {"rama": rama, "pr": url, "empujado": True}
 
 
+def promover(p: Proyecto, desde: str, token: str, worktree: Path | None = None, autorizado: bool = False,
+             comprobar=None, cliente: httpx.Client | None = None) -> dict:
+    """Promueve `desde` a la rama siguiente segun las reglas de su ambiente (D2). Un ambiente `pruebas` corre antes los
+    comandos `validar` en `worktree`; la ultima rama (prod) solo con `autorizado=True`. El motivo queda en el evento.
+    Devuelve {promovida, motivo, hacia}."""
+    from . import eventos, proyectos, validacion
+    destino = proyectos.siguiente(p, desde)
+    origen = next((r for r in p.cadena if r.nombre == desde), None)
+    checks_ok: bool | None = None
+    if origen is not None and destino is not None and (origen.ambiente == "pruebas" or destino.auto_validate):
+        if worktree is not None:
+            res = (comprobar or validacion.comprobar)(worktree, p)
+            checks_ok = res.ok
+            if not res.ok:
+                eventos.emitir("validacion", f"Checks failed on {desde}: {res.resumen()[:300]}", recurso=desde)
+    ok, motivo = proyectos.puede_promover(p, desde, checks_ok, autorizado)
+    hacia = destino.nombre if destino else ""
+    if ok and token:
+        c = cliente or httpx.Client(timeout=30)
+        try:
+            r = c.post(f"{API}/repos/{p.repo}/merges", json={"base": hacia, "head": desde, "commit_message": f"Promote {desde} -> {hacia}"},
+                       headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+            ok = r.status_code in (201, 204)
+            if not ok:
+                motivo = f"GitHub rejected the merge {desde} -> {hacia} ({r.status_code})"
+        except httpx.HTTPError as e:
+            ok, motivo = False, f"GitHub rejected the merge: {str(e)[:200]}"
+    elif ok:
+        ok, motivo = False, "no GitHub token, nothing was promoted"
+    eventos.emitir("promocion", ("Promoted: " if ok else "Not promoted: ") + motivo, recurso=hacia or desde)
+    return {"promovida": ok, "motivo": motivo, "hacia": hacia}
+
+
 def actualizar_cuerpo(p: Proyecto, url_pr: str, cuerpo: str, token: str, cliente: httpx.Client | None = None) -> bool:
     """Reescribe la descripcion de un PR (para enlazar los PR de los demas repos). True si GitHub lo acepto."""
     numero = url_pr.rstrip("/").rsplit("/", 1)[-1]
