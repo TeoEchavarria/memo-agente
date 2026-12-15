@@ -184,7 +184,7 @@ class Dueno(NamedTuple):
     owner: str | None
     origen: str                   # assignee | assignee_fuera | desconocido | lead | personal
     notificar: list[str]          # logins a mencionar con @ (vacío = como hoy, sin mención)
-    validadores: list[str]        # informativo hasta C5: no bloquea aprobaciones
+    validadores: list[str]        # C5: solo ellos validan (`puede_validar`)
 
 
 def _unicos(xs) -> list[str]:
@@ -216,6 +216,47 @@ def dueno(asignados, proyecto, m: Modelo, owner_fuente: str | None = None) -> Du
     notificar = _unicos(asignados + ([] if origen == "assignee" else ls))
     validadores = _unicos([a for a in asignados if es_miembro(a)] + ls)
     return Dueno(owner, origen, notificar, validadores)
+
+
+# ------------------------------------------------------------------ permisos por rol (C5, `docs/propuestas/equipos-permisos.md`)
+ORDEN = {"viewer": 0, "dev": 1, "lead": 2}          # un rol incluye todo lo del anterior
+
+# Rol mínimo de cada acción (la matriz del documento). Una acción sin fila no la puede nadie (falla cerrada).
+MATRIZ = {
+    "leer": "viewer", "consultar": "viewer",
+    "validar": "dev", "mergear": "dev", "job_correr": "dev", "job_pausar": "dev", "job_tarea": "dev",
+    "catalogo_crear": "dev", "catalogo_editar": "dev",
+    "promover": "lead", "proyecto_editar": "lead", "proyecto_borrar": "lead", "job_editar": "lead",
+    "job_ajustes": "lead", "job_clonar": "lead", "conexiones": "lead", "fuentes": "lead", "google": "lead",
+    "workspace": "lead", "skills": "lead", "mcp": "lead", "catalogo_borrar": "lead", "equipos": "lead",
+}
+
+
+def puede(rol: str | None, accion: str) -> bool:
+    """Pura: ¿el rol alcanza el mínimo de la acción? Sin rol o acción sin fila: no."""
+    minimo = MATRIZ.get(accion)
+    return rol in ORDEN and minimo is not None and ORDEN[rol] >= ORDEN[minimo]
+
+
+def _mayor(roles) -> str | None:
+    rs = [r for r in roles if r in ORDEN]
+    return max(rs, key=ORDEN.__getitem__) if rs else None
+
+
+def rol_global(m: Modelo, login: str) -> str | None:
+    """Ámbito G: el rol más alto de la persona en cualquier equipo."""
+    return _mayor(rol_en(m, login, e) for e in m.equipos)
+
+
+def rol_proyecto(m: Modelo, login: str, eqs) -> str | None:
+    """Ámbito P: el rol más alto entre los equipos del proyecto. Proyecto personal (sin equipos): vale el rol global."""
+    eqs = [e for e in (eqs or []) if e in m.equipos]
+    return _mayor(rol_en(m, login, e) for e in eqs) if eqs else rol_global(m, login)
+
+
+def puede_validar(d: Dueno, login: str | None) -> bool:
+    """C2 pasa a bloqueante: un SI/NO solo vale si lo da un validador. Proyecto personal (sin validadores): como hoy."""
+    return not d.validadores or (bool(login) and login in d.validadores)
 
 
 # ------------------------------------------------------------------ ámbito en la interfaz (C3, `docs/propuestas/equipos-alcance.md`)
