@@ -25,6 +25,8 @@ espera PUT  /api/settings/projects/web          403   # sin la cabecera X-Reques
 espera DELETE /api/settings/projects/web        403
 espera GET  /api/settings/projects/web/threads  200
 espera GET  /api/settings/projects/activity     200
+espera GET  /api/settings/teams                 200
+espera PUT  /api/settings/teams                 403   # sin la cabecera X-Requested-With
 espera GET  /api/settings/sources               200
 espera PUT  /api/settings/sources/google        403   # sin la cabecera X-Requested-With
 espera DELETE /api/settings/sources/google      403

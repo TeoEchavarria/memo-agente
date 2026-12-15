@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import catalogo as CT, consulta, declaracion, proyectos, secretos
+from . import catalogo as CT, consulta, declaracion, equipos, proyectos, secretos
 from . import jobs as J
 from . import github
 from .hilos import Hilos
@@ -77,10 +77,35 @@ def estado_conexiones(d: Path, env: dict) -> dict:
 
 
 # ------------------------------------------------------------------ proyectos
+def _equipo_vista(m: equipos.Modelo, e: equipos.Equipo) -> dict:
+    return {"id": e.id, "name": e.nombre,
+            "members": [{"login": x.login, "name": m.personas[x.login].nombre, "role": x.rol} for x in e.miembros]}
+
+
+def lista_equipos(d: Path, semillas: Path) -> dict:
+    m, error = equipos.leer(d)
+    ps = proyectos.cargar_proyectos(semillas, d)
+    return {"teams": [{**_equipo_vista(m, e), "projects": [p.id for p in ps.values() if e.id in p.equipos]} for e in m.equipos.values()],
+            "people": [{"login": p.login, "name": p.nombre, "teams": equipos.equipos_de(m, p.login)} for p in m.personas.values()],
+            "error": error or None}
+
+
+def _en_uso(d: Path, semillas: Path) -> dict[str, list[str]]:
+    uso: dict[str, list[str]] = {}
+    for p in proyectos.cargar_proyectos(semillas, d).values():
+        for e in p.equipos:
+            uso.setdefault(e, []).append(p.id)
+    return uso
+
+
 def lista_proyectos(d: Path, semillas: Path) -> dict:
     ps = proyectos.cargar_proyectos(semillas, d)
     tallas = proyectos.cargar_tallas(semillas)
-    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id))} for p in ps.values()],
+    m, error = equipos.leer(d)
+    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id)),
+                          "teams": [{"id": e, "name": m.equipos[e].nombre} for e in p.equipos if e in m.equipos]}  # ids borrados a mano: se ignoran
+                         for p in ps.values()],
+            "teams_error": error or None,
             "sizes": [{"key": k, "description": t.descripcion, "agents": t.agentes, "assess": t.valorar,
                        "reviewer": t.revisor, "max_usd": t.usd_max} for k, t in tallas.items()]}
 
@@ -530,6 +555,12 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas)
+            if ruta == "/teams" and metodo == "GET":
+                return 200, lista_equipos(d, semillas)
+            if ruta == "/teams" and metodo == "PUT":                    # el archivo entero; la cabecera la exige `_atender`
+                equipos.guardar(d, self._cuerpo(), _en_uso(d, semillas))
+                log.info("teams saved")
+                return 200, lista_equipos(d, semillas)
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/threads(?:/([A-Za-z0-9_-]{1,64}))?", ruta)
             if m and metodo == "GET":
                 hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
@@ -539,6 +570,10 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
             if m and metodo == "PUT":
                 c = self._cuerpo()
+                pedidos = c.get("equipos") if isinstance(c.get("equipos"), list) else []
+                faltan = [e for e in pedidos if e not in equipos.cargar_equipos(d).equipos]
+                if faltan:
+                    raise ValueError(f"Unknown team: {', '.join(map(str, faltan))}.")
                 proyectos.guardar(semillas, d, m.group(1), c)
                 tk = c.get("token")
                 if isinstance(tk, str) and tk.strip():
