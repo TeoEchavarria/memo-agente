@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 
-from . import eventos, flujo, github, memoria, proyectos, repos, secretos
+from . import equipos, eventos, flujo, github, memoria, proyectos, repos, secretos
 from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
@@ -23,7 +23,7 @@ MAX_FALLOS = 2          # tras esto se le avisa a Teo en vez de reintentar para 
 
 def _tarea_para_prompt(t: dict) -> dict:
     return {"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"],
-            "accion_propuesta": t.get("accion"),
+            "accion_propuesta": t.get("accion"), **({"owner": t["owner"]} if t.get("owner") else {}),
             "hilo": [{"rol": m["rol"], "texto": m["texto"]} for m in t.get("hilo", [])]}
 
 
@@ -73,6 +73,8 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     tokens = cache = 0
     usd = 0.0
     hechas, errores, estado = [], [], "ok"
+    gasto_eq: dict[str, float] = {}
+    pausados: set[str] = set()
     try:
         tareas = api.pendientes()
         if tareas and getattr(api, "tiene_memoria", True):
@@ -86,16 +88,32 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             if usd >= usd_corrida:
                 estado = "recortada"
                 break
-            if hasattr(api, "iniciar"):                         # el tablero ve que se esta trabajando (In progress), no se queda en Ready / Needs info
+            eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
+            salto = salto_por_modo(cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
+            if salto:
+                log.info("tarea %s no se trabaja: %s", t.get("id"), salto)
+                continue
+            est = _estado_equipo(cfg, eq, gasto_eq.get(eq, 0.0))
+            if not est["permitido"]:                     # R7: se salta (queda para la siguiente corrida); los demas equipos siguen
+                estado = "recortada"
+                pausados.add(est["motivo"])
+                log.info("tarea %s pendiente: %s", t.get("id"), est["motivo"])
+                continue
+            tope = min(usd_corrida - usd, usd_corrida)
+            if est["restante"] is not None:
+                tope = min(tope, est["restante"])
+            if hasattr(api, "iniciar"):                  # el tablero ve que se esta trabajando (In progress), no se queda en Ready / Needs info
                 api.iniciar(t["id"])
-            r = _trabajar(cfg, api, pol, sistema, t, cid, min(usd_corrida - usd, usd_corrida))
+            r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
-            if hasattr(api, "anotar_gasto"):                    # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
+            gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
+            _anotar_coste(cfg, t, r, eq)
+            if hasattr(api, "anotar_gasto"):             # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
                 try:
                     api.anotar_gasto(t["id"], r["usd"])
                 except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
                     log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
-            if r["error"] and limite_plan(cfg.workdir):      # se acabo el cupo del plan: no es culpa de la tarea, se reintenta tras el reinicio
+            if r["error"] and limite_plan(cfg.workdir):  # se acabo el cupo del plan: no es culpa de la tarea, se reintenta tras el reinicio
                 errores.append(f"{t['titulo'][:40]}: Claude plan limit reached; waiting for the reset")
                 estado = "recortada"
                 _marcar_reanudar(cfg, "limite del plan de Claude")
@@ -118,7 +136,8 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
         errores.append(str(e)[:200])
     finally:
         _guardar_fallos(cfg, fallos)
-        resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "")
+        resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "") \
+            + (f"; en pausa: {', '.join(sorted(pausados))}" if pausados else "")
         try:
             api.cerrar_corrida(cid, estado=estado, tokens=tokens,
                                tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
@@ -126,7 +145,62 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             log.error("no pude cerrar la corrida %s: %s", cid, e)
     if estado == "ok" and hechas and not errores:
         _encadenar(cfg, api)
-    return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4)}
+    return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
+            "pausados": sorted(pausados)}
+
+
+def _equipo_de(cfg: Config, t: dict) -> str:
+    """C6 (R3–R6): equipo dueno de la tarea; `personal` si no hay equipos o no se puede resolver."""
+    try:
+        m = equipos.cargar_equipos(cfg.ajustes_dir)
+        if m.vacio:
+            return equipos.PERSONAL
+        sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+        return equipos.equipo_dueno(sol.proyecto, m, t.get("etiquetas") or ())
+    except Exception as e:  # noqa: BLE001 - imputar nunca tumba la corrida
+        log.warning("no pude resolver el equipo de %s: %s", t.get("id"), e)
+        return equipos.PERSONAL
+
+
+def salto_por_modo(cfg: Config, t: dict, eq: str) -> str:
+    """C7 (`docs/propuestas/equipos-migracion.md`, fases 1–2). Devuelve el motivo para no trabajar la tarea, o "".
+    - `sombra`: el servidor nuevo solo resuelve owner y equipo y lo registra; no trabaja, no comenta, no gasta.
+    - `personal`: el agente local de una persona salta los proyectos con equipos (los toma el servidor)."""
+    modo = getattr(cfg, "modo", "equipo")
+    if modo == "sombra":
+        msg = f"shadow mode: owner={t.get('owner') or '-'} team={eq}"
+        eventos.emitir("resultado", msg, tarea=str(t.get("titulo", ""))[:80])
+        return msg
+    if modo == "personal":
+        try:
+            sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+        except Exception:  # noqa: BLE001 - sin proyectos legibles no hay nada que saltar
+            return ""
+        if sol.proyecto is not None and sol.proyecto.equipos:
+            return f"personal mode: project {sol.proyecto.id} belongs to a team"
+    return ""
+
+
+def _estado_equipo(cfg: Config, eq: str, gastado_corrida: float) -> dict:
+    """C6: tope del equipo (se suma al global). `personal` o sin presupuesto: siempre permitido."""
+    from .fuentes.local import hace, leer_costes
+    if eq == equipos.PERSONAL:
+        return {"permitido": True, "restante": None, "motivo": ""}
+    try:
+        desde = hace(24)
+        return equipos.estado_equipo(eq, equipos.cargar_equipos(cfg.ajustes_dir), leer_costes(cfg.workdir, desde), desde, gastado_corrida)
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude consultar el tope de %s: %s", eq, e)
+        return {"permitido": True, "restante": None, "motivo": ""}
+
+
+def _anotar_coste(cfg: Config, t: dict, r: dict, equipo: str | None = None) -> None:
+    """C4: historial de coste por tarea (`costes.jsonl`). Mide uso del agente, no rendimiento; nunca tumba la corrida."""
+    from .fuentes.local import anotar_coste
+    try:
+        anotar_coste(cfg.workdir, t["id"], t.get("owner"), r.get("proyecto"), float(r.get("usd") or 0), equipo=equipo)
+    except (OSError, ValueError, TypeError) as e:
+        log.warning("no pude anotar el coste de %s: %s", t.get("id"), e)
 
 
 def _encadenar(cfg: Config, api) -> None:
@@ -176,6 +250,7 @@ def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, c
     if sol.proyecto is None and sol.error.startswith("proyecto desconocido") and _autoregistrar(cfg, t["titulo"], ps):
         sol = proyectos.resolver(t["titulo"], ps)            # `[fime]` no estaba registrado: se encontro en GitHub
     talla = proyectos.cargar_tallas(cfg.config_dir)[sol.talla]
+    out["proyecto"] = sol.proyecto.id if sol.proyecto else None      # C4: para el historial de costes
     explicita = sol.origen_talla != "defecto"        # sin proyecto ni talla se conserva el flujo de siempre
     ev = {"tarea": t["titulo"][:80]}
     if sol.proyecto:

@@ -16,9 +16,11 @@ API = "https://api.github.com/graphql"
 FRAGMENTO = """id
         fieldValueByName(name: $campo) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
         content { __typename
-          ... on Issue { id number title body url repository { nameWithOwner } parent { id } subIssuesSummary { total completed } comments(last: 30) { nodes { id body createdAt author { login } } } }
-          ... on PullRequest { id number title body url repository { nameWithOwner } comments(last: 30) { nodes { id body createdAt author { login } } } }
-          ... on DraftIssue { title body } }"""
+          ... on Issue { id number title body url repository { nameWithOwner } parent { id } subIssuesSummary { total completed } assignees(first: 5) { nodes { login } } author { login }
+                         comments(last: 30) { nodes { id body createdAt author { login } } } }
+          ... on PullRequest { id number title body url repository { nameWithOwner } assignees(first: 5) { nodes { login } } author { login }
+                               comments(last: 30) { nodes { id body createdAt author { login } } } }
+          ... on DraftIssue { title body assignees(first: 5) { nodes { login } } creator { login } } }"""
 Q_ITEMS = """query($owner: String!, $numero: Int!, $campo: String!, $despues: String) {
   %s(login: $owner) { projectV2(number: $numero) { id
     fields(first: 40) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
@@ -32,6 +34,7 @@ class GithubProjectsFuente(FuenteTablero):
     tipo = "github_projects"
     etiqueta = "GitHub Projects"
     prefijo = "gh-"
+    con_dueno = True                                           # owner = primer assignee (C2)
 
     def __init__(self, cfg, spec: dict, local, cliente: httpx.Client | None = None):
         super().__init__(cfg, spec, local)
@@ -83,6 +86,8 @@ class GithubProjectsFuente(FuenteTablero):
                 out.append({"key": n["id"], "titulo": c.get("title") or "", "cuerpo": c.get("body") or "", "url": c.get("url"), "repo": (c.get("repository") or {}).get("nameWithOwner"),
                             "estado": (n.get("fieldValueByName") or {}).get("name"), "contenido": c.get("id"), "tipo_contenido": c.get("__typename"),
                             "padre": (c.get("parent") or {}).get("id"), "hijos": (c.get("subIssuesSummary") or {}).get("total", 0), "hijos_hechos": (c.get("subIssuesSummary") or {}).get("completed", 0),
+                            "asignados": [str(a["login"]).lower() for a in (c.get("assignees") or {}).get("nodes", []) if a and a.get("login")],
+                            "autor": ((c.get("author") or c.get("creator")) or {}).get("login"),
                             "comentarios": [{"id": x["id"], "autor": (x.get("author") or {}).get("login"), "texto": x["body"], "creado": x["createdAt"]}
                                             for x in (c.get("comments") or {}).get("nodes", [])]})
             if not proy["items"]["pageInfo"]["hasNextPage"]:

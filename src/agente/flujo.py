@@ -42,10 +42,25 @@ def _token(cfg, p) -> str:
     return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
 
 
+def autoria_de(cfg, t: dict, p) -> dict:
+    """C7: `Pedido por` del PR. Owner de C2; sin owner, los lead del equipo dueño (C6). Nunca tumba la entrega."""
+    from . import equipos
+    eq, ls = None, []
+    try:
+        m = equipos.cargar_equipos(cfg.ajustes_dir)
+        if m.equipos:
+            eq = equipos.equipo_dueno(p, m, t.get("etiquetas") or ())
+            ls = equipos.leads(m, eq) if eq in m.equipos else []
+    except Exception:  # noqa: BLE001 - equipos.json roto: la autoria cae al owner solo
+        log.warning("no pude leer equipos.json para la autoria de %s", t.get("id"))
+    return entrega.autoria(t.get("owner"), eq, ls, str(t.get("url") or ""))
+
+
 def _tarea(t: dict) -> dict:
     """Lo que ve el agente de la tarea. El hilo (preguntas y respuestas) va SIEMPRE, no solo en las tallas con hilo propio: sin el, la respuesta de
     quien contesta nunca llegaria al agente y la misma pregunta se haria en bucle."""
     return {"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion_propuesta": t.get("accion"),
+            **({"owner": t["owner"]} if t.get("owner") else {}),
             "hilo": [{"rol": m.get("rol"), "texto": str(m.get("texto", ""))[:1500]} for m in (t.get("hilo") or [])[-12:]]}
 
 
@@ -121,12 +136,12 @@ def _viñetas(items: list, marca: str = "-") -> str:
 
 
 def _cuerpo_pr(sol, v, mensaje: str, archivos: list, checks: str, supuestos: list | None, rama: str, datos: dict | None = None,
-               comprobaciones: list | None = None) -> str:
+               comprobaciones: list | None = None, linea: str = "") -> str:
     """La descripcion del PR lleva TODA la informacion (la tarea de validar solo trae el enlace), en secciones cortas: resumen, que cambio, avisos,
     decisiones, como verificarlo, archivos y comprobaciones."""
     d = datos or {}
     cambios = [c for c in d.get("cambios") or [] if str(c).strip()]
-    partes = []
+    partes = [linea] if linea else []                          # quien pidio el cambio (el PR lo abre un bot o un token compartido)
     if d.get("resumen"):
         partes.append(f"## Summary\n{d['resumen'].strip()}")
     partes.append("## What changed\n" + (_viñetas(cambios) if cambios else mensaje.strip()))
@@ -285,11 +300,13 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     def restante() -> float:
         return max(0.05, usd_max - out["usd"])
 
-    def responder(estado: str, mensaje: str, avance: bool, prs: list | None = None, hilo_resumen: str = "", hilo_titular: str = "", auto_validar: bool = False) -> dict:
-        try:
+    def responder(estado: str, mensaje: str, avance: bool, prs: list | None = None, hilo_resumen: str = "", hilo_titular: str = "", auto_validar: bool = False,
+                  pr: str | None = None) -> dict:
+        try:                                                     # C4: `pr` lo guarda el tablero para la vista del lider
             api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id,
                                     **({"prs": prs, "hilo_resumen": hilo_resumen[:1800], "hilo_titular": hilo_titular[:140]} if prs else {}),
-                                    **({"auto_validar": True} if prs and auto_validar else {})})
+                                    **({"auto_validar": True} if prs and auto_validar else {}),
+                                    **({"pr": pr} if pr else {})})
         except Exception as e:  # noqa: BLE001
             out["error"] = f"no pude reportar el resultado: {e}"
         return out
@@ -316,6 +333,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
 
     if con_hilo():
         if not hilos.leer(p.id, tid):
+            hilos.abrir(p.id, tid, t.get("owner"))
             hilos.anadir(p.id, tid, "usuario", t["titulo"] + ("\n" + t["notas"] if t.get("notas") else ""), "mensaje")
         hilos.espejar(p.id, tid, t.get("hilo", []))
     nota_mem = ""
@@ -469,7 +487,8 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     eventos.emitir("resultado", f"hecha: {mensaje_agente[:200]}", **ev)
     for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
         m.unlink(missing_ok=True)
-    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"], auto_validar=auto)
+    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"], auto_validar=auto,
+                     pr=prs[0]["pr"] if prs else None)
 
 
 def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla, talla_k, tallas, con_hilo, gasto, restante, responder, fallo,
@@ -486,6 +505,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     eventos.emitir("rama", f"Worktree on branch {rama} ({v.repo})", recurso=rama, **ev)
     tk = _token(cfg, v)
     env = {"GITHUB_TOKEN": tk, "GH_TOKEN": tk} if tk else None
+    aut = autoria_de(cfg, t, p)
     contexto = hilos.contexto(p.id, tid) if con_hilo() else ""
     # la parte del plan que toca a este repo (las subtareas sin `repo` van al principal)
     sub = [s for s in (plan or {}).get("subtareas") or [] if (p.repo_por(s.get("repo") or "") or p.repos[0]).alias == v.alias] if plan else []
@@ -520,7 +540,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     # validar (determinista); si falla, se sube la talla y se reintenta una vez con el motivo
     for intento in (0, 1):
         try:
-            repos.confirmar(wt, f"claude: {sol.titulo}")
+            repos.confirmar(wt, f"claude: {sol.titulo}", aut["trailer"])
             for f in repos.archivos_cambiados(wt, v)[:30]:
                 eventos.emitir("archivo_modificado", f"Changed {f}", recurso=f, **ev)
             res = validacion.comprobar(wt, v)
@@ -546,14 +566,16 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
 
     # entregar: PR en borrador
     archivos = repos.archivos_cambiados(wt, v)
-    cuerpo = _cuerpo_pr(sol, v, mensaje_agente, archivos, res.resumen(), supuestos, rama, datos_agente, res.comprobaciones)
+    cuerpo = _cuerpo_pr(sol, v, mensaje_agente, archivos, res.resumen(), supuestos, rama, datos_agente, res.comprobaciones, linea=aut["linea"])      # C7: «Pedido por: @owner» arriba
     try:
-        ent = entrega.entregar(wt, v, rama, sol.titulo, cuerpo, tk)
+        ent = entrega.entregar(wt, v, rama, sol.titulo, cuerpo, tk, aut=aut)
     except repos.ErrorGit as e:
         eventos.emitir("error", str(e), **ev)
         raise _Fin(responder("espera_usuario", f"The change passed the checks but I could not publish it: {e}\nIt is committed on branch {rama}.", False)) from None
     if ent["pr"]:
         eventos.emitir("pr", f"Draft pull request opened: {ent['pr']}", recurso=ent["pr"], **ev)
+        if con_hilo():
+            hilos.anadir(p.id, tid, "sistema", f"PR {ent['pr']} · {aut['linea']}", "hito")
     else:
         eventos.emitir("rama", f"Committed on {rama}; no GitHub token, nothing was pushed", recurso=rama, **ev)
     return {"alias": v.alias, "vista": v, "rama": rama, "pr": ent["pr"], "mensaje": mensaje_agente, "checks": res.resumen(), "cuerpo": cuerpo,

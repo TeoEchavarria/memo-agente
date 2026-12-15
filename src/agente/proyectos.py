@@ -16,6 +16,7 @@ REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 _RAMA = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 MAX_REPOS = 8
+MAX_EQUIPOS = 10
 _ETIQUETA = re.compile(r"^\s*\[([A-Za-z0-9_-]{1,41})\]\s*")
 _ETIQUETA_REPO = re.compile(r"^\s*\[([A-Za-z0-9_./-]{1,80})\]\s*")       # segundos corchetes: el repo dentro del proyecto
 _TALLA = re.compile(r"(?:^|\s)#(xs|s|m|l)\b", re.I)
@@ -81,6 +82,7 @@ class Proyecto:
     alias: str = ""                     # alias del repo principal (por defecto, el id del proyecto)
     otros: tuple[Repo, ...] = ()
     carpeta: str = ""                   # carpeta del clon en /work/repos (vacia = el id; los repos no principales: `<id>--<alias>`)
+    equipos: tuple[str, ...] = ()       # ids de `/ajustes/equipos.json`; vacio = proyecto personal
 
     @property
     def alias_principal(self) -> str:
@@ -182,7 +184,20 @@ def _proyecto(d: dict) -> Proyecto | None:
                     talla_minima=_talla_valida(d.get("talla_minima"), "xs"), ambientes=tuple(str(a) for a in d.get("ambientes", ())),
                     max_agentes=max(1, min(8, int(d.get("max_agentes", 1)))), memoria=bool(d.get("memoria", False)),
                     auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(d.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
-                    alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
+                    alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]),
+                    equipos=_equipos_de(d.get("equipos")))
+
+
+def _equipos_de(v) -> tuple[str, ...]:
+    """Carga tolerante: ids validos, sin repetidos, hasta MAX_EQUIPOS. La existencia la comprueba `ajustes`."""
+    if not isinstance(v, list):
+        return ()
+    out: list[str] = []
+    for x in v:
+        x = str(x).strip()
+        if ID.fullmatch(x) and x not in out:
+            out.append(x)
+    return tuple(out[:MAX_EQUIPOS])
 
 
 def cargar_proyectos(config_dir: Path, ajustes_dir: Path) -> dict[str, Proyecto]:
@@ -253,6 +268,7 @@ def _a_dict(p: Proyecto) -> dict:
     """`repos` es el formato canonico; `repo`/`rama_base`/`validar` (los del principal) se repiten por compatibilidad."""
     return {"id": p.id, "repo": p.repo, "rama_base": p.rama_base, "talla": p.talla, "talla_minima": p.talla_minima,
             "ambientes": list(p.ambientes), "max_agentes": p.max_agentes, "memoria": p.memoria, "auto_merge": p.auto_merge, "auto_validate": p.auto_validate, "validar": list(p.validar),
+            "equipos": list(p.equipos),
             "repos": [{"alias": r.alias, "repo": r.repo, "rama_base": r.rama_base, "rama_prod": r.rama_prod, "validar": list(r.validar),
                        "ramas": [{"rama": b.nombre, "auto_merge": b.auto_merge} for b in r.cadena]} for r in p.repos]}
 
@@ -308,12 +324,16 @@ def validar(pid: str, cuerpo: dict) -> Proyecto:
         raise ValueError("Max agents must be a number from 1 to 8.") from None
     if not 1 <= n <= 8:
         raise ValueError("Max agents must be a number from 1 to 8.")
+    eqs = cuerpo.get("equipos") or []
+    if (not isinstance(eqs, list) or len(eqs) > MAX_EQUIPOS or not all(isinstance(e, str) and ID.fullmatch(e) for e in eqs)
+            or len(set(eqs)) != len(eqs)):
+        raise ValueError(f"Teams must be a list of up to {MAX_EQUIPOS} different team ids.")
     talla = str(cuerpo.get("talla") or "xs").lower()
     minima = str(cuerpo.get("talla_minima") or "xs").lower()
     p0 = rs[0]
     return Proyecto(id=pid, repo=p0.repo, rama_base=p0.rama_base, talla=_mayor(talla, minima), talla_minima=minima,
                     ambientes=tuple(amb), max_agentes=n, memoria=bool(cuerpo.get("memoria", False)), auto_merge=p0.cadena[0].auto_merge, auto_validate=bool(cuerpo.get("auto_validate", False)), validar=p0.validar, rama_prod=p0.rama_prod, ramas=p0.ramas,
-                    alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]))
+                    alias=p0.alias if p0.alias != pid else "", otros=tuple(rs[1:]), equipos=tuple(eqs))
 
 
 def _guardar_todos(ajustes_dir: Path, ps: dict[str, Proyecto]) -> None:

@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import autopilot, catalogo as CT, consulta, declaracion, entrega, proyectos, repos, secretos
+from . import autopilot, catalogo as CT, consulta, declaracion, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
 from . import jobs as J
 from . import github
 from .hilos import Hilos
@@ -77,10 +77,115 @@ def estado_conexiones(d: Path, env: dict) -> dict:
 
 
 # ------------------------------------------------------------------ proyectos
-def lista_proyectos(d: Path, semillas: Path) -> dict:
+def _equipo_vista(m: equipos.Modelo, e: equipos.Equipo) -> dict:
+    return {"id": e.id, "name": e.nombre,
+            "members": [{"login": x.login, "name": m.personas[x.login].nombre, "role": x.rol} for x in e.miembros]}
+
+
+def lista_equipos(d: Path, semillas: Path, workdir: Path | None = None) -> dict:
+    """C6: cada equipo trae `budget` (tope editable) y `spend` (gastado 24 h / tope, agotado) y `owned` (proyectos que paga)."""
+    import os
+    from .fuentes.local import hace, leer_costes
+    m, error = equipos.leer(d)
+    ps = proyectos.cargar_proyectos(semillas, d)
+    desde = hace(24)
+    gasto = equipos.estado_presupuestos(m, leer_costes(workdir or Path(os.environ.get("WORKDIR", "/work")), desde), desde)
+    return {"teams": [{**_equipo_vista(m, e), "projects": [p.id for p in ps.values() if e.id in p.equipos],
+                       "owned": [p.id for p in ps.values() if equipos.equipo_dueno(p, m) == e.id],
+                       "budget": e.presupuesto or {}, "spend": gasto.get(e.id)} for e in m.equipos.values()],
+            "people": [{"login": p.login, "name": p.nombre, "teams": equipos.equipos_de(m, p.login)} for p in m.personas.values()],
+            "error": error or None}
+
+
+def _en_uso(d: Path, semillas: Path) -> dict[str, list[str]]:
+    uso: dict[str, list[str]] = {}
+    for p in proyectos.cargar_proyectos(semillas, d).values():
+        for e in p.equipos:
+            uso.setdefault(e, []).append(p.id)
+    return uso
+
+
+def _owner_fuente(d: Path, env: dict, semillas: Path) -> str:
+    """El `owner` de la primera fuente que lo declara (hoy GitHub Projects de Teo). Sin red: solo lee la configuracion."""
+    from . import fuentes as F
+    try:
+        for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
+            o = (getattr(f, "spec", None) or {}).get("owner") or getattr(f, "owner", "")
+            if o:
+                return str(o)
+    except Exception:  # noqa: BLE001 - sin fuentes no hay owner: el ambito sigue funcionando
+        log.debug("no source owner", exc_info=True)
+    return ""
+
+
+def yo_actual(d: Path, env: dict, semillas: Path, m: equipos.Modelo) -> str:
+    return equipos.yo(m, None) or equipos.yo(m, _owner_fuente(d, env, semillas))
+
+
+def _scope(m: equipos.Modelo, scope: str | None) -> str:
+    """`scope` ausente = `all` (Android y la web de Memo no lo mandan). Desconocido: ValueError -> 400."""
+    scope = (scope or "").strip() or equipos.TODOS
+    if not equipos.ambito_valido(scope, m):
+        raise ValueError("Unknown scope.")
+    return scope
+
+
+def modo_equipo(d: Path, env: dict) -> bool:
+    """C5: el login se exige con `AUTH=github` y equipos configurados. Sin equipos.json todo sigue como hoy."""
+    return env.get("AUTH", "").strip().lower() == "github" and not equipos.cargar_equipos(d).vacio
+
+
+def yo_vista(d: Path, env: dict, semillas: Path, sesion: str | None = None) -> dict:
+    """`GET /me` (C3 + C5): quien soy, mis roles y que ambitos ofrece el selector.
+    En modo equipo `login` sale de la sesion (`auth: true` si hay sesion); si no, del ajuste local, como antes."""
+    m = equipos.cargar_equipos(d)
+    equipo = modo_equipo(d, env)
+    login = (sesion or "") if equipo else yo_actual(d, env, semillas, m)
+    p = m.personas.get(login)
+    return {"login": login or None, "name": p.nombre if p else (login or None), "scopes": equipos.ambitos(login, m),
+            "auth_required": equipo, "auth": bool(sesion) if equipo else None,
+            "role": equipos.rol_global(m, login) if login else None,
+            "roles": {e: equipos.rol_en(m, login, e) for e in equipos.equipos_de(m, login)} if login else {}}
+
+
+GITHUB_AUTORIZAR = "https://github.com/login/oauth/authorize"
+GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
+GITHUB_USER_URL = "https://api.github.com/user"
+_OAUTH_GH: dict = {}                   # state del login de GitHub -> vence
+
+
+def github_configurado(env: dict) -> bool:
+    return bool(env.get("GITHUB_OAUTH_CLIENT_ID", "").strip() and env.get("GITHUB_OAUTH_CLIENT_SECRET", "").strip())
+
+
+def login_github(env: dict, code: str, redirect_uri: str) -> str:
+    """Canjea el `code` y devuelve el login (minusculas). El token de GitHub se descarta aqui mismo."""
+    r = httpx.post(GITHUB_TOKEN_URL, headers={"Accept": "application/json"}, timeout=10, data={
+        "client_id": env["GITHUB_OAUTH_CLIENT_ID"], "client_secret": env["GITHUB_OAUTH_CLIENT_SECRET"],
+        "code": code, "redirect_uri": redirect_uri})
+    r.raise_for_status()
+    tok = (r.json() or {}).get("access_token")
+    if not tok:
+        raise ValueError("GitHub did not return a token.")
+    u = httpx.get(GITHUB_USER_URL, headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}, timeout=10)
+    u.raise_for_status()
+    login = str((u.json() or {}).get("login") or "").strip().lower()
+    if not login:
+        raise ValueError("GitHub did not return a login.")
+    return login
+
+
+def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
     ps = proyectos.cargar_proyectos(semillas, d)
     tallas = proyectos.cargar_tallas(semillas)
-    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id))} for p in ps.values()],
+    m, error = equipos.leer(d)
+    sc = _scope(m, scope)
+    login = yo_actual(d, env or {}, semillas, m) if sc == equipos.MIO else ""
+    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id)),
+                          "teams": [{"id": e, "name": m.equipos[e].nombre} for e in p.equipos if e in m.equipos]}  # ids borrados a mano: se ignoran
+                         for p in ps.values() if equipos.en_ambito(sc, login, p, None, m)],
+            "scope": sc, "total": len(ps),
+            "teams_error": error or None,
             "sizes": [{"key": k, "description": t.descripcion, "agents": t.agentes, "assess": t.valorar,
                        "reviewer": t.revisor, "max_usd": t.usd_max} for k, t in tallas.items()]}
 
@@ -133,7 +238,7 @@ def _pedir_sync(d: Path) -> None:
         pass
 
 
-def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> dict:
+def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, scope: str | None = None) -> dict:
     """Lo que el agente esta leyendo de TODAS las fuentes de tareas (Google Tasks, GitHub Projects, Azure DevOps, Memo), los reintentos y los
     ultimos runs. Solo lectura: `sincronizar` le pide a cada fuente que lea su origen ahora; sin eso devuelve lo ultimo que ya tenia."""
     from . import fuentes as F
@@ -147,6 +252,10 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
     except (OSError, ValueError):
         pass
     ps = proyectos.cargar_proyectos(semillas, d)
+    eqm = equipos.cargar_equipos(d)
+    sc = _scope(eqm, scope)                                      # antes de leer fuentes: un ambito malo no gasta lecturas
+    login = yo_actual(d, env, semillas, eqm) if sc == equipos.MIO else ""
+    out["scope"], out["total_tasks"] = sc, 0
     if sincronizar:
         _pedir_sync(d)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
@@ -156,7 +265,14 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
             out["memo"] = {"connected": True, "synced": info["synced"], "error": info["error"]}
         for t in items:
             sol = proyectos.resolver(str(t.get("titulo", "")), ps)
-            out["tasks"].append({"id": t.get("id"), "source": f.id, "title": sol.titulo[:140], "project": sol.proyecto.id if sol.proyecto else None,
+            out["total_tasks"] += 1
+            if not equipos.en_ambito(sc, login, sol.proyecto, t, eqm):
+                continue
+            # C2: dueño guardado en la sincronizacion; los validadores se calculan al vuelo (un cambio de rol aplica enseguida)
+            owner = t.get("owner")
+            validadores = equipos.dueno(t.get("asignados"), sol.proyecto, eqm, None).validadores if t.get("owner_origen") else []
+            out["tasks"].append({"owner": owner, "owner_name": eqm.personas[owner].nombre if owner in eqm.personas else None,
+                                 "owner_source": t.get("owner_origen"), "validators": validadores,"id": t.get("id"), "source": f.id, "title": sol.titulo[:140], "project": sol.proyecto.id if sol.proyecto else None,
                                  "repo": sol.vista.alias if sol.vista else None, "unknown_project": sol.error or None, "size": sol.talla if sol.proyecto else None,
                                  "state": t.get("estado"), "state_label": ESTADOS_TAREA.get(t.get("estado"), str(t.get("estado"))),
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
@@ -164,15 +280,65 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
                                  "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
                                  "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
-                                 "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else ""})
+                                 "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
+                                 # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
+                                 "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
+                                 "state_since": t.get("estado_desde"), "pr": t.get("pr")})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
         runs = []
+    del_ambito = {pid for pid, p in ps.items() if equipos.en_ambito(sc, login, p, None, eqm)}
+    por_id = {t["id"]: t for t in out["tasks"] if t.get("id")}
     for r in runs[:8]:
+        if sc != equipos.TODOS and not eqm.vacio and not del_ambito & set((r.get("recursos") or {}).get("proyectos", [])):
+            continue                                             # solo los runs que tocaron proyectos del ambito
         out["runs"].append({"id": r.get("id"), "start": r.get("inicio"), "state": r.get("estado"), "trigger": r.get("disparador"),
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
-                            "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
+                            "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160], **_responsable_run(r, por_id)})
+    return out
+
+
+def _responsable_run(r: dict, por_id: dict) -> dict:
+    """D1: el responsable de un run es el dueño del ticket que trabajo (campo `tarea` de sus eventos). Sin ticket conocido,
+    o con tickets de dueños distintos, va en null (por ejemplo "Agent working in...")."""
+    tareas = [por_id[e["tarea"]] for e in (r.get("eventos") or []) if isinstance(e, dict) and e.get("tarea") in por_id]
+    duenos = {t.get("owner") for t in tareas}
+    if len(duenos) != 1 or None in duenos:
+        return {"owner": None, "owner_name": None, "owner_source": None}
+    t = tareas[0]
+    return {"owner": t["owner"], "owner_name": t.get("owner_name"), "owner_source": t.get("owner_source")}
+
+
+PERIODOS = (1, 7, 30)
+
+
+def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, days: str | None = None, sincronizar: bool = False) -> dict:
+    """`GET /team` (C4): una columna por persona (vista del lider). Sin `scope` = `all`; `days` en 1/7/30 (por defecto 30).
+    El coste mide uso del agente, no rendimiento."""
+    from datetime import datetime, timedelta, timezone
+    from .fuentes.local import leer_costes
+    try:
+        dias = int(days) if days not in (None, "") else 30
+    except ValueError:
+        raise ValueError("days must be 1, 7 or 30.") from None
+    if dias not in PERIODOS:
+        raise ValueError("days must be 1, 7 or 30.")
+    eqm = equipos.cargar_equipos(d)
+    sc = _scope(eqm, scope)
+    act = actividad(d, env, semillas, sincronizar, sc)
+    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
+    desde = (ahora - timedelta(days=dias)).isoformat(timespec="seconds")
+    costes = leer_costes(Path(env.get("WORKDIR", "/work")), desde)
+    yo_login = yo_actual(d, env, semillas, eqm)
+    out = equipos.vista_lider(act["tasks"], costes, eqm, proyectos.cargar_proyectos(semillas, d),
+                              sc, desde, ahora.isoformat(timespec="seconds"), yo_login, dias)
+    # C6 (R8): coste por equipo dueno. En `all`/`mine`, los equipos donde soy lead (o todos si no lo soy de ninguno), sin duplicar.
+    mios = [e for e in eqm.equipos if yo_login in equipos.leads(eqm, e)]
+    ids = [sc] if sc in eqm.equipos else (mios or list(eqm.equipos))
+    out["by_team"] = equipos.totales_por_equipo(costes, ids, desde)
+    out["errors"] = [s["error"] for s in act["sources"] if s.get("error")]
+    out["read_at"] = act["read_at"]
     return out
 
 
@@ -948,10 +1114,25 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return self._json(403, {"detail": "Host not allowed."})
             ruta = self.path.split("?")[0]
             if metodo != "GET":
-                if solo_lectura(env) and ruta != "/query":                   # una consulta SELECT no escribe nada
+                if solo_lectura(env) and ruta not in ("/query", "/auth/logout"):   # una consulta SELECT no escribe nada
                     return self._json(403, {"detail": "The workspace is in read-only mode."})
                 if self.headers.get(CABECERA[0]) != CABECERA[1]:
                     return self._json(403, {"detail": "Missing confirmation header."})
+            self.quien = None
+            if modo_equipo(d, env) and not (ruta == "/health" or ruta.startswith("/auth/") or (metodo == "GET" and ruta == "/me")):
+                rol_fijo = "dev" if self._token_servicio() else None       # el agente: rol `dev` en todo, nunca `lead`
+                self.quien = None if rol_fijo else sesiones.leer(d, sesiones.de_cookie(self.headers.get("Cookie")))
+                if not rol_fijo and not self.quien:
+                    return self._json(401, {"detail": "Sign in with GitHub first.", "login": "/api/settings/auth/login"})
+                m = equipos.cargar_equipos(d)
+                eqs = {pid: list(p.equipos) for pid, p in proyectos.cargar_proyectos(semillas, d).items()}
+                if not permisos.permitido(m, self.quien, metodo, ruta, eqs, rol_fijo):
+                    rol, acc = permisos.rol_para(m, self.quien or "", metodo, ruta, eqs)
+                    minimo = equipos.MATRIZ.get(acc or "", "")
+                    return self._json(403, {"detail": f"Your role ({rol_fijo or rol or 'none'}) cannot do this; it needs {minimo or 'a rule'}.",
+                                            "role": rol_fijo or rol, "required": minimo or None})
+                if metodo != "GET":
+                    log.info("%s %s by %s", metodo, ruta, self.quien or "agent")
             try:
                 codigo, cuerpo = self._despachar(metodo, ruta)
             except Falta as e:
@@ -1007,7 +1188,23 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/google/callback" and metodo == "GET":
                 return self._google_callback()
             if ruta == "/projects/activity" and metodo == "GET":
-                return 200, actividad(d, env, semillas, parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
+                sync, scope = self._qs("sync", "scope")
+                return 200, actividad(d, env, semillas, sync == "1", scope)
+            if ruta == "/me" and metodo == "GET":
+                return 200, yo_vista(d, env, semillas, sesiones.leer(d, sesiones.de_cookie(self.headers.get("Cookie"))))
+            if ruta == "/auth/login" and metodo == "GET":
+                return self._auth_login()
+            if ruta == "/auth/callback" and metodo == "GET":
+                return self._auth_callback()
+            if ruta == "/auth/logout" and metodo == "POST":
+                sesiones.borrar(d, sesiones.de_cookie(self.headers.get("Cookie")))
+                return self._json_cookie(200, {"ok": True}, self._cookie("", 0))
+            if ruta == "/auth/check" and metodo == "GET":              # para `auth_request` de nginx (/files/*)
+                ok = not modo_equipo(d, env) or bool(sesiones.leer(d, sesiones.de_cookie(self.headers.get("Cookie"))))
+                return (200, {"ok": True}) if ok else (401, {"detail": "Sign in with GitHub first."})
+            if ruta == "/team" and metodo == "GET":
+                scope, days, sync = self._qs("scope", "days", "sync")
+                return 200, equipo_vista(d, env, semillas, scope, days, sync == "1")
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):
@@ -1017,7 +1214,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 except httpx.HTTPError:
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
-                return 200, lista_proyectos(d, semillas)
+                return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/requests(?:/([A-Za-z0-9_-]{1,64})(/reply|/merge)?)?", ruta)
             if m:
                 if metodo == "GET" and not m.group(2):
@@ -1041,15 +1238,41 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/events", ruta)
             if m and metodo == "GET":
                 return 200, eventos_proyecto(d, env, semillas, m.group(1))
+            mb = re.fullmatch(r"/teams/([a-z][a-z0-9_-]{0,40})/budget", ruta)
+            if mb and metodo == "PUT":                                   # C6: tope por equipo (se suma al global)
+                m_eq, err = equipos.leer(d)
+                if err or mb.group(1) not in m_eq.equipos:
+                    raise ValueError(err or f"Unknown team: {mb.group(1)}.")
+                cuerpo = equipos.a_dict(m_eq)
+                for e in cuerpo["equipos"]:
+                    if e["id"] == mb.group(1):
+                        e["presupuesto"] = self._cuerpo()
+                equipos.guardar(d, cuerpo, _en_uso(d, semillas))
+                log.info("team budget saved: %s", mb.group(1))
+                return 200, lista_equipos(d, semillas)
+            if ruta == "/teams" and metodo == "GET":
+                return 200, lista_equipos(d, semillas)
+            if ruta == "/teams" and metodo == "PUT":                    # el archivo entero; la cabecera la exige `_atender`
+                equipos.guardar(d, self._cuerpo(), _en_uso(d, semillas))
+                log.info("teams saved")
+                return 200, lista_equipos(d, semillas)
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/threads(?:/([A-Za-z0-9_-]{1,64}))?", ruta)
             if m and metodo == "GET":
                 hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
                 if m.group(2):
                     return 200, {"id": m.group(2), "messages": hilos.leer(m.group(1), m.group(2), 200)}
-                return 200, {"threads": hilos.listar(m.group(1))}
+                hs = hilos.listar(m.group(1))
+                if self._qs("mine")[0] == "1":                         # C3: "Only my threads"; el universal siempre se ve
+                    login = yo_actual(d, env, semillas, equipos.cargar_equipos(d))
+                    hs = [h for h in hs if h["universal"] or (login and h.get("owner") == login)]
+                return 200, {"threads": hs}
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
             if m and metodo == "PUT":
                 c = self._cuerpo()
+                pedidos = c.get("equipos") if isinstance(c.get("equipos"), list) else []
+                faltan = [e for e in pedidos if e not in equipos.cargar_equipos(d).equipos]
+                if faltan:
+                    raise ValueError(f"Unknown team: {', '.join(map(str, faltan))}.")
                 proyectos.guardar(semillas, d, m.group(1), c)
                 tk = c.get("token")
                 if isinstance(tk, str) and tk.strip():
@@ -1252,8 +1475,62 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             self.wfile.write(datos)
             return None, None
 
-        def _redirigir(self, destino: str):
+        def _token_servicio(self) -> bool:
+            esperado = env.get("AJUSTES_TOKEN", "").strip()
+            dado = self.headers.get("Authorization", "")
+            return bool(esperado) and secrets.compare_digest(dado.encode(), f"Bearer {esperado}".encode())
+
+        def _base(self) -> str:
+            """`AUTH_URL_BASE` (https://… fijo, recomendado en equipo) o el Host de la peticion."""
+            return env.get("AUTH_URL_BASE", "").strip().rstrip("/") or f"http://{self.headers.get('Host', 'localhost:8080')}"
+
+        def _cookie(self, valor: str, edad: int) -> str:
+            seguro = "; Secure" if self._base().startswith("https://") else ""
+            return f"{sesiones.COOKIE}={valor}; HttpOnly{seguro}; SameSite=Lax; Path=/; Max-Age={edad}"
+
+        def _json_cookie(self, codigo: int, cuerpo, cookie: str):
+            datos = json.dumps(cuerpo).encode()
+            self.send_response(codigo)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(datos)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(datos)
+            return None, None
+
+        def _auth_login(self):
+            if not github_configurado(env):
+                return 400, {"detail": "Set GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET first."}
+            estado = secrets.token_urlsafe(24)
+            _OAUTH_GH[estado] = time.time() + 600
+            for k in [k for k, v in _OAUTH_GH.items() if v < time.time()]:
+                _OAUTH_GH.pop(k, None)
+            from urllib.parse import urlencode
+            q = urlencode({"client_id": env["GITHUB_OAUTH_CLIENT_ID"].strip(), "scope": "read:user", "state": estado,
+                           "redirect_uri": f"{self._base()}/api/settings/auth/callback", "allow_signup": "false"})
+            return self._redirigir(f"{GITHUB_AUTORIZAR}?{q}")
+
+        def _auth_callback(self):
+            code, estado = self._qs("code", "state")
+            if not code or not github_configurado(env) or _OAUTH_GH.pop(estado, 0) < time.time():
+                return self._redirigir("/#/?login=error")
+            try:
+                login = login_github(env, code, f"{self._base()}/api/settings/auth/callback")
+            except (ValueError, KeyError, httpx.HTTPError) as e:
+                log.warning("github login failed: %s", type(e).__name__)
+                return self._redirigir("/#/?login=error")
+            if login not in equipos.cargar_equipos(d).personas:
+                log.info("github login rejected: %s is not a member", login)
+                return 403, {"detail": "Not a member."}
+            sid = sesiones.crear(d, login)
+            log.info("signed in: %s", login)
+            return self._redirigir("/", self._cookie(sid, sesiones.DURACION))
+
+        def _redirigir(self, destino: str, cookie: str | None = None):
             self.send_response(302)
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
             self.send_header("Location", destino)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")

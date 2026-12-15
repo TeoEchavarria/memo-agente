@@ -1,10 +1,14 @@
 # El agente corre solo (`make up`). `make ui` agrega el workspace web: servicio `ajustes` (guarda lo que editas) + nginx.
+# Variante servidor del equipo (C7, docs/fuentes.md "Migrar a equipo"): el mismo archivo, con AGENTE_MODO=sombra|equipo en el
+# .env del servidor y el GITHUB_TOKEN de la cuenta bot (nunca tokens personales). Los PR dicen "Pedido por: @owner".
 services:
   agente:
     build: .
     image: memo-agente:local
     container_name: memo-agente
     env_file: .env
+    environment:
+      AGENTE_MODO: ${AGENTE_MODO:-equipo}   # C7: equipo (como siempre) | sombra (servidor nuevo, no trabaja) | personal (salta proyectos con equipos)
     restart: unless-stopped
     volumes:
       - sesion:/home/node/.claude-cfg   # inicio de sesion de Claude (se hace una sola vez)

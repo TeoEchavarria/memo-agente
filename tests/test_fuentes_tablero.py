@@ -525,3 +525,50 @@ def test_el_gasto_se_acumula_por_tarea_y_se_ve_en_la_fila(gh):
     f.anotar_gasto(tid, 0.25)
     f.anotar_gasto(tid, 0)
     assert f.tareas()["items"][0]["gasto"] == 0.65
+
+
+# ------------------------------------------------------------------ dueño (C2)
+def _con_equipo(f):
+    aj = f.cfg.ajustes_dir
+    (aj / "equipos.json").write_text(json.dumps({"personas": [{"login": "ana-dev", "nombre": "Ana"}, {"login": "luis", "nombre": "Luis"}],
+                                                 "equipos": [{"id": "movil", "nombre": "Móvil", "miembros": [{"login": "ana-dev", "rol": "lead"}, {"login": "luis", "rol": "dev"}]}]}))
+    (aj / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "fime", "repos": [{"repo": "u/fime"}], "equipos": ["movil"]}]}))
+
+
+def test_github_owner_con_0_1_y_2_asignados_y_reasignacion(gh):
+    p, f = gh
+    _con_equipo(f)
+    a, b, c = p.item("Sin asignar"), p.item("Uno"), p.item("Dos")
+    p.items[b]["content"]["assignees"] = {"nodes": [{"login": "Luis"}]}
+    p.items[c]["content"]["assignees"] = {"nodes": [{"login": "ana-dev"}, {"login": "luis"}]}
+    f.sincronizar()
+    t = f.almacen.tareas()
+    assert (t[f._tid(a)]["owner"], t[f._tid(a)]["owner_origen"], t[f._tid(a)]["asignados"]) == (None, "lead", [])
+    assert (t[f._tid(b)]["owner"], t[f._tid(b)]["owner_origen"]) == ("luis", "assignee")
+    assert (t[f._tid(c)]["owner"], t[f._tid(c)]["asignados"]) == ("ana-dev", ["ana-dev", "luis"])
+    assert {x["id"]: x["owner"] for x in f.pendientes()}[f._tid(b)] == "luis"
+    p.items[b]["content"]["assignees"] = {"nodes": [{"login": "ana-dev"}]}         # la reasignan en GitHub
+    f.sincronizar()
+    assert f.almacen.get(f._tid(b))["owner"] == "ana-dev"
+    assert next(x for x in f.tareas()["items"] if x["id"] == f._tid(b))["owner"] == "ana-dev"
+
+
+def test_github_pregunta_menciona_al_dueno_y_hecha_no(gh):
+    p, f = gh
+    _con_equipo(f)
+    a, b = p.item("Pregunta"), p.item("Sin dueño")
+    p.items[a]["content"]["assignees"] = {"nodes": [{"login": "luis"}]}
+    ts = {x["titulo"]: x["id"] for x in f.pendientes()}
+    f.resultado(ts["[fime] Pregunta"], {"estado": "espera_usuario", "mensaje": "¿Cual?"})
+    f.resultado(ts["[fime] Sin dueño"], {"estado": "necesita_ok", "mensaje": "x", "accion": {"tipo": "t", "resumen": "r", "detalle": {}}})
+    assert p.items[a]["content"]["comments"]["nodes"][-1]["body"].split("\n")[1].startswith("@luis **[espera_usuario]**")
+    assert "\n@ana-dev **[necesita_ok]**" in p.items[b]["content"]["comments"]["nodes"][-1]["body"]
+
+
+def test_tareas_guardadas_sin_owner_siguen_funcionando(gh):
+    p, f = gh
+    a = p.item("Vieja")
+    f.almacen.poner(f._tid(a), key=a, titulo="[fime] Vieja", notas="", estado="nueva", resumen="", accion=None, estado_tablero="ready")
+    f.resultado(f._tid(a), {"estado": "espera_usuario", "mensaje": "¿Algo?"})       # sin owner guardado: sin mención, sin error
+    assert p.items[a]["content"]["comments"]["nodes"][-1]["body"].split("\n")[1].startswith("**[espera_usuario]**")
+    assert f.tareas()["items"][0]["owner"] is None

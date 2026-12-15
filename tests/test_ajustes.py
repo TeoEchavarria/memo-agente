@@ -245,6 +245,28 @@ def test_proyectos_crud_y_token_oculto(srv):
     assert "web" not in json.loads((d / "conexiones.json").read_text()).get("proyectos", {})
 
 
+def test_equipos_en_proyectos_y_archivo_invalido(srv):
+    from test_equipos import EJEMPLO
+    c, d = srv()
+    r = c.get("/projects").json()
+    assert r["teams_error"] is None and c.get("/teams").json()["teams"] == []           # sin equipos.json: como hoy
+    assert c.put("/projects/fime", json={"repo": "a/fime", "equipos": ["movil"]}, headers=H).status_code == 400
+    assert c.put("/teams", json=EJEMPLO).status_code == 403                             # escribir exige la cabecera
+    assert c.put("/teams", json=EJEMPLO, headers=H).status_code == 200
+    c.put("/projects/fime", json={"repo": "a/fime", "equipos": ["plataforma", "movil"]}, headers=H)
+    c.put("/projects/memo", json={"repo": "a/memo"}, headers=H)
+    ps = {p["id"]: p for p in c.get("/projects").json()["projects"]}
+    assert [t["id"] for t in ps["fime"]["teams"]] == ["plataforma", "movil"] and ps["memo"]["teams"] == []
+    t = c.get("/teams").json()
+    assert {p["login"]: p["teams"] for p in t["people"]}["ana-dev"] == ["plataforma", "movil"]
+    r = c.put("/teams", json={**EJEMPLO, "equipos": EJEMPLO["equipos"][:1]}, headers=H)   # movil aún lo usa fime
+    assert r.status_code == 400 and "fime" in r.json()["detail"]
+    (d / "equipos.json").write_text("{roto")
+    r = c.get("/projects").json()
+    assert "equipos.json" in r["teams_error"] and {p["id"] for p in r["projects"]} == {"fime", "memo"}
+    assert all(p["teams"] == [] for p in r["projects"])
+
+
 def test_hilos_de_un_proyecto_se_listan_y_se_leen(srv):
     from agente.hilos import Hilos
     c, d = srv()
@@ -300,7 +322,8 @@ def test_actividad_junta_tareas_de_memo_reintentos_y_runs(srv):
     assert t["B2"]["project"] is None and "nada" in t["B2"]["unknown_project"] and t["C3"]["project"] is None
     assert a["last_trigger"] == "2026-12-11T08:00:00" and a["max_failures"] == 2
     assert a["runs"] == [{"id": "r1", "start": "2026-12-11T15:00:00+00:00", "state": "Failed", "trigger": "manual", "usd": 0.07,
-                          "projects": ["fime"], "last_event": "git push failed"}]
+                          "projects": ["fime"], "last_event": "git push failed",
+                          "owner": None, "owner_name": None, "owner_source": None}]
     assert c.get("/projects/activity?sync=1").json()["memo"]["synced"] is True and "sincronizar=true" in pedidas[-1]
     memo.shutdown()
 

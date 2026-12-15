@@ -81,13 +81,65 @@ def limite_plan(workdir: Path) -> dict | None:
         pass
     return None
 
+COSTES = "costes.jsonl"
+DIAS_COSTES = 90
+
+
+def hace(horas: float) -> str:
+    return (_utc() - timedelta(hours=horas)).isoformat(timespec="seconds")
+
+
+def anotar_coste(workdir: Path, tarea_id: str, owner: str | None, proyecto: str | None, usd: float, fecha: str | None = None,
+                 equipo: str | None = None) -> None:
+    """C4: una linea por tarea trabajada en `/work/costes.jsonl`; se recorta a 90 dias en cada escritura.
+    C6: `equipo` = equipo dueno fijado al EMPEZAR la tarea (R4–R6); no cambia aunque luego se reordene el proyecto."""
+    ruta = Path(workdir) / COSTES
+    fila = {"tarea_id": str(tarea_id), "owner": owner or None, "proyecto": proyecto or None, "usd": round(float(usd or 0), 4),
+            "fecha": fecha or ahora(), "equipo": equipo or None}
+    corte = (_utc() - timedelta(days=DIAS_COSTES)).isoformat(timespec="seconds")
+    with _cerrojo:
+        filas = [f for f in leer_costes(workdir) if f.get("fecha", "") >= corte] + [fila]
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ruta.with_name(ruta.name + f".{os.getpid()}.tmp")
+        tmp.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in filas), encoding="utf-8")
+        os.replace(tmp, ruta)
+
+
+def leer_costes(workdir: Path, desde: str | None = None) -> list[dict]:
+    """Filas del historial con `fecha >= desde` (ISO). Lineas dañadas se ignoran."""
+    try:
+        lineas = (Path(workdir) / COSTES).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for ln in lineas:
+        try:
+            f = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(f, dict) and (not desde or str(f.get("fecha", "")) >= desde):
+            out.append(f)
+    return out
+
 
 class Local:
     """Presupuesto y horarios del agente cuando las tareas no vienen de Memo."""
 
     def __init__(self, workdir: Path, ajustes_dir: Path):
+        self.workdir, self.ajustes_dir = Path(workdir), Path(ajustes_dir)
         self.ruta_corridas = Path(workdir) / "corridas.json"
         self.ruta_config = Path(ajustes_dir) / "agente-config.json"
+
+    def consumo_equipo(self, equipo_id: str, horas: float = 24) -> float:
+        """C6: USD imputados a un equipo en las ultimas `horas` (de `costes.jsonl`)."""
+        from ..equipos import gasto_equipo
+        return gasto_equipo(leer_costes(self.workdir, hace(horas)), equipo_id)
+
+    def equipos(self) -> dict[str, dict]:
+        """C6: {id: {usd_hoy, tope, restante, permitido, motivo}}. Se suma al global, no lo sustituye."""
+        from ..equipos import cargar_equipos, estado_presupuestos
+        desde = hace(24)
+        return estado_presupuestos(cargar_equipos(self.ajustes_dir), leer_costes(self.workdir, desde), desde)
 
     def config(self) -> dict:
         cfg = {**DEFECTO, **{k: v for k, v in leer_json(self.ruta_config, {}).items() if k in DEFECTO}}
@@ -104,7 +156,8 @@ class Local:
             motivo = "tope de tokens por dia alcanzado"
         return {"config": cfg, "ultima_hora": uso["ultima_hora"], "ultimas_24h": uso["ultimas_24h"], "permitido": not motivo, "motivo": motivo,
                 "reanuda": (plan["hasta"] + "+00:00" if plan else self._reanuda_en(cfg, motivo)) if motivo and cfg["activo"] else None,
-                "plan": {"hasta": plan["hasta"] + "+00:00", "mensaje": plan.get("mensaje", "")} if plan else None}
+                "plan": {"hasta": plan["hasta"] + "+00:00", "mensaje": plan.get("mensaje", "")} if plan else None,
+                "equipos": self.equipos()}
 
     def _reanuda_en(self, cfg: dict, motivo: str) -> str | None:
         """Cuando el tope vuelve a dar paso SIN tocar nada: el momento en que las corridas mas viejas salen de la ventana (1 h o 24 h) y lo gastado baja del tope."""
