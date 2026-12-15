@@ -213,7 +213,10 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "repo": sol.vista.alias if sol.vista else None, "unknown_project": sol.error or None, "size": sol.talla if sol.proyecto else None,
                                  "state": t.get("estado"), "state_label": ESTADOS_TAREA.get(t.get("estado"), str(t.get("estado"))),
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
-                                 "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300]})
+                                 "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
+                                 # C4: estado del tablero (nombre configurado), desde cuándo, PR entregado y enlace al ticket
+                                 "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
+                                 "state_since": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url")})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
@@ -225,6 +228,32 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
         out["runs"].append({"id": r.get("id"), "start": r.get("inicio"), "state": r.get("estado"), "trigger": r.get("disparador"),
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
                             "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
+    return out
+
+
+PERIODOS = (1, 7, 30)
+
+
+def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, days: str | None = None, sincronizar: bool = False) -> dict:
+    """`GET /team` (C4): una columna por persona (vista del lider). Sin `scope` = `all`; `days` en 1/7/30 (por defecto 30).
+    El coste mide uso del agente, no rendimiento."""
+    from datetime import datetime, timedelta, timezone
+    from .fuentes.local import leer_costes
+    try:
+        dias = int(days) if days not in (None, "") else 30
+    except ValueError:
+        raise ValueError("days must be 1, 7 or 30.") from None
+    if dias not in PERIODOS:
+        raise ValueError("days must be 1, 7 or 30.")
+    eqm = equipos.cargar_equipos(d)
+    sc = _scope(eqm, scope)
+    act = actividad(d, env, semillas, sincronizar, sc)
+    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
+    desde = (ahora - timedelta(days=dias)).isoformat(timespec="seconds")
+    out = equipos.vista_lider(act["tasks"], leer_costes(Path(env.get("WORKDIR", "/work")), desde), eqm, proyectos.cargar_proyectos(semillas, d),
+                              sc, desde, ahora.isoformat(timespec="seconds"), yo_actual(d, env, semillas, eqm), dias)
+    out["errors"] = [s["error"] for s in act["sources"] if s.get("error")]
+    out["read_at"] = act["read_at"]
     return out
 
 
@@ -598,6 +627,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, actividad(d, env, semillas, sync == "1", scope)
             if ruta == "/me" and metodo == "GET":
                 return 200, yo_vista(d, env, semillas)
+            if ruta == "/team" and metodo == "GET":
+                scope, days, sync = self._qs("scope", "days", "sync")
+                return 200, equipo_vista(d, env, semillas, scope, days, sync == "1")
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):

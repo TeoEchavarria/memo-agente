@@ -151,9 +151,9 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     def restante() -> float:
         return max(0.05, usd_max - out["usd"])
 
-    def responder(estado: str, mensaje: str, avance: bool) -> dict:
-        try:
-            api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id})
+    def responder(estado: str, mensaje: str, avance: bool, pr: str | None = None) -> dict:
+        try:                                                     # C4: `pr` lo guarda el tablero para la vista del lider
+            api.resultado(t["id"], {"estado": estado, "mensaje": mensaje[:5500], "avance": avance, "corrida_id": corrida_id, **({"pr": pr} if pr else {})})
         except Exception as e:  # noqa: BLE001
             out["error"] = f"no pude reportar el resultado: {e}"
         return out
@@ -306,7 +306,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     eventos.emitir("resultado", f"hecha: {mensaje_agente[:200]}", **ev)
     for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
         m.unlink(missing_ok=True)
-    return responder("hecha", final, True)
+    return responder("hecha", final, True, pr=prs[0]["pr"] if prs else None)
 
 
 def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla, talla_k, tallas, con_hilo, gasto, restante, responder, fallo,

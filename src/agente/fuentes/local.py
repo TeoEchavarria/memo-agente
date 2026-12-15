@@ -40,6 +40,41 @@ def ahora() -> str:
     return _utc().isoformat(timespec="seconds")
 
 
+COSTES = "costes.jsonl"
+DIAS_COSTES = 90
+
+
+def anotar_coste(workdir: Path, tarea_id: str, owner: str | None, proyecto: str | None, usd: float, fecha: str | None = None) -> None:
+    """C4: una linea por tarea trabajada en `/work/costes.jsonl`; se recorta a 90 dias en cada escritura."""
+    ruta = Path(workdir) / COSTES
+    fila = {"tarea_id": str(tarea_id), "owner": owner or None, "proyecto": proyecto or None, "usd": round(float(usd or 0), 4),
+            "fecha": fecha or ahora()}
+    corte = (_utc() - timedelta(days=DIAS_COSTES)).isoformat(timespec="seconds")
+    with _cerrojo:
+        filas = [f for f in leer_costes(workdir) if f.get("fecha", "") >= corte] + [fila]
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ruta.with_name(ruta.name + f".{os.getpid()}.tmp")
+        tmp.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in filas), encoding="utf-8")
+        os.replace(tmp, ruta)
+
+
+def leer_costes(workdir: Path, desde: str | None = None) -> list[dict]:
+    """Filas del historial con `fecha >= desde` (ISO). Lineas dañadas se ignoran."""
+    try:
+        lineas = (Path(workdir) / COSTES).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for ln in lineas:
+        try:
+            f = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(f, dict) and (not desde or str(f.get("fecha", "")) >= desde):
+            out.append(f)
+    return out
+
+
 class Local:
     """Presupuesto y horarios del agente cuando las tareas no vienen de Memo."""
 

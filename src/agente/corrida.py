@@ -85,6 +85,7 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 break
             r = _trabajar(cfg, api, pol, sistema, t, cid, min(usd_corrida - usd, usd_corrida))
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
+            _anotar_coste(cfg, t, r)
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -112,6 +113,15 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4)}
 
 
+def _anotar_coste(cfg: Config, t: dict, r: dict) -> None:
+    """C4: historial de coste por tarea (`costes.jsonl`). Mide uso del agente, no rendimiento; nunca tumba la corrida."""
+    from .fuentes.local import anotar_coste
+    try:
+        anotar_coste(cfg.workdir, t["id"], t.get("owner"), r.get("proyecto"), float(r.get("usd") or 0))
+    except (OSError, ValueError, TypeError) as e:
+        log.warning("no pude anotar el coste de %s: %s", t.get("id"), e)
+
+
 def _tope_ok(api: MemoAPI) -> bool:
     """El servidor manda en el tope: se vuelve a preguntar entre tarea y tarea."""
     try:
@@ -129,6 +139,7 @@ def _trabajar(cfg: Config, api: MemoAPI, pol: Politica, sistema: str, t: dict, c
     if sol.proyecto is None and sol.error.startswith("proyecto desconocido") and _autoregistrar(cfg, t["titulo"], ps):
         sol = proyectos.resolver(t["titulo"], ps)            # `[fime]` no estaba registrado: se encontro en GitHub
     talla = proyectos.cargar_tallas(cfg.config_dir)[sol.talla]
+    out["proyecto"] = sol.proyecto.id if sol.proyecto else None      # C4: para el historial de costes
     explicita = sol.origen_talla != "defecto"        # sin proyecto ni talla se conserva el flujo de siempre
     ev = {"tarea": t["titulo"][:80]}
     if sol.proyecto:
