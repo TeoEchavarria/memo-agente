@@ -44,11 +44,17 @@ COSTES = "costes.jsonl"
 DIAS_COSTES = 90
 
 
-def anotar_coste(workdir: Path, tarea_id: str, owner: str | None, proyecto: str | None, usd: float, fecha: str | None = None) -> None:
-    """C4: una linea por tarea trabajada en `/work/costes.jsonl`; se recorta a 90 dias en cada escritura."""
+def hace(horas: float) -> str:
+    return (_utc() - timedelta(hours=horas)).isoformat(timespec="seconds")
+
+
+def anotar_coste(workdir: Path, tarea_id: str, owner: str | None, proyecto: str | None, usd: float, fecha: str | None = None,
+                 equipo: str | None = None) -> None:
+    """C4: una linea por tarea trabajada en `/work/costes.jsonl`; se recorta a 90 dias en cada escritura.
+    C6: `equipo` = equipo dueno fijado al EMPEZAR la tarea (R4–R6); no cambia aunque luego se reordene el proyecto."""
     ruta = Path(workdir) / COSTES
     fila = {"tarea_id": str(tarea_id), "owner": owner or None, "proyecto": proyecto or None, "usd": round(float(usd or 0), 4),
-            "fecha": fecha or ahora()}
+            "fecha": fecha or ahora(), "equipo": equipo or None}
     corte = (_utc() - timedelta(days=DIAS_COSTES)).isoformat(timespec="seconds")
     with _cerrojo:
         filas = [f for f in leer_costes(workdir) if f.get("fecha", "") >= corte] + [fila]
@@ -79,8 +85,20 @@ class Local:
     """Presupuesto y horarios del agente cuando las tareas no vienen de Memo."""
 
     def __init__(self, workdir: Path, ajustes_dir: Path):
+        self.workdir, self.ajustes_dir = Path(workdir), Path(ajustes_dir)
         self.ruta_corridas = Path(workdir) / "corridas.json"
         self.ruta_config = Path(ajustes_dir) / "agente-config.json"
+
+    def consumo_equipo(self, equipo_id: str, horas: float = 24) -> float:
+        """C6: USD imputados a un equipo en las ultimas `horas` (de `costes.jsonl`)."""
+        from ..equipos import gasto_equipo
+        return gasto_equipo(leer_costes(self.workdir, hace(horas)), equipo_id)
+
+    def equipos(self) -> dict[str, dict]:
+        """C6: {id: {usd_hoy, tope, restante, permitido, motivo}}. Se suma al global, no lo sustituye."""
+        from ..equipos import cargar_equipos, estado_presupuestos
+        desde = hace(24)
+        return estado_presupuestos(cargar_equipos(self.ajustes_dir), leer_costes(self.workdir, desde), desde)
 
     def config(self) -> dict:
         cfg = {**DEFECTO, **{k: v for k, v in leer_json(self.ruta_config, {}).items() if k in DEFECTO}}
@@ -92,7 +110,8 @@ class Local:
             motivo = "tope de tokens por hora alcanzado"
         elif cfg["tokens_dia"] and uso["ultimas_24h"]["tokens"] >= cfg["tokens_dia"]:
             motivo = "tope de tokens por dia alcanzado"
-        return {"config": cfg, "ultima_hora": uso["ultima_hora"], "ultimas_24h": uso["ultimas_24h"], "permitido": not motivo, "motivo": motivo}
+        return {"config": cfg, "ultima_hora": uso["ultima_hora"], "ultimas_24h": uso["ultimas_24h"], "permitido": not motivo, "motivo": motivo,
+                "equipos": self.equipos()}
 
     def _consumo(self) -> dict:
         corridas = leer_json(self.ruta_corridas, [])

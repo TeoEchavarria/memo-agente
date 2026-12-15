@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 
-from . import eventos, flujo, github, memoria, proyectos, repos, secretos
+from . import equipos, eventos, flujo, github, memoria, proyectos, repos, secretos
 from .estado import escribir as escribir_conexiones
 from .api import MemoAPI, TopeAgotado
 from .config import Config, Politica
@@ -71,6 +71,8 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     tokens = cache = 0
     usd = 0.0
     hechas, errores, estado = [], [], "ok"
+    gasto_eq: dict[str, float] = {}
+    pausados: set[str] = set()
     try:
         tareas = api.pendientes()
         if tareas and getattr(api, "tiene_memoria", True):
@@ -83,9 +85,20 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             if usd >= usd_corrida:
                 estado = "recortada"
                 break
-            r = _trabajar(cfg, api, pol, sistema, t, cid, min(usd_corrida - usd, usd_corrida))
+            eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
+            est = _estado_equipo(cfg, eq, gasto_eq.get(eq, 0.0))
+            if not est["permitido"]:                     # R7: se salta (queda para la siguiente corrida); los demas equipos siguen
+                estado = "recortada"
+                pausados.add(est["motivo"])
+                log.info("tarea %s pendiente: %s", t.get("id"), est["motivo"])
+                continue
+            tope = min(usd_corrida - usd, usd_corrida)
+            if est["restante"] is not None:
+                tope = min(tope, est["restante"])
+            r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
-            _anotar_coste(cfg, t, r)
+            gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
+            _anotar_coste(cfg, t, r, eq)
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -104,20 +117,48 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
         errores.append(str(e)[:200])
     finally:
         _guardar_fallos(cfg, fallos)
-        resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "")
+        resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "") \
+            + (f"; en pausa: {', '.join(sorted(pausados))}" if pausados else "")
         try:
             api.cerrar_corrida(cid, estado=estado, tokens=tokens,
                                tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
         except Exception as e:  # noqa: BLE001
             log.error("no pude cerrar la corrida %s: %s", cid, e)
-    return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4)}
+    return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
+            "pausados": sorted(pausados)}
 
 
-def _anotar_coste(cfg: Config, t: dict, r: dict) -> None:
+def _equipo_de(cfg: Config, t: dict) -> str:
+    """C6 (R3–R6): equipo dueno de la tarea; `personal` si no hay equipos o no se puede resolver."""
+    try:
+        m = equipos.cargar_equipos(cfg.ajustes_dir)
+        if m.vacio:
+            return equipos.PERSONAL
+        sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+        return equipos.equipo_dueno(sol.proyecto, m, t.get("etiquetas") or ())
+    except Exception as e:  # noqa: BLE001 - imputar nunca tumba la corrida
+        log.warning("no pude resolver el equipo de %s: %s", t.get("id"), e)
+        return equipos.PERSONAL
+
+
+def _estado_equipo(cfg: Config, eq: str, gastado_corrida: float) -> dict:
+    """C6: tope del equipo (se suma al global). `personal` o sin presupuesto: siempre permitido."""
+    from .fuentes.local import hace, leer_costes
+    if eq == equipos.PERSONAL:
+        return {"permitido": True, "restante": None, "motivo": ""}
+    try:
+        desde = hace(24)
+        return equipos.estado_equipo(eq, equipos.cargar_equipos(cfg.ajustes_dir), leer_costes(cfg.workdir, desde), desde, gastado_corrida)
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude consultar el tope de %s: %s", eq, e)
+        return {"permitido": True, "restante": None, "motivo": ""}
+
+
+def _anotar_coste(cfg: Config, t: dict, r: dict, equipo: str | None = None) -> None:
     """C4: historial de coste por tarea (`costes.jsonl`). Mide uso del agente, no rendimiento; nunca tumba la corrida."""
     from .fuentes.local import anotar_coste
     try:
-        anotar_coste(cfg.workdir, t["id"], t.get("owner"), r.get("proyecto"), float(r.get("usd") or 0))
+        anotar_coste(cfg.workdir, t["id"], t.get("owner"), r.get("proyecto"), float(r.get("usd") or 0), equipo=equipo)
     except (OSError, ValueError, TypeError) as e:
         log.warning("no pude anotar el coste de %s: %s", t.get("id"), e)
 

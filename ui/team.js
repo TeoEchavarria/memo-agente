@@ -19,6 +19,7 @@ async function pageTeam(query) {
     </div>
     <p class="muted team-note">Agent cost measures how much the agent was used on each person's tasks. It is not a measure of performance.</p>
     <p class="muted" id="team-totals"></p>
+    <div class="team-budgets" id="team-budgets"></div>
     <div class="team-cols" id="team-cols">${loading}</div>
     <div class="team-unassigned" id="team-unassigned"></div>`;
   $("#team-scope").value = scope;
@@ -45,13 +46,39 @@ async function pageTeam(query) {
     const t = data.totals;
     $("#team-totals").textContent = `${t.people} people · ${t.open} open · ${t.blocked} blocked · ${t.in_review} PRs in review · $${t.usd.toFixed(2)} agent cost (${data.days} d)`
       + (data.errors && data.errors.length ? ` · ${data.errors.join("; ")}` : "");
+    drawBudgets();
     const people = onlyBlocked ? data.people.filter((p) => p.blocked || p.review_alert) : data.people;
     $("#team-cols").innerHTML = people.length ? people.map(column).join("") : empty(onlyBlocked ? "Nobody is blocked" : "No people in this team", "");
     const u = data.unassigned || { tasks: [] };
     $("#team-unassigned").innerHTML = u.tasks.length ? `<b>Unassigned (→ lead ${esc(u.lead || "?")}): ${u.tasks.length}</b> ${u.tasks.map((x) => `<span class="chip">${esc(x.title || x.id)}</span>`).join(" ")}` : "";
   };
+  // C6: cost per owning team (a shared project counts only in its first team) and the team's daily cap.
+  let teamInfo = [];
+  const drawBudgets = () => {
+    const by = (data && data.by_team) || { teams: {}, all: { usd: 0 } };
+    const rows = Object.entries(by.teams).map(([id, v]) => {
+      const t = teamInfo.find((x) => x.id === id) || {}, s = t.spend || {}, cap = (t.budget || {}).usd_dia;
+      const pct = cap ? Math.min(100, (s.usd_hoy || 0) / cap * 100) : 0;
+      return `<div class="team-budget${s.permitido === false ? " bad" : ""}"><b>${esc(t.name || id)}</b> $${v.usd.toFixed(2)} (${data.days} d)
+        · today $${(s.usd_hoy || 0).toFixed(2)} / ${cap ? "$" + cap.toFixed(2) : "no team cap"}${s.permitido === false ? ` <span class="pill bad">paused: ${esc(s.motivo)}</span>` : ""}
+        <div class="team-load"><span style="width:${pct}%"></span></div>
+        <button class="btn small" data-budget="${esc(id)}">Edit cap</button></div>`;
+    });
+    $("#team-budgets").innerHTML = rows.length ? rows.join("") + (rows.length > 1 ? `<p class="muted">All my teams: $${by.all.usd.toFixed(2)} (each cost counted once)</p>` : "") : "";
+    $("#team-budgets").querySelectorAll("[data-budget]").forEach((b) => b.onclick = async () => {
+      const id = b.dataset.budget, t = teamInfo.find((x) => x.id === id) || {}, cur = (t.budget || {}).usd_dia || 0;
+      const v = prompt(`Daily cap for ${t.name || id} in USD (0 = only the global cap):`, String(cur));
+      if (v === null) return;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) { toast("Enter a number of USD, 0 or more"); return; }
+      if (!confirm(`Change the daily cap of ${t.name || id} from $${cur} to $${n}? The global cap still applies.`)) return;
+      try { teamInfo = (await S.put(`/teams/${encodeURIComponent(id)}/budget`, { ...(t.budget || {}), usd_dia: n })).teams; drawBudgets(); toast("Team cap saved"); }
+      catch (e) { toast(e.message || String(e)); }
+    });
+  };
   const load = async (sync) => {
     $("#team-cols").innerHTML = loading;
+    try { teamInfo = (await S.get("/teams")).teams || []; } catch (e) { teamInfo = []; }
     try { data = await S.get(`/team?scope=${encodeURIComponent(scope)}&days=${days}${sync ? "&sync=1" : ""}`); draw(); }
     catch (e) { $("#team-cols").innerHTML = `<p class="err">${esc(e.message || String(e))}</p>`; }
   };

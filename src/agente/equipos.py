@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 ARCHIVO = "equipos.json"
 LOGIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38})")
 ROLES = ("lead", "dev", "viewer")
+CLAVES_PRESUPUESTO = ("usd_dia", "usd_corrida")
+PERSONAL = "personal"             # C6 (R4): bolsa de lo que no tiene equipo; solo la limita el tope global
 MAX_NOMBRE = 60
 
 
@@ -39,6 +41,7 @@ class Equipo:
     id: str
     nombre: str
     miembros: tuple[Miembro, ...] = ()
+    presupuesto: dict | None = None     # C6: {"usd_dia": float, "usd_corrida": float}; None = solo el tope global
 
 
 @dataclass(frozen=True)
@@ -104,11 +107,26 @@ def validar(cuerpo) -> Modelo:
             ms.append(Miembro(login, rol))
         if not any(m.rol == "lead" for m in ms):
             raise ValueError(f"Team {eid}: needs at least one lead.")
-        equipos[eid] = Equipo(eid, _nombre(x.get("nombre"), f"team {eid}"), tuple(ms))
+        equipos[eid] = Equipo(eid, _nombre(x.get("nombre"), f"team {eid}"), tuple(ms), _presupuesto(x.get("presupuesto"), eid))
     yo = str(cuerpo.get("yo") or "").strip().lower()
     if yo and not LOGIN.fullmatch(yo):
         raise ValueError(f"Invalid `yo` login: {yo!r}.")
     return Modelo(personas, equipos, yo)
+
+
+def _presupuesto(v, eid: str) -> dict | None:
+    """C6: bloque opcional `presupuesto` de un equipo. Solo `usd_dia` y `usd_corrida`, numeros >= 0 (0 = sin tope)."""
+    if v in (None, {}):
+        return None
+    if not isinstance(v, dict) or set(v) - set(CLAVES_PRESUPUESTO):
+        raise ValueError(f"Team {eid}: `presupuesto` only accepts {', '.join(CLAVES_PRESUPUESTO)}.")
+    out = {}
+    for k, x in v.items():
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 or x > 10_000:
+            raise ValueError(f"Team {eid}: `presupuesto.{k}` must be a number between 0 and 10000 USD.")
+        if x:
+            out[k] = float(x)
+    return out or None
 
 
 def leer(ajustes_dir: Path) -> tuple[Modelo, str]:
@@ -133,7 +151,7 @@ def a_dict(m: Modelo) -> dict:
     return {"version": 1, **({"yo": m.yo} if m.yo else {}),
             "personas": [{"login": p.login, "nombre": p.nombre} for p in m.personas.values()],
             "equipos": [{"id": e.id, "nombre": e.nombre, "miembros": [{"login": x.login, "rol": x.rol} for x in e.miembros]}
-                        for e in m.equipos.values()]}
+                        | ({"presupuesto": dict(e.presupuesto)} if e.presupuesto else {}) for e in m.equipos.values()]}
 
 
 def guardar(ajustes_dir: Path, cuerpo: dict, en_uso: dict[str, list[str]] | None = None) -> Modelo:
@@ -260,6 +278,86 @@ def en_ambito(scope: str, login: str, proyecto, tarea: dict | None, m: Modelo) -
 # ------------------------------------------------------------------ vista del líder técnico (C4, `docs/propuestas/equipos-vista-lider.md`)
 ORDEN_TABLERO = ("pregunta", "revision", "en_curso", "listo")   # claves de `FuenteTablero.estados`; `hecho` no se muestra
 PR_VIEJO_DIAS = 2
+
+
+# C6 (`docs/propuestas/equipos-multiequipo.md`): varios equipos, proyectos compartidos y presupuesto por equipo. Puras.
+
+def rol_efectivo(m: Modelo, login: str, equipos_recurso) -> str | None:
+    """R2: el rol mas alto entre los equipos DEL RECURSO donde la persona es miembro. Nada se hereda de otros equipos."""
+    roles = [r for e in equipos_recurso or () if e in m.equipos and (r := rol_en(m, login, e))]
+    return min(roles, key=ROLES.index) if roles else None
+
+
+def equipo_dueno(proyecto, m: Modelo, etiquetas=(), avisos: list | None = None) -> str:
+    """R3–R6: a que equipo se imputa una tarea. `equipo:<id>` en las etiquetas manda si ese equipo esta en el proyecto (R5);
+    si no, el primer equipo del proyecto que siga existiendo (R3, R6). Sin proyecto o sin equipos vivos → `personal` (R4)."""
+    vivos = [e for e in getattr(proyecto, "equipos", ()) or () if e in m.equipos]
+    for et in etiquetas or ():
+        et = str(et).strip().lower()
+        if et.startswith("equipo:"):
+            pedido = et.split(":", 1)[1].strip()
+            if pedido in vivos:
+                return pedido
+            msg = f"label equipo:{pedido} ignored: the team is not in the project"
+            log.info("%s", msg)
+            if avisos is not None:
+                avisos.append(msg)
+    return vivos[0] if vivos else PERSONAL
+
+
+def presupuesto(equipo_id: str, m: Modelo) -> dict | None:
+    e = m.equipos.get(equipo_id)
+    return dict(e.presupuesto) if e and e.presupuesto else None
+
+
+def gasto_equipo(costes: list[dict], equipo_id: str, desde: str = "") -> float:
+    """USD imputados a un equipo en `costes.jsonl` desde `desde` (ISO). Filas sin `equipo` (antes de C6) no cuentan."""
+    return round(sum(float(c.get("usd") or 0) for c in costes
+                     if c.get("equipo") == equipo_id and str(c.get("fecha", "")) >= desde), 4)
+
+
+def estado_equipo(equipo_id: str, m: Modelo, costes: list[dict], desde_dia: str, gastado_corrida: float = 0.0) -> dict:
+    """R7: {usd_hoy, tope, tope_corrida, restante, permitido, motivo}. `gastado_corrida` = lo del equipo en esta corrida.
+    Sin presupuesto (o `personal`): siempre permitido y `restante` None (solo manda el global)."""
+    p = presupuesto(equipo_id, m) or {}
+    hoy = gasto_equipo(costes, equipo_id, desde_dia)
+    restos, motivo = [], ""
+    if p.get("usd_dia"):
+        restos.append(p["usd_dia"] - hoy)
+        if hoy >= p["usd_dia"]:
+            motivo = f"tope de {equipo_id} (USD por dia)"
+    if p.get("usd_corrida"):
+        restos.append(p["usd_corrida"] - gastado_corrida)
+        if not motivo and gastado_corrida >= p["usd_corrida"]:
+            motivo = f"tope de {equipo_id} (USD por corrida)"
+    return {"usd_hoy": hoy, "tope": p.get("usd_dia"), "tope_corrida": p.get("usd_corrida"),
+            "restante": round(max(0.0, min(restos)), 4) if restos else None, "permitido": not motivo, "motivo": motivo}
+
+
+def estado_presupuestos(m: Modelo, costes: list[dict], desde_dia: str) -> dict[str, dict]:
+    """Un estado por equipo de `equipos.json` (para Ajustes y `config()`)."""
+    return {e: estado_equipo(e, m, costes, desde_dia) for e in m.equipos}
+
+
+def totales_por_equipo(costes: list[dict], equipos_ids, desde: str = "") -> dict:
+    """R8: USD y corridas por equipo dueno; `all` suma los equipos pedidos contando cada coste una sola vez."""
+    por = {e: {"usd": 0.0, "runs": 0} for e in equipos_ids}
+    vistos, total = set(), {"usd": 0.0, "runs": 0}
+    for c in costes:
+        e = c.get("equipo")
+        if e not in por or str(c.get("fecha", "")) < desde:
+            continue
+        usd = float(c.get("usd") or 0)
+        por[e]["usd"] += usd
+        por[e]["runs"] += 1
+        k = (str(c.get("tarea_id")), str(c.get("fecha", "")))
+        if k not in vistos:
+            vistos.add(k)
+            total["usd"] += usd
+            total["runs"] += 1
+    for v in (*por.values(), total):
+        v["usd"] = round(v["usd"], 2)
+    return {"teams": por, "all": total}
 
 
 def _clave_tablero(t: dict) -> str:
