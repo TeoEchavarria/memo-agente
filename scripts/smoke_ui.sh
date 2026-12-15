@@ -37,6 +37,13 @@ espera PUT  /api/settings/connections/github    403   # sin la cabecera X-Reques
 espera DELETE /api/settings/jobs/memo_agent     403
 espera POST /api/settings/jobs/memo_agent/run   403
 espera GET  /api/settings/otra                  404
+# C5: login de GitHub (en modo local, sin AUTH=github ni equipos, no se exige sesion)
+espera GET  /api/settings/me                    200
+espera GET  /api/settings/auth/check            200   # sin modo equipo: abierto, como hoy
+espera GET  /api/settings/auth/login            400   # sin GITHUB_OAUTH_CLIENT_ID/SECRET
+espera GET  /api/settings/auth/callback         302   # sin code ni state: vuelve con login=error
+espera POST /api/settings/auth/logout           403   # sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/promote  403   # sin la cabecera X-Requested-With
 got=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$B/api/settings/connections")
 if [ "$got" = "403" ]; then echo "ok    Host ajeno -> 403"; else echo "FALLA Host ajeno -> $got (esperaba 403)"; fallos=$((fallos+1)); fi
 got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'X-Requested-With: memo-agente' -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{"token":"x"}' "$B/api/settings/connections/github")
