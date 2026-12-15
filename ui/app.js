@@ -15,7 +15,7 @@ function route() {
   else if (p[0] === "runs") { active = "jobs"; pageRuns(); }
   else if (p[0] === "skills" && p[1]) { active = "skills"; pageSkill(p[1]); }
   else if (p[0] === "skills") { active = "skills"; pageSkills(query); }
-  else if (p[0] === "projects" && p[1]) { active = "projects"; pageProject(p[1]); }
+  else if (p[0] === "projects" && p[1]) { active = "projects"; pageProject(p[1], query); }
   else if (p[0] === "projects") { active = "projects"; pageProjects(); }
   else if (p[0] === "team") { active = "team"; pageTeam(query); }
   else if (p[0] === "mcp") { active = "mcp"; pageMcp(query); }

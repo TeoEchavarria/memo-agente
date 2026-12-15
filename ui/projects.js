@@ -117,8 +117,9 @@ async function pickRepo(dlg, isNew) {
 /* One project: its details and its conversation threads (git-flow style: one universal thread plus one thread per request). */
 const THREAD_LABEL = { mensaje: "", pregunta: "Question", respuesta: "Reply", plan: "Plan", hito: "Step", aviso: "Notice", cierre: "Closed" };
 
-async function pageProject(id) {
+async function pageProject(id, query) {
   crumbs.innerHTML = `<a href="#/projects">Projects</a> / ${esc(id)}`;
+  const wanted = new URLSearchParams(query || "").get("thread");        // D5: "?thread=<id>" opens that thread
   view.innerHTML = `<h1>${esc(id)}</h1><p class="sub" id="psub"></p><p class="env-line muted" id="env-line"></p><div class="toolbar">${canWrite() ? `<button class="btn" id="edit">Edit project</button>` : ""}</div>
     <div class="proj-layout"><div class="proj-main">
       <div class="detail threads"><div class="panel"><div class="table-wrap" id="threads">${loading}</div></div><div class="panel" id="msgs">${empty("Pick a thread", "")}</div></div>
@@ -126,9 +127,10 @@ async function pageProject(id) {
     <aside class="proj-side" id="proj-side">
       <section class="side-block" id="side-runs"><h3 class="side-title">Runs</h3><div id="runs-slot"></div></section>
       <section class="side-block" id="side-envs"><h3 class="side-title">Environments</h3><div id="envs">${loading}</div></section>
-      <section class="side-block" id="side-active" data-slot="active-tickets"><h3 class="side-title">Active tickets</h3><div id="active-slot">${empty("Coming soon", "Active tickets with their progress will show here.")}</div></section>
+      <section class="side-block" id="side-active" data-slot="active-tickets"><h3 class="side-title">Active tickets <span id="active-busy"></span></h3><div id="active-slot">${loading}</div></section>
     </aside></div>`;
-  activityPanel($("#activity"), id, $("#runs-slot"));
+  const active = activePanel($("#active-slot"), id, $("#active-busy"));
+  activityPanel($("#activity"), id, $("#runs-slot"), active.load);
   let data;
   try { data = await S.get("/projects"); } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); return; }
   const p = data.projects.find((x) => x.id === id);
@@ -164,7 +166,8 @@ async function pageProject(id) {
       `<tr class="click" data-id="${esc(x.id)}"><td>${x.universal ? "<b>Universal</b> <span class='muted'>(project history)</span>" : `<span class="mono">${esc(x.id)}</span>`}</td>${teamsOn ? `<td>${x.owner ? esc(x.owner) : '<span class="muted">–</span>'}</td>` : ""}<td class="r num">${x.mensajes}</td><td>${x.universal ? "" : x.cerrado ? '<span class="pill ok">Closed</span>' : '<span class="pill">Open</span>'}</td></tr>`).join("")}</tbody></table>`
       : empty("No threads yet", "Requests of size M and L keep a thread. Closing one adds a single summary to the universal thread.");
     $("#threads").onclick = (ev) => { const tr = ev.target.closest("tr[data-id]"); if (tr) open(tr.dataset.id); };
-    if (t.length) open((t.find((x) => x.universal) || t[0]).id);
+    if (wanted) open(wanted);
+    else if (t.length) open((t.find((x) => x.universal) || t[0]).id);
   } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); } };
   if (mineBox) mineBox.onchange = loadThreads;
   await loadThreads();
@@ -250,6 +253,75 @@ function envPanel(host, p, onSaved) {
   return load();
 }
 
+/* D5 · Active tickets panel (right column, under Environments): GET /projects/<id>/active (D3), grouped by iteration
+   (name and dates, "No iteration" last). An epic shows a progress bar (done/total), owners' initials, its state and, with
+   Autopilot, the tokens spent against the cap when the API sends one; its active sub-tickets fold below. A click on a
+   ticket opens its thread (?thread=). It reloads with Refresh and the automatic read; a failed read keeps the last data. */
+const ACTIVE_KEYS = ["listo", "en_curso", "pregunta", "revision"];
+const ACTIVE_STATE_CLASS = { listo: "", en_curso: "warn", pregunta: "warn", revision: "ok", hecho: "ok" };
+const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+const pct = (it) => (it.total ? Math.round((it.done / it.total) * 100) : 0);
+
+function iterDates(g) {
+  if (!g.start) return "";
+  const a = new Date(g.start + "T00:00:00Z");
+  if (isNaN(a)) return "";
+  const f = (d) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const b = new Date(a.getTime() + Math.max(Number(g.days || 1) - 1, 0) * 86400000);
+  return g.days ? `${f(a)} – ${f(b)}` : f(a);
+}
+
+function activePanel(host, projectId, busyEl) {
+  let data = null, seq = 0;
+  const pid = encodeURIComponent(projectId);
+  const threadHref = (t) => `#/projects/${pid}?thread=${encodeURIComponent(t.id)}`;
+  const owners = (xs) => (xs && xs.length ? `<span class="act-owners">${xs.map((o) => `<span class="owner-ini" title="${esc(o)}">${esc(initials(o))}</span>`).join("")}</span>` : "");
+  const state = (t) => (t.state ? `<span class="pill ${ACTIVE_STATE_CLASS[t.state_key] || ""}">${esc(t.state)}</span>` : "");
+  const spent = (it) => {
+    if (!it.autopilot || !(it.spent || it.cap)) return "";
+    const cap = it.cap || it.budget;
+    return `<span class="act-spent muted" title="Tokens spent by Autopilot${cap ? " against its cap" : ""}">${fmtNum(it.spent || 0)}${cap ? " / " + fmtNum(cap) : ""} tokens</span>`;
+  };
+  const ticketRow = (t, cls) => `<a class="act-ticket ${cls || ""}" data-thread="${esc(t.id)}" href="${threadHref(t)}"><span class="act-title">${esc(t.title)}</span>${state(t)}${owners(t.owners || (t.owner ? [t.owner] : []))}</a>`;
+  const epic = (it) => {
+    const kids = (it.children || []).filter((c) => ACTIVE_KEYS.includes(c.state_key));
+    return `<details class="act-epic" data-id="${esc(it.id)}" open><summary>
+      <a class="act-title" data-thread="${esc(it.id)}" href="${threadHref(it)}">${esc(it.title)}</a>
+      <div class="act-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct(it)}"><span style="width:${pct(it)}%"></span></div>
+      <div class="act-meta"><b class="act-pct">${pct(it)}%</b><span class="act-count muted">${it.done}/${it.total}</span>${state(it)}${owners(it.owners)}${spent(it)}</div></summary>
+      ${kids.length ? `<div class="act-kids">${kids.map((c) => ticketRow({ ...c, owners: c.owner ? [c.owner] : [] }, "child")).join("")}</div>` : '<p class="muted act-none">No active sub-tickets</p>'}</details>`;
+  };
+  const draw = () => {
+    const gs = (data && data.iterations) || [];
+    if (!gs.some((g) => g.items && g.items.length)) { host.innerHTML = empty("Nothing active", "Tickets in Ready, In progress, Needs info or In review show here."); return; }
+    const noField = gs.every((g) => !g.start && g.iteration === "No iteration");
+    const folded = new Set([...host.querySelectorAll("details.act-epic:not([open])")].map((d) => d.dataset.id));   // keep what the user folded
+    host.innerHTML = (noField ? '<p class="muted act-note">No iteration field on this board</p>' : "") + gs.filter((g) => g.items.length).map((g) => `<section class="act-iter panel${g.current ? " current" : ""}">
+      ${noField ? "" : `<h4 class="act-iter-title">${esc(g.iteration)}${g.current ? ' <span class="pill ok">Current</span>' : ""}<span class="muted act-dates">${esc(iterDates(g))}</span></h4>`}
+      ${g.items.map((it) => (it.kind === "epic" ? epic(it) : ticketRow(it))).join("")}</section>`).join("");
+    host.querySelectorAll("details.act-epic").forEach((d) => { if (folded.has(d.dataset.id)) d.open = false; });
+  };
+  const load = async () => {
+    const n = ++seq;
+    if (busyEl) busyEl.innerHTML = SPIN;
+    host.classList.add("loading");
+    try {
+      const r = await S.get(`/projects/${pid}/active`);
+      if (n !== seq) return;                    // a newer read (Refresh) already answered: do not overwrite it
+      data = r;
+      draw();
+    } catch (e) {
+      if (n !== seq) return;
+      if (data) toast("Could not read active tickets: " + (e.message || e), "bad");   // keep the last good read
+      else host.innerHTML = errorBox(e, "the active tickets");
+    } finally {
+      if (n === seq) { host.classList.remove("loading"); if (busyEl) busyEl.innerHTML = ""; }
+    }
+  };
+  host.innerHTML = loading;
+  return { load };
+}
+
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.
    "Refresh" asks Memo to read Google Tasks right now; the page also re-reads what Memo already has every 15 seconds. */
 const TASK_STATE_CLASS = { nueva: "", respondida: "", espera_usuario: "warn", necesita_ok: "warn", aprobada: "ok", rechazada: "bad", hecha: "ok", ya_esta: "ok" };
@@ -263,7 +335,7 @@ function ownerBadge(x) {
   return `<span class="owner" title="${esc(tip)}"><span class="owner-ini">${esc(initials(name))}</span><span class="owner-name">${esc(name)}</span></span>`;
 }
 
-function activityPanel(host, projectId, runsHost) {      // D4: `runsHost` puts the runs table in the right column
+function activityPanel(host, projectId, runsHost, onLoad) {      // D4: `runsHost` puts the runs table in the right column; D5: `onLoad` re-reads Active tickets
   const runsHtml = `<div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
   host.innerHTML = `<div class="toolbar"><button class="btn" id="act-refresh">${ICON.refresh || "↻"} Refresh</button><span class="muted" id="act-note"></span></div>
     <div class="panel"><div class="table-wrap" id="act-tasks">${loading}</div></div>
@@ -307,6 +379,7 @@ function activityPanel(host, projectId, runsHost) {      // D4: `runsHost` puts 
     try { draw(await S.get(inScope ? withScope(url) : url)); }
     catch (e) { $("#act-tasks", host).innerHTML = errorBox(e, "the workspace service"); }
     finally { btn.disabled = false; }
+    if (onLoad) await onLoad(sync);           // D5: after the sources were read, so Active tickets sees the same data
   };
   btn.onclick = () => load(true);
   load(false);

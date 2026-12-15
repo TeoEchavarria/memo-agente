@@ -459,3 +459,29 @@ a.name-cell { color: var(--link); }
 .env-note { font-size: 12px; margin: 6px 0 8px; }
 .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--muted); border-radius: 50%; animation: spin .8s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+
+/* D5 · Active tickets: iterations → epics (progress bar, done/total, owners, state, spend) → foldable active sub-tickets. */
+#active-slot.loading { opacity: .65; transition: opacity .2s; }
+.side-title .spinner { vertical-align: -2px; margin-left: 6px; }
+.act-note { font-size: 12px; margin: 0 0 8px; }
+.act-iter { padding: 4px 12px 8px; margin-bottom: 10px; }
+.act-iter.current { border-color: var(--ok); }
+.act-iter-title { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
+.act-dates { margin-left: auto; font-size: 12px; font-weight: 400; }
+.act-epic { border-bottom: 1px solid var(--line-soft); padding: 8px 0; }
+.act-epic:last-child { border-bottom: 0; }
+.act-epic > summary { display: grid; gap: 5px; cursor: pointer; list-style: none; }
+.act-epic > summary::-webkit-details-marker { display: none; }
+.act-epic > summary .act-title::before { content: "▸ "; color: var(--muted); }
+.act-epic[open] > summary .act-title::before { content: "▾ "; }
+.act-title { color: var(--link); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.act-bar { height: 6px; border-radius: 3px; background: var(--card-2); border: 1px solid var(--line-soft); overflow: hidden; }
+.act-bar > span { display: block; height: 100%; background: var(--ok); transition: width .3s; }
+.act-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.act-owners { display: inline-flex; gap: 2px; margin-left: auto; }
+.act-spent { font-size: 11px; }
+.act-kids { display: grid; gap: 2px; margin: 6px 0 0 14px; }
+.act-ticket { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0; text-decoration: none; color: inherit; }
+.act-ticket .act-title { font-weight: 400; flex: 1 1 160px; }
+.act-ticket:hover .act-title { text-decoration: underline; }
+.act-none { font-size: 12px; margin: 4px 0 0 14px; }
