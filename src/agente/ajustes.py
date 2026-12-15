@@ -776,6 +776,17 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 secretos.borrar_token_proyecto(d, m.group(1))
                 log.info("project %s deleted", m.group(1))
                 return 200, lista_proyectos(d, semillas)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/(environments|promote)", ruta)
+            if m and (metodo, m.group(2)) in (("GET", "environments"), ("POST", "promote")):   # D4: panel Ambientes
+                from . import panel_ambientes as PA
+                try:
+                    if metodo == "GET":
+                        return 200, PA.vista(d, semillas, env, m.group(1))
+                    res = PA.promover(d, semillas, env, m.group(1), self._cuerpo())
+                except KeyError:
+                    raise Falta("Project not found.") from None
+                log.info("promote %s: %s", m.group(1), res.get("motivo"))
+                return 200, res
             if ruta == "/jobs" and metodo == "GET":
                 todos, rotos = _jobs(d, semillas)
                 return 200, {"jobs": [_resumen_job(j) for j in todos], "broken_files": rotos}
