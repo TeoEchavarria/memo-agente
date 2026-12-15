@@ -165,32 +165,47 @@ async function pageProject(id) {
    "Refresh" asks Memo to read Google Tasks right now; the page also re-reads what Memo already has every 15 seconds. */
 const TASK_STATE_CLASS = { nueva: "", respondida: "", espera_usuario: "warn", necesita_ok: "warn", aprobada: "ok", rechazada: "bad", hecha: "ok", ya_esta: "ok" };
 
+/* D1 · Responsable column: initials + name, "—" without an owner; full name and origin (assignee, lead, personal) in the tooltip. */
+const initials = (s) => String(s || "").split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("") || "?";
+function ownerBadge(x) {
+  if (!x || !x.owner) return `<span class="muted" title="${x && x.owner_source ? "No owner · " + esc(x.owner_source) : "No owner"}">—</span>`;
+  const name = x.owner_name || x.owner;
+  const tip = `${name} (${x.owner})${x.owner_source ? " · " + x.owner_source : ""}`;
+  return `<span class="owner" title="${esc(tip)}"><span class="owner-ini">${esc(initials(name))}</span><span class="owner-name">${esc(name)}</span></span>`;
+}
+
 function activityPanel(host, projectId) {
   host.innerHTML = `<div class="toolbar"><button class="btn" id="act-refresh">${ICON.refresh || "↻"} Refresh</button><span class="muted" id="act-note"></span></div>
     <div class="panel"><div class="table-wrap" id="act-tasks">${loading}</div></div>
     <h3 style="margin:18px 0 8px">Recent runs</h3><div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
   const note = $("#act-note", host), btn = $("#act-refresh", host);
   const teamsOn = ME.scopes.length > 1, inScope = !projectId && scoped();   // a project page is not filtered by scope
-  const ownerCell = (t) => (t.owner ? esc(t.owner_name || t.owner) : t.owner_source === "lead" ? '<span class="muted">— lead</span>' : '<span class="muted">–</span>');
+  // D1 · "Only mine" only exists with equipos.json (a known login and more than one scope)
+  if (teamsOn && ME.login) $(".toolbar", host).insertAdjacentHTML("beforeend", `<label class="mine-only"><input type="checkbox" id="act-mine"> Only mine</label>`);
+  const mineBox = $("#act-mine", host);
+  let last = null;
+  if (mineBox) mineBox.onchange = () => last && draw(last);
   const draw = (a) => {
-    const tasks = a.tasks.filter((t) => !projectId || t.project === projectId);
-    const runs = a.runs.filter((r) => !projectId || r.projects.includes(projectId));
+    last = a;
+    const mine = (x) => !mineBox || !mineBox.checked || x.owner === ME.login;
+    const tasks = a.tasks.filter((t) => (!projectId || t.project === projectId) && mine(t));
+    const runs = a.runs.filter((r) => (!projectId || r.projects.includes(projectId)) && mine(r));
     const when = (iso) => (iso ? fmtAgo(Date.parse(iso.endsWith("Z") ? iso : iso + "Z")) : "–");
     const fuentes = a.sources.length ? a.sources.map((x) => `${x.label || x.id}: ${x.error ? x.error : x.synced ? "read just now" : "as last stored"}`).join(" · ") : "No task source is connected (see Connections).";
     note.innerHTML = `${esc(fuentes)}.${inScope ? ` Scope: ${esc(scopeLabel())} (${tasks.length} of ${a.total_tasks ?? tasks.length} tasks).` : ""} Checked ${esc(fmtAgo(Date.parse(a.read_at) || Date.now()))}.${a.last_trigger ? " Last scheduled run: " + esc(when(a.last_trigger)) + "." : ""}${a.sources.length ? "" : ' <a href="#/connections">Connections</a>'}`;
     note.style.color = a.sources.some((x) => x.error) || !a.sources.length ? "var(--bad)" : "";
-    $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th>${teamsOn ? "<th>Owner</th>" : ""}<th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th></tr></thead><tbody>${tasks.map((t) =>
-      `<tr><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}</td>
-       ${teamsOn ? `<td>${ownerCell(t)}</td>` : ""}<td><span class="chip">${esc(t.source || "")}</span></td>
+    $("#act-tasks", host).innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Source</th><th>Project</th><th>Size</th><th>State</th><th class="r">Attempts</th><th class="r">Failed in a row</th><th>Last run</th><th class="owner-col">Owner</th></tr></thead><tbody>${tasks.map((t) =>
+      `<tr><td style="white-space:normal;min-width:240px">${esc(t.title)}${t.summary && t.state === "espera_usuario" ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(t.summary.split("\n")[0].slice(0, 140))}</div>` : ""}<div class="owner-tag">${ownerBadge(t)}</div></td>
+       <td><span class="chip">${esc(t.source || "")}</span></td>
        <td>${t.project ? `<a class="chip mono" href="#/projects/${encodeURIComponent(t.project)}">${esc(t.project)}${t.repo && t.repo !== t.project ? "·" + esc(t.repo) : ""}</a>` : t.unknown_project ? `<span class="pill bad" title="${esc(t.unknown_project)}">Unknown</span>` : '<span class="muted">None</span>'}</td>
        <td>${t.size ? `<span class="chip">${esc(t.size.toUpperCase())}</span>` : '<span class="muted">–</span>'}</td>
        <td><span class="pill ${TASK_STATE_CLASS[t.state] || ""}">${esc(t.state_label)}</span></td><td class="r num">${t.attempts}</td>
-       <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td></tr>`).join("")}</tbody></table>`
+       <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td><td class="owner-col">${ownerBadge(t)}</td></tr>`).join("")}</tbody></table>`
       : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
-    $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th></tr></thead><tbody>${runs.map((r) =>
+    $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
       `<tr class="click" data-run="${esc(r.id)}"><td>${when(r.start)}</td><td>${esc(r.trigger || "")}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td>
-       <td class="r num">${fmtUsd(r.usd)}</td><td>${r.projects.map((x) => `<span class="chip mono">${esc(x)}</span>`).join(" ") || '<span class="muted">–</span>'}</td><td style="white-space:normal">${esc(r.last_event)}</td></tr>`).join("")}</tbody></table>`
+       <td class="r num">${fmtUsd(r.usd)}</td><td>${r.projects.map((x) => `<span class="chip mono">${esc(x)}</span>`).join(" ") || '<span class="muted">–</span>'}</td><td style="white-space:normal">${esc(r.last_event)}<div class="owner-tag">${ownerBadge(r)}</div></td><td class="owner-col">${ownerBadge(r)}</td></tr>`).join("")}</tbody></table>`
       : empty("No runs yet", "");
     $("#act-runs", host).onclick = (ev) => { const tr = ev.target.closest("tr[data-run]"); if (tr) location.hash = "#/runs/memo_agent/" + encodeURIComponent(tr.dataset.run); };
   };

@@ -266,13 +266,25 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
     except (OSError, ValueError):
         runs = []
     del_ambito = {pid for pid, p in ps.items() if equipos.en_ambito(sc, login, p, None, eqm)}
+    por_id = {t["id"]: t for t in out["tasks"] if t.get("id")}
     for r in runs[:8]:
         if sc != equipos.TODOS and not eqm.vacio and not del_ambito & set((r.get("recursos") or {}).get("proyectos", [])):
             continue                                             # solo los runs que tocaron proyectos del ambito
         out["runs"].append({"id": r.get("id"), "start": r.get("inicio"), "state": r.get("estado"), "trigger": r.get("disparador"),
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
-                            "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160]})
+                            "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160], **_responsable_run(r, por_id)})
     return out
+
+
+def _responsable_run(r: dict, por_id: dict) -> dict:
+    """D1: el responsable de un run es el dueño del ticket que trabajo (campo `tarea` de sus eventos). Sin ticket conocido,
+    o con tickets de dueños distintos, va en null (por ejemplo "Agent working in...")."""
+    tareas = [por_id[e["tarea"]] for e in (r.get("eventos") or []) if isinstance(e, dict) and e.get("tarea") in por_id]
+    duenos = {t.get("owner") for t in tareas}
+    if len(duenos) != 1 or None in duenos:
+        return {"owner": None, "owner_name": None, "owner_source": None}
+    t = tareas[0]
+    return {"owner": t["owner"], "owner_name": t.get("owner_name"), "owner_source": t.get("owner_source")}
 
 
 PERIODOS = (1, 7, 30)
