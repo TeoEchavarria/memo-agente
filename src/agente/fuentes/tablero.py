@@ -138,6 +138,17 @@ class FuenteTablero(Fuente):
                 cambios["estado"] = "nueva"                                 # se pauso por el limite del plan de Claude (no por una pregunta tuya): ya paso, vuelve a la cola
             if loc["estado"] == "fuera" and nombre == listo:
                 cambios["estado"] = "nueva"                                 # lo moviste a listo: el agente lo toma
+            en_cola = (cambios.get("estado") or loc["estado"]) == "nueva"
+            aviso_viejo = detectar_limite_plan(loc.get("resumen")) or str(loc.get("resumen") or "").startswith("No pude procesar")      # un fallo AUTOMATICO, no un bloqueo tuyo
+            pregunta_est = (self.estados.get("pregunta") or "").strip().lower()
+            if en_cola and aviso_viejo and pregunta_est and nombre == pregunta_est:      # en cola pero la tarjeta sigue en «Needs info» (quedo asi tras una pausa): no pregunta nada, vuelve a Ready
+                try:
+                    self._mover(loc, self.estados["listo"])
+                    cambios.update(estado_tablero=listo, estado_nombre=self.estados["listo"], estado_desde=ahora())
+                except Exception as e:  # noqa: BLE001 - la tarjeta se corrige en la siguiente lectura
+                    log.warning("no pude devolver %s a %s: %s", tid, self.estados["listo"], e)
+            if en_cola and aviso_viejo:
+                cambios["resumen"] = "Queued: the agent continues on its next run."      # el aviso de fallo de antes ya no aplica
             validar_ahora = False
             if nombre == hecho and (loc.get("entrega") or {}).get("prs") and not loc.get("validada"):
                 cambios["validada"] = ahora()                       # moviste la tarjeta a Done teniendo un PR entregado: eso ES validar (desde aqui o desde la interfaz)

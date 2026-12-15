@@ -609,3 +609,24 @@ a.name-cell { color: var(--link); }
 .ap-status.running { color: var(--run); } .ap-status.paused, .ap-status.capped { color: var(--warn); } .ap-status.done { color: var(--ok); }
 .ap-chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(122, 184, 245, .15); color: var(--run); font-size: 11px; }
 .ap-chip.paused, .ap-chip.capped { background: var(--warn-bg); color: var(--warn); } .ap-chip.done { background: var(--ok-bg); color: var(--ok); }
+
+/* Activity en arbol: epica -> ticket -> PR, en escalera (lineas a la izquierda) */
+.act-col { min-width: 0; } .act-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.tree { max-width: 900px; display: grid; gap: 10px; }
+.tr-e > summary, .tr-n > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tr-e > summary::-webkit-details-marker, .tr-n > summary::-webkit-details-marker, .tr-done > summary::-webkit-details-marker { display: none; }
+.tr-e > summary { padding: 8px 10px; border-radius: 8px; background: var(--card-2); font-weight: 600; }
+.tr-t { cursor: pointer; min-width: 0; } .tr-t:hover { text-decoration: underline; }
+.tr-kids { margin: 2px 0 0 14px; padding-left: 16px; border-left: 2px solid var(--line); display: grid; gap: 2px; }
+.tr-n { position: relative; padding: 5px 0 5px 4px; }
+.tr-n::before { content: ""; position: absolute; left: -16px; top: 17px; width: 14px; border-top: 2px solid var(--line); }               /* el codo de la escalera */
+.tr-n > summary { padding: 3px 4px; border-radius: 6px; } .tr-n > summary:hover { background: var(--hover); }
+.tr-ico { flex: none; width: 18px; height: 18px; display: inline-grid; place-items: center; color: var(--muted); } .tr-ico.ok { color: var(--ok); } .tr-ico svg { width: 14px; height: 14px; }
+.tr-n.done .tr-t { color: var(--muted); }
+.tr-when { margin-left: auto; }
+.tr-ev { margin: 1px 0 0 30px; }
+.tr-prs { margin: 4px 0 2px 30px; padding-left: 14px; border-left: 2px dashed var(--line); display: grid; gap: 4px; }
+.tr-pr { position: relative; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tr-pr::before { content: ""; position: absolute; left: -14px; top: 50%; width: 10px; border-top: 2px dashed var(--line); }
+.tr-head { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-done { margin: 4px 0 0 0; } .tr-done > summary { cursor: pointer; padding: 4px 6px; }

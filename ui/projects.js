@@ -183,7 +183,7 @@ async function pageProject(id, query) {
       <div class="seg" id="seg"><button type="button" data-tab="activity" class="on">Activity</button><button type="button" data-tab="threads">Threads</button><button type="button" data-tab="memory">Memory</button></div>
       <button class="btn small" id="refresh">${ICON.refresh}<span id="refresh-t">Refresh</span></button>${canWrite() ? `<button class="btn small" id="edit">Edit</button>` : ""}</div>
     <div class="pp-env" id="envbar"></div>
-    <div class="pp-split" id="p-activity"><section class="act-main" id="act-main"></section><aside class="act-runs"><div class="pp-lh"><strong>Runs</strong></div><div id="act-runs"></div></aside></div>
+    <div class="pp-split" id="p-activity"><section class="act-col"><div class="act-bar"><div class="seg" id="actview" role="group" aria-label="Activity view"><button type="button" data-v="tree">Tree</button><button type="button" data-v="timeline">Timeline</button></div><span class="muted small" id="act-hint"></span></div><div class="act-main" id="act-main"></div></section><aside class="act-runs"><div class="pp-lh"><strong>Runs</strong></div><div id="act-runs"></div></aside></div>
     <div class="pp-cols" id="p-threads" hidden><aside class="pp-left"><div class="pp-lh"><strong id="lcount">Threads</strong><span class="lh-r"><label class="small muted"><input type="checkbox" id="closed"> Show closed</label>${teamsOn && ME.login ? `<label class="small muted mine-only"><input type="checkbox" id="mine-only" ${SCOPE === "mine" ? "checked" : ""}> Only my threads</label>` : ""}${canWrite() ? `<button type="button" class="btn small primary" id="newth-open">${ICON.plus || "+"} New</button>` : ""}</span></div>
       <div class="stf-row"><select id="stfilter" aria-label="Filter by status"><option value="">All statuses</option></select></div>
       <form class="newth" id="newth" hidden><input name="title" placeholder="What should the agent do?" maxlength="140" autocomplete="off" required>
@@ -421,6 +421,38 @@ async function pageProject(id, query) {
     return `<div class="ev ${st}${vivo ? " live" : ""}"${go}><span class="dot">${vivo ? '<span class="spin" aria-hidden="true"></span>' : k[2]}</span><div class="eb"><div class="et">${esc(e.kind === "run" ? String(e.text).replace(/^[a-z_]+:\s+/, "").slice(0, 110) : e.text)}</div>
       <div class="em muted small">${esc(e.title)}${vivo ? ' · <span class="live-tag">Running now</span>' : e.kind === "run" && e.state ? " · " + esc(e.state) : ""}${e.usd ? " · " + fmtUsd(e.usd) : ""} · ${esc(fmtAgo(parseFecha(e.t)))}${prChips(e.prs) ? " " + prChips(e.prs) : ""}</div></div></div>`;
   };
+  /* Vista en arbol de Activity: epica -> ticket -> PR. Con varios tickets en paralelo, cada PR cuelga del ticket que lo abrio. Sale de las solicitudes (REQS) y de lo ultimo
+     que paso en cada una (los eventos); no pide nada nuevo. */
+  let ACTVIEW = "tree";
+  try { ACTVIEW = localStorage.getItem("memo.actview") === "timeline" ? "timeline" : "tree"; } catch { /* sin almacenamiento: arbol */ }
+  const PRSTATE = { merged: ["merged", "ok"], draft: ["draft", "run"], open: ["open", "run"], closed: ["closed", "bad"] };
+  const treeHtml = (evs) => {
+    const ult = new Map();
+    evs.forEach((e) => { if (e.ticket && !ult.has(e.ticket)) ult.set(e.ticket, e); });              // el mas reciente de cada ticket (vienen del mas nuevo al mas viejo)
+    const enMarcha = (r) => r.state === "working" || r.state === "validate" || r.state === "merge" || r.state === "answer" || r.state === "approve";
+    const prRow = (p) => { const s = PRSTATE[p.state] || ["", ""]; return `<div class="tr-pr"><a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"} ${ICON.ext}</a>${s[0] ? `<span class="est ${s[1]}">${s[0]}</span>` : ""}${p.base ? `<span class="muted small">→ ${esc(p.base)}</span>` : ""}${p.head ? `<span class="muted small mono tr-head">${esc(p.head)}</span>` : ""}</div>`; };
+    const node = (r) => {
+      const ev = ult.get(r.id), done = r.state === "done", vivo = r.state === "working" && !r.stopped && /progress/i.test(r.native || "");
+      const prs = (r.prs || []).map(prRow).join("");
+      return `<details class="tr-n ${done ? "done" : ""}" ${done ? "" : "open"}><summary><span class="tr-ico ${done ? "ok" : ""}">${done ? ICON.check : vivo ? '<span class="spin" aria-hidden="true"></span>' : "•"}</span>
+        <span class="tr-t" data-go="${esc(r.id)}" role="button" tabindex="0">${esc(r.title)}</span>${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}
+        <span class="muted small tr-when">${esc(fmtAgo(parseFecha((ev && ev.t) || r.updated)))}</span></summary>
+        ${ev ? `<div class="tr-ev muted small">${esc(ev.text)}</div>` : ""}${prs ? `<div class="tr-prs">${prs}</div>` : (done ? "" : '<div class="tr-prs"><div class="tr-pr muted small">No pull request yet</div></div>')}</details>`;
+    };
+    const epicas = REQS.filter((r) => r.epic).map((e) => ({ e, ks: kids(e) }));
+    const sueltas = REQS.filter((r) => !r.epic && !(r.parent && byId(r.parent)));
+    const actividad = (xs) => xs.some((k) => enMarcha(k) || ult.has(k.id));
+    const orden = (a, b) => (actividad(b.ks) - actividad(a.ks)) || (Math.max(0, ...b.ks.map((k) => parseFecha(k.updated) || 0)) - Math.max(0, ...a.ks.map((k) => parseFecha(k.updated) || 0)));
+    const blocks = epicas.sort(orden).map(({ e, ks }) => {
+      const hechos = Math.min(ks.length, Math.max(e.children_done || 0, ks.filter((k) => k.state === "done").length)), total = Math.max(e.children_total || 0, ks.length);
+      const act = ks.filter((k) => !(k.state === "done")).sort((a, b) => (parseFecha(b.updated) || 0) - (parseFecha(a.updated) || 0));
+      const ya = ks.filter((k) => k.state === "done").sort((a, b) => (parseFecha(b.updated) || 0) - (parseFecha(a.updated) || 0));
+      return `<details class="tr-e" ${actividad(ks) ? "open" : ""}><summary><span class="tr-t" data-go="${esc(e.id)}" role="button" tabindex="0">${esc(e.title)}</span>${e.key ? `<span class="chip mono">${esc(e.key)}</span>` : ""}${stChip(e)}${progress(e)}</summary>
+        <div class="tr-kids">${act.map(node).join("")}${ya.length ? `<details class="tr-done"><summary class="muted small">${ya.length} done</summary>${ya.map(node).join("")}</details>` : ""}${ks.length ? "" : '<div class="muted small">No tasks.</div>'}</div></details>`;
+    });
+    if (sueltas.length) blocks.push(`<details class="tr-e" open><summary><span class="tr-t muted">No epic</span></summary><div class="tr-kids">${sueltas.sort((a, b) => (parseFecha(b.updated) || 0) - (parseFecha(a.updated) || 0)).map(node).join("")}</div></details>`);
+    return blocks.length ? `<div class="tree">${blocks.join("")}</div>` : empty("Nothing here yet", "Epics, tickets and their pull requests appear here as a tree.");
+  };
   const pane = {
     activity: async () => {
       if (gone()) return;
@@ -430,9 +462,20 @@ async function pageProject(id, query) {
       try {
         const evs = (await S.get(`${base}/events`)).events;
         if (gone()) return;
+        view.querySelectorAll("#actview button").forEach((b) => b.classList.toggle("on", b.dataset.v === ACTVIEW));
+        $("#act-hint").textContent = ACTVIEW === "tree" ? "Epic → ticket → its pull requests" : "Everything that happened, newest first";
+        if (ACTVIEW === "tree") {
+          if (!REQS.length) await load(false);
+          if (gone()) return;
+          const abiertos = new Set([...el.querySelectorAll("details[open]")].map((d) => d.querySelector(".tr-t") && d.querySelector(".tr-t").dataset.go).filter(Boolean));
+          el.innerHTML = treeHtml(evs);
+          if (el.dataset.ready) el.querySelectorAll("details.tr-n, details.tr-e").forEach((d) => { const k = d.querySelector(".tr-t") && d.querySelector(".tr-t").dataset.go; if (k && el.dataset.prev && !abiertos.has(k) && el.dataset.prev.includes(k)) d.removeAttribute("open"); });
+          el.dataset.prev = [...abiertos].join(",");
+        } else {
         let last = "";
         el.innerHTML = evs.length ? `<div class="act">${evs.map((e) => { const day = dayLabel(e.t), head = day !== last ? `<div class="act-day">${esc(day)}</div>` : ""; last = day; return head + eventHtml(e); }).join("")}</div>`
           : empty("Nothing has happened yet", "New requests, questions, deliveries and runs of this project appear here.");
+        }
         el.dataset.ready = "1";
         clearTimeout(FAST);                                                     // mientras algo corre se mira cada 4 s en vez de cada 15: se ve cuando termina
         if (evs.some((x) => x.kind === "run" && x.state === "Running") || await corriendo) FAST = setTimeout(() => { if (!gone() && CURTAB === "activity") pane.activity(); }, 4000);
@@ -599,6 +642,7 @@ async function pageProject(id, query) {
   $("#closed").onchange = async (ev) => { SHOW_CLOSED = ev.target.checked; await load(false); draw(true); };
   if ($("#mine-only")) $("#mine-only").onchange = () => draw(true);                         // C3: solo mis hilos (los de las que soy dueño)
   $("#refresh").onclick = () => { load(true); if (CURTAB === "activity") pane.activity(); };
+  $("#actview").onclick = (ev) => { const b = ev.target.closest("button"); if (!b) return; ACTVIEW = b.dataset.v; try { localStorage.setItem("memo.actview", ACTVIEW); } catch { /* da igual */ } $("#act-main").dataset.ready = ""; $("#act-main").dataset.prev = ""; pane.activity(); };
   await loadEnvs();
   if (gone()) return;
   await load(false);

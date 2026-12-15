@@ -18,6 +18,7 @@ from .fuentes.local import limite_plan
 from .esquemas import ESQUEMA_RESULTADO, ESQUEMA_TRIAJE
 
 log = logging.getLogger("agente.corrida")
+MAX_CORTES = 3          # veces que una tarea puede quedar cortada por el presupuesto de la corrida antes de preguntarte (cada una se reintenta sola)
 MAX_FALLOS = 2          # tras esto se le avisa a Teo en vez de reintentar para siempre
 
 
@@ -87,6 +88,7 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 break
             if usd >= usd_corrida:
                 estado = "recortada"
+                _marcar_reanudar(cfg, "presupuesto de la corrida agotado: sigue la cola")        # lo que queda en cola continua solo, sin esperar al siguiente horario
                 break
             eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
             salto = salto_por_modo(cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
@@ -118,6 +120,14 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 estado = "recortada"
                 _marcar_reanudar(cfg, "limite del plan de Claude")
                 break
+            clave_corte = f"{t['id']}#corte"
+            if r["error"] and "error_max_budget_usd" in str(r["error"]) and fallos.get(clave_corte, 0) + 1 < MAX_CORTES:
+                fallos[clave_corte] = fallos.get(clave_corte, 0) + 1         # se acabo el presupuesto de la corrida a mitad de tarea: NO es un fallo ni una pregunta,
+                errores.append(f"{t['titulo'][:40]}: per-run budget used up; it continues in the next run ({fallos[clave_corte]}/{MAX_CORTES - 1})")
+                estado = "recortada"                                          # sigue en la siguiente corrida (que se pide sola); solo si se repite varias veces se te pregunta
+                _marcar_reanudar(cfg, "presupuesto de la corrida agotado a mitad de tarea")
+                continue
+            fallos.pop(clave_corte, None)
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -373,10 +383,13 @@ def _avisar_fallo(api: MemoAPI, t: dict, corrida_id: str, error: str) -> None:
     from .ejecutor import detectar_limite_plan
     if detectar_limite_plan(error):
         return
+    if "error_max_budget_usd" in error:
+        msg = (f"This task needs more budget than one run allows (it was cut {MAX_CORTES} times). Raise “US$ per run” in Usage → Agent limits and answer here "
+               "to retry, or tell me how to split it.")
+    else:
+        msg = f"No pude procesar esta tarea ({MAX_FALLOS} intentos). Último error: {error[:300]}\nReformúlala o dime cómo seguir."
     try:
-        api.resultado(t["id"], {"corrida_id": corrida_id, "estado": "espera_usuario", "avance": False,
-                                "mensaje": f"No pude procesar esta tarea ({MAX_FALLOS} intentos). Último error: {error[:300]}\n"
-                                           "Reformúlala o dime cómo seguir."})
+        api.resultado(t["id"], {"corrida_id": corrida_id, "estado": "espera_usuario", "avance": False, "mensaje": msg})
     except Exception as e:  # noqa: BLE001
         log.error("no pude avisar el fallo de %s: %s", t["id"], e)
 
