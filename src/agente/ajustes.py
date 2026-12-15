@@ -755,6 +755,19 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     login = yo_actual(d, env, semillas, equipos.cargar_equipos(d))
                     hs = [h for h in hs if h["universal"] or (login and h.get("owner") == login)]
                 return 200, {"threads": hs}
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/active", ruta)
+            if m and metodo == "GET":                                   # D3: tickets activos con avance, responsables e iteracion
+                from . import avance, fuentes as F
+                ps = proyectos.cargar_proyectos(semillas, d)
+                filas = []
+                for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
+                    if hasattr(f, "filas_avance"):
+                        filas += f.filas_avance()
+                grupos = avance.activos(filas)
+                for g in grupos:                                        # solo lo del proyecto: la epica o alguno de sus hijos lo nombra
+                    g["items"] = [i for i in g["items"] if any(getattr(proyectos.resolver(str(t), ps).proyecto, "id", None) == m.group(1)
+                                                               for t in [i["title"]] + [c["title"] for c in i.get("children", [])])]
+                return 200, {"project": m.group(1), "iterations": [g for g in grupos if g["items"]]}
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})", ruta)
             if m and metodo == "PUT":
                 c = self._cuerpo()
