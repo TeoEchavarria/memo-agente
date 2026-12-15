@@ -251,6 +251,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
     sc = _scope(eqm, scope)                                      # antes de leer fuentes: un ambito malo no gasta lecturas
     login = yo_actual(d, env, semillas, eqm) if sc == equipos.MIO else ""
     out["scope"], out["total_tasks"] = sc, 0
+    aid = out["agent_id"] = equipos.agente_id(env)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
@@ -272,7 +273,8 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  # C4: estado del tablero (nombre configurado), desde cuándo, PR entregado y enlace al ticket
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
-                                 "state_since": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url")})
+                                 "state_since": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url"),
+                                 **_quien(t, aid)})
     try:
         runs = json.loads((work / "jobs-estado.json").read_text(encoding="utf-8")).get("jobs", {}).get("memo_agent", {}).get("runs", [])
     except (OSError, ValueError):
@@ -286,6 +288,34 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                             "usd": r.get("usd", 0), "projects": (r.get("recursos") or {}).get("proyectos", []),
                             "last_event": ((r.get("eventos") or [{}])[-1]).get("texto", "")[:160], **_responsable_run(r, por_id)})
     return out
+
+
+def _quien(t: dict, aid: str) -> dict:
+    """E3: `claimed_by` (reclamo vigente), `assigned_to` (E1) y `mine` (esta instancia puede iniciarlo). Sin tablero compartido: todo mio."""
+    if not t.get("compartido"):
+        return {"shared": False, "claimed_by": None, "heartbeat": None, "assigned_to": None, "mine": True}
+    asignado = t.get("de") if t.get("motivo") == "no_asignado" else aid
+    por = t.get("reclamado_por")
+    return {"shared": True, "claimed_by": por, "heartbeat": t.get("latido") if por else None, "assigned_to": asignado,
+            "mine": t.get("motivo") != "no_asignado" and por in (None, aid)}
+
+
+def agentes(d: Path, env: dict, semillas: Path, proyecto: str) -> dict:
+    """E3 · `GET /projects/<id>/agents`: cada instancia vista en los reclamos del tablero (E2) con su ultimo latido y ticket actual.
+    Sin servidor nuevo: sale de la misma lectura que Activity. El gasto solo se conoce de esta instancia (sus runs locales)."""
+    a = actividad(d, env, semillas, scope=equipos.TODOS)
+    aid, vistos = a["agent_id"], {}
+
+    def fila(x):
+        return vistos.setdefault(x, {"id": x, "me": x == aid, "heartbeat": None, "current": None, "usd": None, "assigned": 0})
+    for t in (t for t in a["tasks"] if t.get("project") == proyecto):
+        if t.get("assigned_to"):
+            fila(t["assigned_to"])["assigned"] += 1
+        por = t.get("claimed_by")
+        if por and (fila(por)["heartbeat"] or "") < (t.get("heartbeat") or ""):
+            vistos[por].update(heartbeat=t["heartbeat"], current={"id": t["id"], "title": t["title"]})
+    fila(aid)["usd"] = round(sum(float(r.get("usd") or 0) for r in a["runs"] if proyecto in (r.get("projects") or [])), 4)
+    return {"project": proyecto, "me": aid, "agents": sorted(vistos.values(), key=lambda x: (not x["me"], x["id"]))}
 
 
 def _responsable_run(r: dict, por_id: dict) -> dict:
@@ -769,6 +799,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     login = yo_actual(d, env, semillas, equipos.cargar_equipos(d))
                     hs = [h for h in hs if h["universal"] or (login and h.get("owner") == login)]
                 return 200, {"threads": hs}
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/agents", ruta)
+            if m and metodo == "GET":                                   # E3: instancias, latido, ticket actual y gasto
+                return 200, agentes(d, env, semillas, m.group(1))
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/active", ruta)
             if m and metodo == "GET":                                   # D3: tickets activos con avance, responsables e iteracion
                 from . import avance, fuentes as F
