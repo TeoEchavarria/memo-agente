@@ -21,6 +21,10 @@ log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
+def _si(v) -> bool:
+    return v is True or str(v).strip().lower() in ("1", "true", "si", "sí", "yes", "on")
+
+
 CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que guarda sincronizar() para el panel de activos
 
 
@@ -103,7 +107,9 @@ class FuenteTablero(Fuente):
             nombre = (it.get("estado") or "").strip().lower()
             loc = self.almacen.get(tid)
             titulo = self._titulo(it)
-            dueno: dict = {}
+            dueno: dict = {"etiquetas": list(it.get("etiquetas") or [])}   # E1: `agente:<id>` dice que instancia lo trabaja
+            if self.compartido:
+                dueno["asignados"] = list(it.get("asignados") or [])
             if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
@@ -164,12 +170,37 @@ class FuenteTablero(Fuente):
     def pendientes(self) -> list[dict]:
         self.sincronizar()
         lectura = self.almacen.meta().get("lectura")
+        mio = self._filtro_compartido()
         out = []
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
+                if mio is not None and not mio(t):
+                    continue
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
                             "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []), "hilo":[{"rol": m["rol"], "texto": m["texto"]} for m in self.almacen.mensajes(t["id"])]})
         return out
+
+    @property
+    def compartido(self) -> bool:
+        return _si(self.spec.get("compartido"))
+
+    def _filtro_compartido(self):
+        """E1: en un tablero compartido, una funcion `t -> bool` que dice si el ticket es de esta instancia; None = modo de siempre.
+        Lo que no es mio no se toca (ni tarjeta ni tokens): solo queda `motivo: no_asignado` y `de` (a quien pertenece)."""
+        if not self.compartido:
+            return None
+        from .. import equipos
+        m, aid, sin = equipos.cargar_equipos(self.cfg.ajustes_dir), equipos.agente_id(), _si(self.spec.get("toma_sin_asignar"))
+
+        def mio(t: dict) -> bool:
+            a = equipos.asignacion(t.get("asignados"), t.get("etiquetas"), aid, m, sin)
+            motivo = None if a.mio else "no_asignado"
+            if t.get("motivo") != motivo or (motivo and t.get("de") != a.de):
+                self.almacen.poner(t["id"], motivo=motivo, de=a.de if motivo else None)
+                if motivo:
+                    log.info("%s: not mine (%s belongs to %s)", aid, t["id"], a.de or "nobody")
+            return a.mio
+        return mio
 
     def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
         estado = cuerpo.get("estado")

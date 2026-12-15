@@ -92,7 +92,7 @@ def cargar(cfg) -> Fuentes:
 _CAMPOS = {
     "memo": (),
     "google_tasks": ("lista", "siguientes"),
-    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto"),
+    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar"),
     "azure_devops": ("organizacion", "proyecto", "wiql", "estados", "proyecto_agente", "repo_defecto"),
 }
 _ESTADOS = ("listo", "en_curso", "pregunta", "revision", "hecho")
@@ -112,6 +112,10 @@ def validar_spec(fid: str, cuerpo: dict) -> dict:
     for k in _CAMPOS[tipo]:
         v = cuerpo.get(k)
         if v in (None, "", {}):
+            continue
+        if k in ("compartido", "toma_sin_asignar"):        # E1: interruptores del proyecto compartido (apagados por defecto)
+            if v is True or str(v).strip().lower() in ("1", "true", "si", "sí", "yes", "on"):
+                spec[k] = True
             continue
         if k == "estados":
             if not isinstance(v, dict) or not all(a in _ESTADOS and isinstance(b, str) and len(b) <= 60 for a, b in v.items()):

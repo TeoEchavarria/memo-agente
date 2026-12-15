@@ -135,7 +135,8 @@ function pickScope() {
   const want = [scopeFromUrl(), saved, "mine"].find((x) => x && ids.includes(x));
   return want || "all";
 }
-const ME_READY = S.get("/me").then((m) => { if (m && Array.isArray(m.scopes) && m.scopes.length) ME = m; }).catch(() => {}).then(() => { SCOPE = pickScope(); });
+let AGENT = null;   // E1: identidad de esta instancia (AGENTE_ID o nombre de la máquina)
+const ME_READY = S.get("/me").then((m) => { if (m && m.agent) AGENT = m.agent; if (m && Array.isArray(m.scopes) && m.scopes.length) ME = m; }).catch(() => {}).then(() => { SCOPE = pickScope(); });
 
 /* ---------- empty states and errors ---------- */
 function empty(title, body) { return `<div class="empty"><strong>${esc(title)}</strong>${body || ""}</div>`; }
