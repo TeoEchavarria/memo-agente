@@ -9,13 +9,15 @@ Cada adaptador solo pone el transporte: `_items`, `_mover`, `_comentar`."""
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from .. import autopilot
 from .base import ErrorFuente, Fuente
 from .estados import ABIERTOS, CERRADOS, PARA_EL_AGENTE, RESULTADOS, decision_de, resumen_de
-from .local import Almacen, ahora
+from .local import Almacen, ahora, recordar_vivo, vivo_vigente
 
 log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
@@ -169,9 +171,64 @@ class FuenteTablero(Fuente):
             self.almacen.mensaje(t["id"], "usuario", texto)
             self.almacen.poner(t["id"], estado="respondida")
 
+    # --- modo autonomo por epica (ver autopilot.py)
+    def _fallos(self) -> dict:
+        try:
+            return json.loads((self.cfg.workdir / "estado.json").read_text(encoding="utf-8")).get("fallos", {})
+        except (OSError, ValueError):
+            return {}
+
+    def _hijas(self, cid: str, tareas: dict, fallos: dict) -> list[dict]:
+        return [{"id": t["id"], "estado": t["estado"], "awaiting": self._fila(t)["awaiting"], "fallos": int(fallos.get(t["id"], 0)), "gasto": float(t.get("gasto_usd") or 0),
+                 "num": autopilot.numero(t.get("url")), "fuera": t["estado"] == "fuera"} for t in tareas.values() if t.get("padre") == cid]
+
+    def _autopilot_liberar(self, lectura: str | None) -> None:
+        """Por cada epica en modo autonomo, suelta UNA tarea (la siguiente por numero de issue) cuando no hay otra en marcha, ni pausa, ni tope: la mueve a `listo`
+        en el tablero (se ve) y queda como pendiente de esta vuelta. Lo demas se comporta como siempre (solo se trabaja lo que esta en `listo`)."""
+        conf = {k: v for k, v in autopilot.cargar(self.cfg.ajustes_dir).items() if v.get("activo")}
+        if not conf:
+            return
+        tareas, fallos = self.almacen.tareas(), self._fallos()
+        for cid, c in conf.items():
+            epica = next((t for t in tareas.values() if t.get("contenido") == cid), None)
+            if epica is None:
+                continue
+            st = autopilot.estado_epica(self._hijas(cid, tareas, fallos), c)
+            if st["status"] == "capped" and epica.get("autopilot_nota") != f"capped:{st['cap']:.2f}":
+                try:
+                    self._comentar(epica, f"{self.marca}\n**Autopilot paused:** {st['reason']}")
+                except ErrorFuente as e:
+                    log.warning("no pude avisar del tope en %s: %s", self.id, e)
+                self.almacen.poner(epica["id"], autopilot_nota=f"capped:{st['cap']:.2f}")
+            if not st["libre"]:
+                continue
+            sig = tareas[st["siguiente"]]
+            try:
+                self._mover(sig, self.estados["listo"])
+            except ErrorFuente as e:                                # no se pudo mover en el tablero: no se suelta (se reintenta en la siguiente vuelta)
+                log.warning("autopilot: no pude mover %s a listo: %s", sig["id"], e)
+                continue
+            self.almacen.poner(sig["id"], estado="nueva", estado_tablero=self.estados["listo"].lower(), estado_nombre=self.estados["listo"], visto=lectura)
+            log.info("autopilot: %s -> %s", epica.get("titulo", "")[:40], sig.get("titulo", "")[:50])
+
+    def autopilot_pendiente(self) -> bool:
+        """Despues de una corrida: queda una tarea de una epica autonoma por soltar (para encadenar otra corrida)."""
+        conf = {k: v for k, v in autopilot.cargar(self.cfg.ajustes_dir).items() if v.get("activo")}
+        if not conf:
+            return False
+        tareas, fallos = self.almacen.tareas(), self._fallos()
+        return any(autopilot.estado_epica(self._hijas(cid, tareas, fallos), c)["libre"] for cid, c in conf.items())
+
+    def anotar_gasto(self, tarea_id: str, usd: float) -> None:
+        """Suma lo que costo esta tarea (el gasto de una epica es la suma de sus hijas)."""
+        t = self.almacen.get(tarea_id)
+        if t is not None and usd > 0:
+            self.almacen.marcar([tarea_id], gasto_usd=round(float(t.get("gasto_usd") or 0) + float(usd), 4))
+
     def pendientes(self) -> list[dict]:
         self.sincronizar()
         lectura = self.almacen.meta().get("lectura")
+        self._autopilot_liberar(lectura)
         out = []
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
@@ -207,6 +264,14 @@ class FuenteTablero(Fuente):
             self.almacen.poner(tarea_id, estado_tablero=(nuevo or self.estados["listo"]).lower(), estado_nombre=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
         except ErrorFuente as e:                                # el resultado ya quedo guardado; el tablero se reintenta en la proxima vuelta
             log.warning("no pude escribir en %s: %s", self.id, e)
+        sugerencias = [str(x).strip()[:200] for x in (cuerpo.get("siguientes") or []) if str(x).strip()][:5]
+        if sugerencias and t.get("padre"):                      # trabajo extra que vio: no crea issues, lo deja como comentario en la epica
+            epica = next((x for x in self.almacen.tareas().values() if x.get("contenido") == t["padre"]), None)
+            if epica:
+                try:
+                    self._comentar(epica, f"{self.marca}\n**Suggested follow-ups** (from {t.get('titulo', '')[:70]}):\n" + "\n".join(f"- {x}" for x in sugerencias))
+                except ErrorFuente as e:
+                    log.warning("no pude comentar las sugerencias en %s: %s", self.id, e)
         if auto:                                                # validada sin esperarte: se anota y se cierra el hilo (que mergea segun las ramas del proyecto)
             self.almacen.poner(tarea_id, validada=ahora(), auto_validada=True)
             if self.al_validar:
@@ -220,8 +285,14 @@ class FuenteTablero(Fuente):
         if sincronizar:
             try:
                 self.sincronizar()
-            except OSError:                                     # la interfaz monta /work de solo lectura: se lee el tablero en vivo
-                return {"items": self._vista_en_vivo(), "estados": self._lista_estados()}
+            except OSError:                                     # la interfaz monta /work de solo lectura: se lee el tablero en vivo y se recuerda
+                items, estados = self._items(), self._lista_estados()
+                recordar_vivo(self.id, {"items": items, "estados": estados})
+                return {"items": self._vista_en_vivo(items), "estados": estados}
+        else:
+            vivo = vivo_vigente(self.id, self.almacen.meta())   # el Refresh de hace un momento aun no esta en el almacen (el agente esta ocupado): no volver a lo viejo
+            if vivo is not None:
+                return {"items": self._vista_en_vivo(vivo["items"]), "estados": vivo["estados"]}
         ts = list(self.almacen.tareas().values())
         abiertas = sorted((t for t in ts if t["estado"] in ABIERTOS or t["estado"] == "fuera"), key=lambda x: x.get("creado", ""))
         cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
@@ -234,7 +305,8 @@ class FuenteTablero(Fuente):
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""), "awaiting": awaiting,
                 "prs": list((t.get("entrega") or {}).get("prs") or []), "pregunta": str(t.get("resumen") or "")[:400] if awaiting == "pregunta" else "", "url": t.get("url") or "",
                 "nativo": t.get("estado_nombre") or t.get("estado_tablero") or "",
-                "contenido": t.get("contenido") or "", "padre": t.get("padre") or "", "hijos": t.get("hijos", 0), "hijos_hechos": t.get("hijos_hechos", 0)}
+                "contenido": t.get("contenido") or "", "padre": t.get("padre") or "", "hijos": t.get("hijos", 0), "hijos_hechos": t.get("hijos_hechos", 0),
+                "gasto": float(t.get("gasto_usd") or 0)}
 
     def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
         """En un tablero se responde comentando en el item (sin la marca del agente); validar es mover la tarjeta a Done."""
@@ -269,11 +341,11 @@ class FuenteTablero(Fuente):
         self._comentar(t, texto)
         return {"ok": True}
 
-    def _vista_en_vivo(self) -> list[dict]:
+    def _vista_en_vivo(self, items: list[dict] | None = None) -> list[dict]:
         """Sin poder escribir en /work: lo guardado mas lo que el tablero trae ahora (todo, salvo lo ya hecho que el agente no conoce)."""
         locales, listo, hecho = self.almacen.tareas(), self.estados["listo"].lower(), self.estados["hecho"].lower()
         out = []
-        for it in self._items():
+        for it in (items if items is not None else self._items()):
             tid = self._tid(it["key"])
             loc = locales.get(tid)
             nombre = (it.get("estado") or "").strip()

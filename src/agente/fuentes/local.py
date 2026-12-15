@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +39,28 @@ def _utc() -> datetime:
 
 def ahora() -> str:
     return _utc().isoformat(timespec="seconds")
+
+
+_VIVO: dict = {}                      # fuente -> (cuando, lo que se leyo en vivo): memoria del proceso de la interfaz
+VIVO_MAX = 900                        # segundos: pasado esto se vuelve a lo guardado
+
+
+def recordar_vivo(clave: str, datos) -> None:
+    """La interfaz monta /work de solo lectura: lo que lee EN VIVO en un Refresh no puede guardarlo. Lo recuerda en memoria para que la lectura
+    automatica de los 15 s siguientes no vuelva a lo viejo mientras el agente (ocupado en una corrida) aun no ha sincronizado su almacen."""
+    _VIVO[clave] = (time.time(), datos)
+
+
+def vivo_vigente(clave: str, meta: dict):
+    """Lo ultimo leido en vivo, si es mas reciente que la ultima sincronizacion del agente y no es muy viejo; si no, None (manda el almacen)."""
+    v = _VIVO.get(clave)
+    if not v or time.time() - v[0] > VIVO_MAX:
+        return None
+    try:                                                   # `ahora()` es UTC sin zona
+        sinc = datetime.fromisoformat(str(meta.get("sincronizado"))).replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return v[1]
+    return None if sinc >= v[0] else v[1]
 
 
 class Local:

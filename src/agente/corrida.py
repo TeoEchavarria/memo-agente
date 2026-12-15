@@ -85,6 +85,11 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 break
             r = _trabajar(cfg, api, pol, sistema, t, cid, min(usd_corrida - usd, usd_corrida))
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
+            if hasattr(api, "anotar_gasto"):                    # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
+                try:
+                    api.anotar_gasto(t["id"], r["usd"])
+                except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
+                    log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -109,7 +114,31 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                                tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
         except Exception as e:  # noqa: BLE001
             log.error("no pude cerrar la corrida %s: %s", cid, e)
+    if estado == "ok" and hechas and not errores:
+        _encadenar(cfg, api)
     return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4)}
+
+
+def _encadenar(cfg: Config, api) -> None:
+    """Modo autonomo: si una epica sigue teniendo una tarea por soltar, pide otra corrida enseguida (cada tarea parte de lo ya mergeado de la anterior). Con un
+    maximo de corridas seguidas por tanda; cualquier parada (pregunta, fallo, tope, entrega sin validar) hace que `autopilot_pendiente` sea falso y se corte."""
+    from . import autopilot, declaracion
+    ruta = cfg.workdir / "autopilot-cadena.json"
+    try:
+        hay = bool(getattr(api, "autopilot_pendiente", lambda: False)())
+        n = int(json.loads(ruta.read_text(encoding="utf-8")).get("n", 0)) if ruta.is_file() else 0
+        if not hay:
+            ruta.unlink(missing_ok=True)                    # tanda terminada: la siguiente empieza de cero
+            return
+        if n >= autopilot.MAX_ENCADENADAS:
+            log.warning("autopilot: %d corridas seguidas; se detiene hasta la siguiente corrida manual o programada", n)
+            ruta.unlink(missing_ok=True)
+            return
+        ruta.write_text(json.dumps({"n": n + 1}), encoding="utf-8")
+        declaracion.pedir_corrida(cfg.ajustes_dir, "memo_agent")
+        log.info("autopilot: queda trabajo en una epica, corrida encadenada %d", n + 1)
+    except Exception as e:  # noqa: BLE001 - encadenar es opcional: nunca debe romper la corrida
+        log.warning("autopilot: no pude encadenar: %s", e)
 
 
 def _tope_ok(api: MemoAPI) -> bool:

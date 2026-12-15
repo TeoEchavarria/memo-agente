@@ -448,6 +448,7 @@ a.name-cell { color: var(--link); }
 .conv { display: grid; gap: 6px; border-left: 2px solid var(--line); padding-left: 12px; }
 .bub { max-width: 92%; border-radius: 8px; background: var(--card-2); }
 .bub.me { justify-self: end; background: rgba(122, 184, 245, .12); }
+.bub.pend { outline: 1px dashed var(--muted); outline-offset: -1px; }                 /* tu respuesta ya llego, el agente aun no la ha trabajado */
 .bub > summary, .msg > summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; border-radius: 6px; }
 .bub > summary::-webkit-details-marker, .msg > summary::-webkit-details-marker { display: none; }
 .bub .who, .msg .who { min-width: 44px; color: var(--muted); font-size: 12px; font-weight: 500; }
@@ -568,3 +569,11 @@ a.name-cell { color: var(--link); }
 .prog { display: inline-flex; align-items: center; gap: 6px; } .prog .bar { width: 56px; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; display: inline-block; }
 .prog .bar span { display: block; height: 100%; background: var(--ok); }
 .epic-head .uh { position: static; border-bottom: 0; }
+
+/* autopilot of an epic */
+.ap-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.ap-row .cap { width: 56px; padding: 1px 4px; font: inherit; font-size: 12px; }
+.ap-status { font-size: 12px; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.ap-status.running { color: var(--run); } .ap-status.paused, .ap-status.capped { color: var(--warn); } .ap-status.done { color: var(--ok); }
+.ap-chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(122, 184, 245, .15); color: var(--run); font-size: 11px; }
+.ap-chip.paused, .ap-chip.capped { background: var(--warn-bg); color: var(--warn); } .ap-chip.done { background: var(--ok-bg); color: var(--ok); }

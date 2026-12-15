@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import catalogo as CT, consulta, declaracion, entrega, proyectos, repos, secretos
+from . import autopilot, catalogo as CT, consulta, declaracion, entrega, proyectos, repos, secretos
 from . import jobs as J
 from . import github
 from .hilos import Hilos
@@ -162,7 +162,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
-                                 "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""),
+                                 "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
                                  "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else ""})
     try:
@@ -268,10 +268,17 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
         out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
-                    "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"],
+                    "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
                     "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
+    conf = autopilot.cargar(d)
+    por_id = {r["id"]: r for r in out}
+    for r in out:                                                   # modo autonomo: el estado de cada epica, derivado de sus tareas y su gasto
+        if r["epic"]:
+            hijas = [{"id": h["id"], "estado": h["store_state"], "awaiting": h["awaiting"], "fallos": h["failures"], "gasto": h["spent"], "num": autopilot.numero(h["url"]),
+                      "fuera": h["store_state"] == "fuera"} for h in (por_id[i] for i in r["children"])]
+            r["autopilot"] = autopilot.estado_epica(hijas, conf.get(r["content_id"]), act["max_failures"])
     out.sort(key=lambda r: (orden[r["state"]], -(_ts(r["updated"]))))
     return {"requests": out, "sources": act["sources"], "last_trigger": act["last_trigger"]}
 
@@ -345,7 +352,29 @@ def solicitud_detalle(d: Path, env: dict, semillas: Path, proyecto: str, tid: st
     from .hilos import Hilos
     hilos = Hilos(Path(env.get("WORKDIR", "/work")) / "hilos")
     ms = hilos.leer(proyecto, tid, 200)
+    ms += _respuestas_sin_espejar(d, env, semillas, tid, ms)
     return {"id": tid, "ficha": hilos.ficha(proyecto, tid), "messages": ms}
+
+
+def _respuestas_sin_espejar(d: Path, env: dict, semillas: Path, tid: str, ms: list[dict]) -> list[dict]:
+    """Tu respuesta desde la pantalla ya esta en el almacen de la fuente (el agente la sincroniza al instante), pero el hilo solo la copia cuando el
+    agente VUELVE a trabajar el ticket: si esta frenado (tope de tokens por hora, otra corrida), no se veria. Aqui se muestra ya, marcada como pendiente."""
+    try:
+        from . import fuentes as F
+        f = next((f for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista if getattr(f, "almacen", None) is not None and f.almacen.get(tid)), None)
+        if f is None:
+            return []
+        ya = {(m.get("de"), m.get("texto")) for m in ms}
+        out = []
+        for m in f.almacen.mensajes(tid):
+            texto = str(m.get("texto", ""))[:4000]
+            if m.get("rol") in ("usuario", "user", "teo") and texto and ("usuario", texto) not in ya:
+                cuando = str(m.get("creado") or "")
+                out.append({"t": cuando if "+" in cuando or cuando.endswith("Z") else cuando + "+00:00", "de": "usuario", "tipo": "respuesta", "texto": texto,
+                            "resumen": "Your answer · received, the agent will continue", "pendiente": True})
+        return out
+    except Exception:  # noqa: BLE001 - es un adorno de la pantalla: nunca tumba el detalle del hilo
+        return []
 
 
 def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
@@ -442,6 +471,31 @@ def promover_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo:
     _CACHE_AHEAD.pop((r.repo, cad[i - 1].nombre, destino), None)
     log.info("promoted %s %s -> %s", r.repo, cad[i - 1].nombre, destino)
     return {"ok": True, **res, "from": cad[i - 1].nombre, "to": destino}
+
+
+def fijar_autopilot(d: Path, env: dict, semillas: Path, proyecto: str, rid: str, cuerpo: dict) -> dict:
+    """Enciende o apaga el modo autonomo de una epica y fija su tope de gasto. Al encenderlo pide una corrida para que empiece en segundos."""
+    if proyecto not in proyectos.cargar_proyectos(semillas, d):
+        raise Falta("Project not found.")
+    epica = next((r for r in solicitudes(d, env, semillas, proyecto)["requests"] if r["id"] == rid), None)
+    if epica is None:
+        raise Falta("Request not found.")
+    if not epica["epic"] or not epica["content_id"]:
+        raise ValueError("Autopilot works on an epic (an item with sub-tasks): pick an epic.")
+    if not isinstance(cuerpo.get("active"), bool):
+        raise ValueError("Say whether autopilot is on or off.")
+    previo = autopilot.cargar(d).get(epica["content_id"], {})
+    tope = cuerpo.get("cap_usd", previo.get("tope_usd", autopilot.TOPE_DEFECTO))
+    autopilot.guardar(d, epica["content_id"], cuerpo["active"], tope, proyecto)
+    despierta = False
+    if cuerpo["active"]:
+        try:
+            despierta = bool(job_correr(d, semillas, "memo_agent"))
+        except (ValueError, Falta, OSError):
+            despierta = False
+    log.info("autopilot %s on %s/%s", "on" if cuerpo["active"] else "off", proyecto, rid)
+    nuevo = next(r for r in solicitudes(d, env, semillas, proyecto)["requests"] if r["id"] == rid)
+    return {"ok": True, "autopilot": nuevo["autopilot"], "woken": despierta}
 
 
 def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
@@ -910,6 +964,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, ambientes_proyecto(d, env, semillas, m.group(1))
             if m and m.group(2) == "promote" and metodo == "POST":
                 return 200, promover_proyecto(d, env, semillas, m.group(1), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/epics/([A-Za-z0-9_-]{1,64})/autopilot", ruta)
+            if m and metodo == "PUT":
+                return 200, fijar_autopilot(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/events", ruta)
             if m and metodo == "GET":
                 return 200, eventos_proyecto(d, env, semillas, m.group(1))

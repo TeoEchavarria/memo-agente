@@ -105,3 +105,14 @@ auto-merge por rama hace el resto: entra a la rama de entrada y promueve en casc
 
 En un tablero, **mover la tarjeta a `Done` teniendo un PR entregado cuenta como validar** (lo mismo da hacerlo en GitHub que con *Looks good* en la interfaz): el agente lo reconoce al sincronizar y cierra el hilo
 (y mergea si la rama tiene auto-merge). La interfaz no escribe en el almacén local (volumen de solo lectura), por eso validar solo mueve la tarjeta y pide sincronizar.
+
+### Autopilot por épica (iterar sin tocar `Ready`)
+En la cabecera de una **épica** (panel derecho de Threads) hay un interruptor **Autopilot** con su tope de gasto (por defecto US$5, editable, máx. US$100). Apagado por defecto. Encendido, el agente recorre
+**las tareas que ya existen** de la épica **una a la vez y en orden de número de issue**, sin que las muevas a `Ready`: suelta la siguiente (la mueve a `Ready` en el tablero, se ve), la trabaja, y cuando termina
+otra corrida encadenada (≈5 s, máximo 20 seguidas por tanda) toma la siguiente, partiendo de lo ya mergeado de la anterior. No crea issues: si ve trabajo extra necesario lo deja como un comentario
+(**Suggested follow-ups**) en la épica.
+
+Se **pausa** (y lo dice en la cabecera de la épica) cuando: una tarea pregunta (retoma esa misma al responder), una entrega espera tu validación (con **Auto-validate** encendido no espera), una tarea falla más de una vez,
+o el gasto acumulado de la épica llega al tope (lo comenta una vez en la épica; subir el tope la reanuda). Se **detiene** al terminar todas. Los topes globales por corrida, hora y día siguen valiendo, y las ramas sin
+auto-merge (p. ej. `main`) nunca reciben nada sin tu autorización. El estado de cada épica se deriva de sus tareas y del gasto anotado por tarea (`gasto_usd`); la configuración vive en `/ajustes/autopilot.json`
+y la escribe `PUT /api/settings/projects/<id>/epics/<id>/autopilot` `{active, cap_usd}` (cabecera de confirmación; al encender pide una corrida).

@@ -94,7 +94,8 @@ def prompt_agente(t: dict, sol, plan: dict | None, contexto: str, nota_mem: str,
          + ("This task was REJECTED: do not carry out the action; read the note and propose something else or close it.\n" if sol_estado(t) == "rechazada" else "")
          + "REPLY BRIEFLY and fill the structured fields: `tema` (the request's topic in at most 50 characters, e.g. 'Categorias del reloj'), `resumen` (ONE sentence for a person: what changed), "
          "`cambios` (at most 4 short bullets), `avisos` (what the person must know because you could not verify it, e.g. 'not compiled or tested'), `supuestos` (choices you made on your own) "
-         "and `verificar` (one line on how to check it). Keep `mensaje` under 600 characters: the detail lives in the pull request.\n"
+         "and `verificar` (one line on how to check it). If you see necessary extra work that is NOT part of this task, do not do it: list it in `siguientes` (at most 3 short items). "
+         "Keep `mensaje` under 600 characters: the detail lives in the pull request.\n"
          + "PREFER FINISHING. The result is a draft pull request, which is reversible: make the best choice, finish, and state your assumptions in your reply. "
          "Use `espera_usuario` only if you cannot make any progress at all, and `necesita_ok` only for an action that leaves the machine.\n"
          + _otros_repos(sol, v)

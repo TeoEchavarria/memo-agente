@@ -7,7 +7,8 @@ espera() {  # metodo ruta codigo_esperado
   if [ "$got" = "$3" ]; then echo "ok    $1 $2 -> $got"; else echo "FALLA $1 $2 -> $got (esperaba $3)"; fallos=$((fallos+1)); fi
 }
 espera GET  /                                   200
-espera GET  /api/mlflow/health                  404   # MLflow ya no forma parte del proyecto
+espera PUT  /api/settings/projects/web/epics/x/autopilot 403   # encender el modo autonomo de una epica sin la cabecera X-Requested-With
+espera GET  /api/mlflow/health                 404   # MLflow ya no forma parte del proyecto
 espera POST /api/memo/tareas                    403   # Memo: solo lectura
 espera PUT  /api/memo/config                    403
 espera DELETE /api/memo/memoria/x               403

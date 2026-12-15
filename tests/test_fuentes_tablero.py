@@ -298,6 +298,39 @@ def test_la_vista_en_vivo_de_la_interfaz_tambien_trae_todo_el_tablero(gh, monkey
     assert res["estados"][0] == "Backlog"
 
 
+def test_tras_un_refresh_la_lectura_automatica_no_vuelve_a_lo_viejo_mientras_el_agente_no_sincroniza(gh, monkeypatch):
+    p, f = gh
+    _con_backlog(p)
+    p.item("[fime] Vieja", estado="Backlog")
+    f.sincronizar()                                                       # el almacen del agente conoce solo una
+    p.item("[fime] Nueva", estado="Backlog")                              # aparece en GitHub despues (el agente esta ocupado en una corrida y no sincroniza)
+    assert [i["titulo"] for i in f.tareas()["items"]] == ["[fime] Vieja"]
+    with monkeypatch.context() as m:
+        m.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
+        assert {i["titulo"] for i in f.tareas(sincronizar=True)["items"]} == {"[fime] Vieja", "[fime] Nueva"}      # Refresh: lectura en vivo
+        assert {i["titulo"] for i in f.tareas()["items"]} == {"[fime] Vieja", "[fime] Nueva"}                      # la de los 15 s siguientes NO la pierde
+    import time
+    time.sleep(1.1)                                                       # `ahora()` tiene precision de segundos
+    f.sincronizar()                                                       # cuando el agente sincroniza, manda su almacen otra vez
+    assert {i["titulo"] for i in f.tareas()["items"]} == {"[fime] Vieja", "[fime] Nueva"}
+    from agente.fuentes import local
+    assert local.vivo_vigente(f.id, f.almacen.meta()) is None
+
+
+def test_la_lectura_en_vivo_recordada_caduca(gh, monkeypatch):
+    p, f = gh
+    _con_backlog(p)
+    p.item("[fime] Vieja", estado="Backlog")
+    f.sincronizar()
+    p.item("[fime] Nueva", estado="Backlog")
+    from agente.fuentes import local
+    with monkeypatch.context() as m:
+        m.setattr(type(f.almacen), "modificar", lambda self, fn: (_ for _ in ()).throw(PermissionError("ro")))
+        f.tareas(sincronizar=True)
+    monkeypatch.setattr(local, "VIVO_MAX", -1)                            # pasado el limite se vuelve a lo guardado
+    assert [i["titulo"] for i in f.tareas()["items"]] == ["[fime] Vieja"]
+
+
 def test_las_epicas_y_sus_tareas_se_guardan_con_su_jerarquia(gh):
     p, f = gh
     _con_backlog(p)
@@ -370,3 +403,107 @@ def test_una_tarjeta_con_pr_movida_a_done_cuenta_como_validada_y_cierra_el_hilo_
     p.items[k]["estado"] = "Done"
     f.sincronizar()
     assert cerradas == [tid]
+
+
+# ------------------------------------------------------------------ modo autonomo por epica
+def _epica_con_hijas(p, f, n=3, activo=True, tope=5.0):
+    from agente import autopilot
+    _con_backlog(p)
+    epica = p.item("[fime] Epica", estado="Backlog")
+    hijas = [p.item(f"[fime] Tarea {k + 1}", estado="Backlog") for k in range(n)]
+    p.items[epica]["content"]["subIssuesSummary"] = {"total": n, "completed": 0}
+    for hi in hijas:
+        p.items[hi]["content"]["parent"] = {"id": p.items[epica]["content"]["id"]}
+    if activo is not None:
+        autopilot.guardar(f.cfg.ajustes_dir, p.items[epica]["content"]["id"], activo, tope, "fime")
+    f.sincronizar()
+    return epica, hijas
+
+
+def _tid(f, titulo):
+    return next(k for k, v in f.almacen.tareas().items() if v["titulo"] == titulo)
+
+
+def test_el_autopilot_suelta_una_tarea_a_la_vez_en_orden_y_la_mueve_a_ready(gh):
+    p, f = gh
+    epica, hijas = _epica_con_hijas(p, f)
+    pend = f.pendientes()
+    assert [x["titulo"] for x in pend] == ["[fime] Tarea 1"]                                       # solo la primera, en orden de numero de issue
+    assert p.items[hijas[0]]["estado"] == "Ready" and p.items[hijas[1]]["estado"] == "Backlog"      # y se ve en el tablero
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea 1"]                             # con una en marcha no se suelta otra
+    assert p.items[hijas[1]]["estado"] == "Backlog" and p.items[epica]["estado"] == "Backlog"      # la epica misma nunca se trabaja
+
+
+def test_sin_autopilot_las_hijas_en_backlog_no_se_tocan(gh):
+    p, f = gh
+    _, hijas = _epica_con_hijas(p, f, activo=None)
+    assert f.pendientes() == [] and all(p.items[h]["estado"] == "Backlog" for h in hijas) and f.autopilot_pendiente() is False
+    _, hijas2 = _epica_con_hijas(p, f, activo=False)
+    assert f.pendientes() == [] and f.autopilot_pendiente() is False                                  # apagado explicitamente: igual
+
+
+def test_con_auto_validar_sigue_con_la_siguiente_y_sin_el_se_pausa_hasta_que_valides(gh):
+    p, f = gh
+    f.al_validar = lambda t: None
+    epica, hijas = _epica_con_hijas(p, f)
+    pr = "https://github.com/u/fime/pull/9"
+    tid = _tid(f, "[fime] Tarea 1")
+    f.pendientes()
+    f.resultado(tid, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": [pr]})              # entregada SIN auto-validar: queda en In review
+    assert f.pendientes() == [] and f.autopilot_pendiente() is False and p.items[hijas[1]]["estado"] == "Backlog"      # pausada hasta que valides
+    p.items[hijas[0]]["estado"] = "Done"                                                                  # la validas (moviendola a Done)
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea 2"] and p.items[hijas[1]]["estado"] == "Ready"   # y sigue sola
+    f.resultado(_tid(f, "[fime] Tarea 2"), {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": [pr], "auto_validar": True})
+    assert p.items[hijas[1]]["estado"] == "Done" and f.autopilot_pendiente() is True                     # con auto-validar no espera: queda la 3 por soltar
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea 3"]
+
+
+def test_el_autopilot_para_ante_una_pregunta_y_reanuda_al_responder(gh):
+    p, f = gh
+    epica, hijas = _epica_con_hijas(p, f)
+    f.pendientes()
+    tid = _tid(f, "[fime] Tarea 1")
+    f.resultado(tid, {"estado": "espera_usuario", "mensaje": "¿Cual archivo?", "avance": False})
+    assert f.pendientes() == [] and f.autopilot_pendiente() is False and p.items[hijas[1]]["estado"] == "Backlog"      # no sigue con otra mientras espera tu respuesta
+    p.comentar(hijas[0], "Categorias.kt")                                                                              # respondes
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea 1"]                                                  # el agente retoma ESA tarea, no salta a otra
+
+
+def test_el_tope_de_la_epica_la_para_avisa_una_sola_vez_y_subirlo_la_reanuda(gh):
+    from agente import autopilot
+    p, f = gh
+    epica, hijas = _epica_con_hijas(p, f, tope=5.0)
+    f.pendientes()
+    t1 = _tid(f, "[fime] Tarea 1")
+    f.anotar_gasto(t1, 3.0)
+    f.anotar_gasto(t1, 2.5)
+    f.resultado(t1, {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": ["https://github.com/u/fime/pull/9"], "auto_validar": True})
+    assert f.pendientes() == [] and f.pendientes() == [] and p.items[hijas[1]]["estado"] == "Backlog"                  # US$5.50 >= tope: no suelta la 2
+    avisos = [c["body"] for c in p.items[epica]["content"]["comments"]["nodes"] if "Autopilot paused" in c["body"]]
+    assert len(avisos) == 1 and "Reached the cap" in avisos[0]                                                            # lo dice en la epica, una sola vez
+    autopilot.guardar(f.cfg.ajustes_dir, p.items[epica]["content"]["id"], True, 10.0, "fime")                           # subes el tope
+    assert [x["titulo"] for x in f.pendientes()] == ["[fime] Tarea 2"]
+
+
+def test_las_sugerencias_del_agente_quedan_como_comentario_en_la_epica_sin_crear_issues(gh):
+    p, f = gh
+    epica, hijas = _epica_con_hijas(p, f)
+    f.pendientes()
+    antes = len(p.items)
+    f.resultado(_tid(f, "[fime] Tarea 1"), {"estado": "hecha", "mensaje": "Listo", "avance": True, "prs": ["https://github.com/u/fime/pull/9"],
+                                              "siguientes": ["Migrar los datos viejos", "  ", "Documentar el esquema"]})
+    com = [c["body"] for c in p.items[epica]["content"]["comments"]["nodes"] if "Suggested follow-ups" in c["body"]]
+    assert len(com) == 1 and "- Migrar los datos viejos" in com[0] and "- Documentar el esquema" in com[0] and "Tarea 1" in com[0]
+    assert len(p.items) == antes                                                                                           # no crea issues: solo comenta
+
+
+def test_el_gasto_se_acumula_por_tarea_y_se_ve_en_la_fila(gh):
+    p, f = gh
+    _con_backlog(p)
+    p.item("[fime] Algo", estado="Ready")
+    f.sincronizar()
+    tid = next(iter(f.almacen.tareas()))
+    f.anotar_gasto(tid, 0.4)
+    f.anotar_gasto(tid, 0.25)
+    f.anotar_gasto(tid, 0)
+    assert f.tareas()["items"][0]["gasto"] == 0.65

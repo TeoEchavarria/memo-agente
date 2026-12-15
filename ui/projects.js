@@ -139,7 +139,7 @@ function msgHtml(m) {
 
 function bubbleHtml(m, key, open) {
   const me = m.de === "usuario";
-  return `<details class="bub ${me ? "me" : "ag"}" data-mk="${esc(key)}" ${open ? "open" : ""}><summary><span class="who">${esc(me ? "You" : whoOf(m.de))}</span><span class="t">${esc(m.resumen)}</span><span class="when">${esc(fmtAgo(parseFecha(m.t)))}</span></summary>
+  return `<details class="bub ${me ? "me" : "ag"}${m.pendiente ? " pend" : ""}" data-mk="${esc(key)}" ${open || m.pendiente ? "open" : ""}><summary><span class="who">${esc(me ? "You" : whoOf(m.de))}</span><span class="t">${esc(m.resumen)}</span><span class="when">${esc(fmtAgo(parseFecha(m.t)))}</span></summary>
     <div class="md">${md(m.texto)}</div></details>`;
 }
 
@@ -228,13 +228,22 @@ async function pageProject(id, query) {
   };
   const leftCard = (r, hijo) => `<div class="th ${r.epic ? "epic" : ""} ${hijo ? "kid" : ""} ${r.id === SEL ? "sel" : ""} ${needsYou(r) ? "need" : ""}" role="button" tabindex="0" data-sel="${esc(r.id)}">
     <div class="t">${r.epic ? `<button type="button" class="chev ${OPENEP.has(r.id) ? "open" : ""}" data-toggle="${esc(r.id)}" aria-label="${OPENEP.has(r.id) ? "Collapse" : "Expand"} the epic" aria-expanded="${OPENEP.has(r.id)}">${ICON.caret}</button>` : ""}${esc(r.title)}</div>
-    <div class="m">${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}${r.epic ? progress(r) : `<span class="muted small">${r.prs.length ? r.prs.length + (r.prs.length === 1 ? " PR" : " PRs") : "no PR yet"}</span>`}${extLink(r.url, "Open the ticket")}</div></div>`;
+    <div class="m">${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${stChip(r)}${r.epic ? progress(r) + (r.autopilot && r.autopilot.active ? `<span class="chip ap-chip ${r.autopilot.status}" title="Autopilot: ${esc(r.autopilot.reason)}">${r.autopilot.status === "running" ? '<span class="spin" aria-hidden="true"></span> ' : ""}auto</span>` : "") : `<span class="muted small">${r.prs.length ? r.prs.length + (r.prs.length === 1 ? " PR" : " PRs") : "no PR yet"}</span>`}${extLink(r.url, "Open the ticket")}</div></div>`;
   const leftTree = (r) => leftCard(r, false) + (r.epic && OPENEP.has(r.id) ? `<div class="kids">${kids(r).filter(visible).map((k) => leftCard(k, true)).join("") || '<div class="muted small kid-none">No tasks match.</div>'}</div>` : "");
+  /* Modo autonomo: el agente recorre las tareas de la epica una tras otra hasta terminar, pararse o llegar al tope de gasto. */
+  const autopilotRow = (r) => {
+    const a = r.autopilot;
+    if (!a) return "";
+    const estado = { running: `<span class="spin" aria-hidden="true"></span> ${esc(a.reason)}`, paused: `⏸ ${esc(a.reason)}`, capped: `⏸ ${esc(a.reason)}`, done: `✓ ${esc(a.reason)}`, idle: "Off: the agent only works what is in Ready." }[a.status] || "";
+    return `<div class="ap-row"><label class="switch mini ${canWrite() ? "" : "off"}" title="The agent works this epic's tasks one after another without you moving them to Ready, up to the cap. It stops at a question, a failure or a delivery you have not validated."><input type="checkbox" data-autopilot="${esc(r.id)}" ${a.active ? "checked" : ""} ${canWrite() ? "" : "disabled"}><span class="knob"></span><span>Autopilot</span></label>
+      <span class="small muted">Spent $${a.spent.toFixed(2)} of $<input class="cap" type="number" min="1" max="100" step="1" value="${a.cap}" data-cap="${esc(r.id)}" aria-label="Spending cap in US dollars" ${canWrite() ? "" : "disabled"}></span>
+      <span class="ap-status ${a.status}">${estado}</span></div>`;
+  };
   const epicCard = (r) => {
     const cuenta = new Map();
     kids(r).forEach((k) => cuenta.set(stLabel(k), (cuenta.get(stLabel(k)) || 0) + 1));
     return `<article class="up epic-head" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${r.key ? `<span class="chip mono">${esc(r.key)}</span>` : ""}${extLink(r.url, "Open the epic")}</div>
-      <div class="r2">${progress(r)} <span class="muted small">${[...cuenta].map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}</span></div></div></article>`;
+      <div class="r2">${progress(r)} <span class="muted small">${[...cuenta].map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}</span></div>${autopilotRow(r)}</div></article>`;
   };
 
   const spinning = (txt) => `<div class="req-sent busy"><span class="spin" aria-hidden="true"></span> ${esc(txt)}</div>`;
@@ -497,7 +506,34 @@ async function pageProject(id, query) {
       finally { btn.disabled = false; }
     };
   }
+  const setAutopilot = async (rid, active, cap) => {
+    const body = { active };
+    if (cap != null) body.cap_usd = cap;
+    try {
+      const out = await S.put(`${base}/epics/${enc(rid)}/autopilot`, body);
+      const r = byId(rid);
+      if (r) r.autopilot = out.autopilot;
+      toast(active ? "Autopilot on. The agent starts in a few seconds." : "Autopilot off.");
+    } catch (e) { toast(e.message, "bad"); }
+    draw(true);
+    load(false);
+  };
   view.addEventListener("change", async (ev) => {
+    const ap = ev.target.closest("[data-autopilot]"), capEl = ev.target.closest("[data-cap]");
+    if (ap) {
+      const rid = ap.dataset.autopilot, on = ap.checked, r = byId(rid), cap = Number((r && r.autopilot && r.autopilot.cap) || 5);
+      if (!on) { setAutopilot(rid, false, null); return; }
+      ap.checked = false;                                                       // gasta dinero y mergea sin preguntar: primero se confirma
+      confirmBox("Turn on autopilot", `The agent will work <strong>${esc(r ? r.title : "this epic")}</strong>'s tasks one after another, up to <strong>$${cap.toFixed(2)}</strong>, without you moving them to Ready.
+        ${(p.auto_validate ? "Deliveries are validated automatically when their checks pass" : "It pauses after each delivery until you validate it (turn on Auto-validate to skip that)")} and branches with auto-merge receive the changes without asking. It stops at a question, a failure or the cap.`, "Turn on", async () => { await setAutopilot(rid, true, null); });
+      return;
+    }
+    if (capEl) {
+      const rid = capEl.dataset.cap, v = Number(capEl.value), r = byId(rid);
+      if (!(v > 0 && v <= 100)) { toast("The cap must be between 1 and 100 US dollars.", "bad"); draw(true); return; }
+      await setAutopilot(rid, !!(r && r.autopilot && r.autopilot.active), v);
+      return;
+    }
     if (ev.target.id === "autovalidate") {
       const on = ev.target.checked;
       try {

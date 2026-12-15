@@ -426,6 +426,22 @@ def test_detalle_de_una_solicitud_trae_ficha_y_titulares(srv, monkeypatch):
     assert c.get("/projects/fime/requests/g-nope").json()["ficha"] is None
 
 
+def test_tu_respuesta_sale_en_el_hilo_aunque_el_agente_aun_no_haya_vuelto_a_trabajar_el_ticket(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    arch = d / "work" / "fuentes" / "google.json"
+    datos = json.loads(arch.read_text())
+    datos["mensajes"]["g-C3"] = [{"rol": "agente", "texto": "¿Cual archivo?", "creado": "2026-12-11T11:00:00"},
+                                 {"rol": "usuario", "texto": "Categorias.kt", "creado": "2026-12-11T11:05:00"}]
+    arch.write_text(json.dumps(datos))
+    ms = c.get("/projects/fime/requests/g-C3").json()["messages"]                  # el hilo en disco aun no la tiene
+    assert [m["texto"] for m in ms] == ["Categorias.kt"] and ms[0]["pendiente"] and ms[0]["de"] == "usuario" and ms[0]["t"].endswith("+00:00")
+    from agente.hilos import Hilos
+    Hilos(d / "work" / "hilos").espejar("fime", "g-C3", [{"rol": "usuario", "texto": "Categorias.kt"}])      # cuando el agente la copia, no se duplica
+    ms = c.get("/projects/fime/requests/g-C3").json()["messages"]
+    assert [m["texto"] for m in ms] == ["Categorias.kt"] and not ms[0].get("pendiente")
+
+
 def test_responder_desde_la_interfaz_escribe_en_la_fuente_y_despierta_al_agente(srv, monkeypatch):
     c, d = srv()
     llamadas = _montar_solicitudes(c, d, monkeypatch)
@@ -652,3 +668,46 @@ def test_el_proyecto_guarda_auto_validate_y_lo_conserva_al_guardar_otras_cosas(s
     assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}], "auto_validate": True}, headers=H).json()["projects"][0]["auto_validate"] is True
     assert c.get("/projects").json()["projects"][0]["auto_validate"] is True                                  # sobrevive a recargar
     assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H).json()["projects"][0]["auto_validate"] is False       # apagado por defecto
+
+
+def _actividad_con_epica(monkeypatch, gastos=(0.0, 0.0), estados=("fuera", "fuera")):
+    def fila(i, titulo, **kw):
+        base = {"id": i, "source": "gh", "title": titulo, "project": "fime", "repo": "fime", "size": "s", "state": "fuera", "state_label": "", "awaiting": None, "prs": [], "question": "",
+                "updated": "2026-12-14T10:00:00", "summary": "", "url": "", "native": "Backlog", "spent": 0.0, "failures": 0, "content_id": "", "parent_content": "",
+                "children_total": 0, "children_done": 0, "attempts": 0, "last_run": None, "unknown_project": None}
+        return {**base, **kw}
+    tareas = [fila("gh-e", "Epica", content_id="I_e", children_total=2, url="https://github.com/u/fime/issues/1"),
+              fila("gh-a", "Tarea A", content_id="I_a", parent_content="I_e", url="https://github.com/u/fime/issues/3", spent=gastos[0], state=estados[0]),
+              fila("gh-b", "Tarea B", content_id="I_b", parent_content="I_e", url="https://github.com/u/fime/issues/2", spent=gastos[1], state=estados[1])]
+    monkeypatch.setattr(ajustes, "actividad", lambda d, env, semillas, sync=False: {"tasks": tareas, "sources": [], "last_trigger": None, "max_failures": 2})
+
+
+def test_el_autopilot_de_una_epica_se_enciende_con_tope_y_se_ve_su_estado_y_gasto(srv, monkeypatch):
+    c, d = srv()
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    _actividad_con_epica(monkeypatch, gastos=(1.25, 0.5))
+    ep = {r["id"]: r for r in c.get("/projects/fime/requests").json()["requests"]}["gh-e"]
+    assert ep["epic"] and ep["autopilot"]["status"] == "idle" and ep["autopilot"]["spent"] == 1.75 and not ep["autopilot"]["active"]        # apagado por defecto
+    assert c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 5}).status_code == 403                             # exige la cabecera
+    r = c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 5}, headers=H)
+    assert r.status_code == 200 and r.json()["woken"] is True
+    a = r.json()["autopilot"]
+    assert a["active"] and a["cap"] == 5.0 and a["status"] == "running" and a["libre"] and a["siguiente"] == "gh-b"                          # por numero de issue: #2 antes que #3
+    assert ajustes.autopilot.cargar(d)["I_e"] == {"activo": True, "tope_usd": 5.0, "proyecto": "fime"}
+    assert any(json.loads(p.read_text()).get("job") == "memo_agent" for p in (d / "pedidos").glob("*.json"))                          # arranca en segundos
+    c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 1.5}, headers=H)                                       # tope por debajo de lo gastado
+    assert {r["id"]: r for r in c.get("/projects/fime/requests").json()["requests"]}["gh-e"]["autopilot"]["status"] == "capped"
+    assert c.put("/projects/fime/epics/gh-e/autopilot", json={"active": False}, headers=H).json()["autopilot"]["status"] == "idle"        # apagar conserva el tope
+    assert ajustes.autopilot.cargar(d)["I_e"]["tope_usd"] == 1.5
+
+
+def test_el_autopilot_valida_lo_que_recibe(srv, monkeypatch):
+    c, d = srv()
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    _actividad_con_epica(monkeypatch)
+    for cuerpo in ({"active": True, "cap_usd": 0}, {"active": True, "cap_usd": 500}, {"active": True, "cap_usd": "mucho"}, {"cap_usd": 5}, {"active": "si"}):
+        assert c.put("/projects/fime/epics/gh-e/autopilot", json=cuerpo, headers=H).status_code == 400, cuerpo
+    assert c.put("/projects/fime/epics/gh-a/autopilot", json={"active": True}, headers=H).status_code == 400                      # solo una epica
+    assert c.put("/projects/fime/epics/gh-nada/autopilot", json={"active": True}, headers=H).status_code == 404
+    assert c.put("/projects/nada/epics/gh-e/autopilot", json={"active": True}, headers=H).status_code == 404
+    assert ajustes.autopilot.cargar(d) == {}                                                                                      # nada rechazado llego a guardarse
