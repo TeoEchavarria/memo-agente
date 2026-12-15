@@ -255,3 +255,108 @@ def en_ambito(scope: str, login: str, proyecto, tarea: dict | None, m: Modelo) -
     if owner:
         return bool(login) and owner == login
     return any(rol_en(m, login, e) == "lead" for e in eqs)     # sin dueño: a los leads (C2)
+
+
+# ------------------------------------------------------------------ vista del líder técnico (C4, `docs/propuestas/equipos-vista-lider.md`)
+ORDEN_TABLERO = ("pregunta", "revision", "en_curso", "listo")   # claves de `FuenteTablero.estados`; `hecho` no se muestra
+PR_VIEJO_DIAS = 2
+
+
+def _clave_tablero(t: dict) -> str:
+    """Clave del estado del tablero; sin tablero (Google Tasks, Memo) se clasifica por el estado local."""
+    if t.get("state") in ("espera_usuario", "necesita_ok"):
+        return "pregunta"
+    k = t.get("board_key")
+    if k:
+        return k
+    if t.get("state") in ("hecha", "ya_esta"):
+        return "hecho"
+    return "en_curso" if t.get("state") in ("respondida", "aprobada") else "listo"
+
+
+def _dias(desde, ahora: str) -> int | None:
+    from datetime import datetime
+    try:
+        return max(0, (datetime.fromisoformat(str(ahora)[:19]) - datetime.fromisoformat(str(desde)[:19])).days)
+    except (TypeError, ValueError):
+        return None
+
+
+def vista_lider(tareas: list[dict], costes: list[dict], m: Modelo, proyectos: dict, scope: str, desde: str, ahora: str,
+                yo_login: str = "", dias: int = 7) -> dict:
+    """Una columna por persona con lo que la bloquea. Pura: `tareas` son las filas de `actividad()` (ya filtradas por ámbito),
+    `costes` las filas de `costes.jsonl`. Sin dueño → lead del equipo; sin equipo (personal, Google Tasks) → `yo`.
+    Orden: más bloqueadas, PR en revisión más viejo, más carga."""
+    def lideres(pid) -> list[str]:
+        p = proyectos.get(pid) if pid else None
+        eqs = [e for e in getattr(p, "equipos", ()) if e in m.equipos]
+        eqs = [scope] if scope in eqs else eqs
+        return _unicos(x for e in eqs for x in leads(m, e))
+
+    if scope in m.equipos:
+        base = [(x.login, x.rol) for x in m.equipos[scope].miembros]
+    elif scope == MIO:
+        base = [(yo_login, None)] if yo_login else []
+    else:
+        base = [(x.login, x.rol) for e in m.equipos.values() for x in e.miembros]
+    gente: dict[str, dict] = {}
+
+    def persona(login: str, rol=None) -> dict:
+        if login not in gente:
+            p = m.personas.get(login)
+            gente[login] = {"login": login, "name": p.nombre if p else login, "role": rol, "open": 0, "blocked": 0, "in_review": 0,
+                            "oldest_review_days": None, "review_alert": False, "usd": 0.0, "runs": 0, "tasks": []}
+        elif rol and not gente[login]["role"]:
+            gente[login]["role"] = rol
+        return gente[login]
+
+    for login, rol in base:
+        persona(login, rol)
+    lead_scope = (leads(m, scope) or [None])[0] if scope in m.equipos else (yo_login or None)
+    sin_asignar: list[dict] = []
+    dueno_de: dict[str, str] = {}
+    for t in tareas:
+        owner, sin = str(t.get("owner") or "").strip().lower(), False
+        if not owner:
+            ls = lideres(t.get("project"))
+            owner, sin = (ls[0], True) if ls else (yo_login, False)
+        if not owner:
+            continue
+        dueno_de[str(t.get("id"))] = owner
+        k = _clave_tablero(t)
+        if k == "hecho":
+            continue
+        p = persona(owner)
+        edad = _dias(t.get("state_since") or t.get("updated"), ahora)
+        card = {"id": t.get("id"), "title": t.get("title"), "state": t.get("board_state") or k, "key": k, "days": edad,
+                "url": t.get("url"), "pr": t.get("pr"), "project": t.get("project"), "unassigned": sin}
+        p["open"] += 1
+        if k == "pregunta":
+            p["blocked"] += 1
+        elif k == "revision":
+            p["in_review"] += 1
+            if edad is not None and (p["oldest_review_days"] is None or edad > p["oldest_review_days"]):
+                p["oldest_review_days"] = edad
+            card["alert"] = edad is not None and edad > PR_VIEJO_DIAS
+            p["review_alert"] = p["review_alert"] or card["alert"]
+        p["tasks"].append(card)
+        if sin:
+            sin_asignar.append({**card, "lead": owner})
+    del_ambito = {pid for pid, p in proyectos.items() if scope in getattr(p, "equipos", ())} if scope in m.equipos else None
+    for c in costes:
+        if str(c.get("fecha", "")) < desde:
+            continue
+        login = dueno_de.get(str(c.get("tarea_id"))) or str(c.get("owner") or "").strip().lower()
+        if not login or login not in gente or (del_ambito is not None and str(c.get("tarea_id")) not in dueno_de
+                                                 and c.get("proyecto") not in del_ambito):
+            continue
+        gente[login]["usd"] += float(c.get("usd") or 0)
+        gente[login]["runs"] += 1
+    for p in gente.values():
+        p["usd"] = round(p["usd"], 2)
+        p["tasks"].sort(key=lambda x: (ORDEN_TABLERO.index(x["key"]) if x["key"] in ORDEN_TABLERO else 9, -(x["days"] or 0)))
+    gente_ord = sorted(gente.values(), key=lambda p: (-p["blocked"], -(p["oldest_review_days"] or 0) if p["review_alert"] else 0, -p["open"]))
+    return {"scope": scope, "days": dias,
+            "totals": {"people": len(gente_ord), "open": sum(p["open"] for p in gente_ord), "blocked": sum(p["blocked"] for p in gente_ord),
+                       "in_review": sum(p["in_review"] for p in gente_ord), "usd": round(sum(p["usd"] for p in gente_ord), 2)},
+            "people": gente_ord, "unassigned": {"lead": lead_scope, "tasks": sin_asignar}}

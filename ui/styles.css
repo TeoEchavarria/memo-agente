@@ -180,6 +180,25 @@ td.act { white-space: nowrap; text-align: right; }
 .runs-dots .ok { color: var(--ok); } .runs-dots .bad { color: var(--bad); } .runs-dots .idle { color: var(--muted); } .runs-dots .run { color: var(--run); }
 .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 500; background: var(--card-2); color: var(--muted); }
 .pill.ok { background: var(--ok-bg); color: var(--ok); } .pill.bad { background: var(--bad-bg); color: var(--bad); } .pill.warn { background: var(--warn-bg); color: var(--warn); }
+/* Team (C4): one column per person; red = Needs info, amber = PR in review > 2 days; rows that fold on mobile */
+.team-tools { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.team-note { font-size: 12px; }
+.team-cols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: 10px; overflow-x: auto; align-items: start; }
+.team-col { border: 1px solid var(--line, #ddd); border-top: 4px solid var(--line, #ddd); border-radius: 8px; padding: 8px 10px; background: var(--panel, #fff); }
+.team-col.blocked { border-top-color: var(--bad); background: var(--bad-bg); }
+.team-col.amber { border-top-color: var(--warn); }
+.team-col summary { cursor: pointer; list-style: none; }
+.team-col h4 { margin: 10px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #666); }
+.team-col ul { margin: 0; padding: 0; list-style: none; }
+.team-badges { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
+.team-load { height: 6px; background: var(--line, #eee); border-radius: 3px; margin: 4px 0; overflow: hidden; }
+.team-load span { display: block; height: 100%; background: var(--accent, #4a6cf7); }
+.team-card { display: flex; gap: 6px; align-items: baseline; padding: 2px 0; font-size: 13px; }
+.team-card .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-card .age { color: var(--muted, #666); font-variant-numeric: tabular-nums; }
+.team-card.old .age { color: var(--warn); font-weight: 600; }
+.team-unassigned { margin-top: 12px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+@media (max-width: 720px) { .team-cols { grid-auto-flow: row; grid-auto-columns: auto; } }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 4px; font-size: 13px; background: var(--card-2); border: 1px solid var(--line); }
 .badge.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
 .badge.blue { background: #1c3550; color: var(--link); border-color: transparent; }

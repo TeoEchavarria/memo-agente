@@ -108,13 +108,13 @@ class FuenteTablero(Fuente):
             if loc is None:
                 if nombre == listo:
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
-                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, visto=lectura, **dueno)
+                                       estado="nueva", resumen="", accion=None, estado_tablero=nombre, estado_desde=ahora(), visto=lectura, **dueno)
                     nuevas += 1
                 continue
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
-                cambios["estado_tablero"] = nombre
+                cambios.update(estado_tablero=nombre, estado_desde=ahora())     # C4: la «edad» en el estado actual
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
@@ -179,7 +179,8 @@ class FuenteTablero(Fuente):
         mensaje = str(cuerpo.get("mensaje", ""))[:5500]
         self.almacen.mensaje(tarea_id, "agente", mensaje, corrida_id=cuerpo.get("corrida_id"), avance=bool(cuerpo.get("avance")), accion=cuerpo.get("accion"))
         self.almacen.poner(tarea_id, estado=estado, resumen=resumen_de(mensaje), intentos=int(t.get("intentos", 0)) + 1, ultima_corrida=ahora(),
-                           accion=cuerpo.get("accion") if estado == "necesita_ok" else None)
+                           accion=cuerpo.get("accion") if estado == "necesita_ok" else None,
+                           **({"pr": str(cuerpo["pr"])[:300]} if cuerpo.get("pr") else {}))      # C4: el PR entregado, para la vista del lider
         t = self.almacen.get(tarea_id)
         extra = "\n\nReply SI or NO in a comment." if estado == "necesita_ok" else ("\n\nAnswer in a comment." if estado == "espera_usuario" else "")
         destino = {"hecha": "revision", "ya_esta": "hecho", "espera_usuario": "pregunta", "necesita_ok": "pregunta"}[estado]
@@ -192,7 +193,10 @@ class FuenteTablero(Fuente):
             nuevo = self.estados.get(destino)
             if nuevo:
                 self._mover(t, nuevo)
-            self.almacen.poner(tarea_id, estado_tablero=nuevo or self.estados["listo"])      # para no reabrir lo que no movimos
+            final = nuevo or self.estados["listo"]
+            previo = (t.get("estado_tablero") or "").strip().lower()
+            self.almacen.poner(tarea_id, estado_tablero=final,         # para no reabrir lo que no movimos
+                               **({"estado_desde": ahora()} if final.strip().lower() != previo else {}))
         except ErrorFuente as e:                                # el resultado ya quedo guardado; el tablero se reintenta en la proxima vuelta
             log.warning("no pude escribir en %s: %s", self.id, e)
         return {"estado": estado}
@@ -208,11 +212,18 @@ class FuenteTablero(Fuente):
         cerradas = sorted((t for t in ts if t["estado"] in CERRADOS), key=lambda x: x.get("actualizado", ""), reverse=True)[:8]
         return {"items": [self._fila(t) for t in abiertas + cerradas]}
 
-    @staticmethod
-    def _fila(t: dict) -> dict:
+    def clave_estado(self, nombre: str | None) -> str | None:
+        """`listo|en_curso|pregunta|revision|hecho` segun los nombres configurados en `self.estados` (nunca en duro)."""
+        n = (nombre or "").strip().lower()
+        return next((k for k, v in self.estados.items() if v.strip().lower() == n), None) if n else None
+
+    def _fila(self, t: dict) -> dict:
+        clave = self.clave_estado(t.get("estado_tablero"))
         return {"id": t["id"], "titulo": t["titulo"], "estado": t["estado"], "intentos": t.get("intentos", 0), "ultima_corrida": t.get("ultima_corrida"),
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""),
-                "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or [])}
+                "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
+                "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
+                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url")}
 
     def _vista_en_vivo(self) -> list[dict]:
         locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
