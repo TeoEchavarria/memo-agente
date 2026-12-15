@@ -24,7 +24,7 @@ log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
-CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que guarda sincronizar() para el panel de activos
+CAMPOS_AVANCE = ("iteracion", "padre", "contenido", "hijos", "hijos_hechos")   # D3: lo que usa el panel de activos (la jerarquia la guarda `_jerarquia`; aqui la iteracion)
 
 
 class FuenteTablero(Fuente):
@@ -121,14 +121,14 @@ class FuenteTablero(Fuente):
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
             if loc is None:
-                dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})
+                dueno["iteracion"] = it.get("iteracion")
                 if nombre == listo or nombre != hecho:                      # todo el tablero se guarda para verlo; solo `listo` lo trabaja el agente
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
                                        estado="nueva" if nombre == listo else "fuera", resumen="", accion=None, estado_tablero=nombre,
                                        estado_nombre=(it.get("estado") or "").strip(), estado_desde=ahora(), visto=lectura, **dueno, **self._jerarquia(it))
                     nuevas += nombre == listo
                 continue
-            dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})   # D3: iteracion y sub-tickets, se refrescan en cada lectura
+            dueno["iteracion"] = it.get("iteracion")   # D3: iteracion y sub-tickets, se refrescan en cada lectura
             cambios: dict = {k: v for k, v in dueno.items() if loc.get(k) != v}
             previo = (loc.get("estado_tablero") or "").strip().lower()      # el ultimo estado que se vio del item en el tablero
             if nombre != previo:
