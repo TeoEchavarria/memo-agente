@@ -68,6 +68,17 @@ Varias instancias del agente (p. ej. `mac` y `pc-auxiliar`) pueden leer el mismo
 - Un ticket que no es mío no se toca (ni tarjeta ni tokens): queda en el almacén con `motivo: "no_asignado"` y `de` (a quién pertenece:
   id de la otra instancia, login del assignee o `null` si no tiene).
 
+### Reclamo (E2): un ticket, una sola instancia
+El canal es el propio tablero (sin servidor aparte). Solo con `"compartido": true`.
+- **Al empezar** (`iniciar()`), se relee el tablero. Si hay un reclamo **vigente** de otra instancia, no se trabaja ni se gasta
+  (`ya_iniciado_por: <id>` en el almacén). Si no, se comenta `<!-- memo-agente:claim id=<AGENTE_ID> corrida=<id> ts=<utc> -->`,
+  la tarjeta pasa a `In progress` y se relee: si dos reclamaron a la vez **gana el más antiguo** (hora del comentario; empate: el
+  `id` menor) y la otra se retira con `claim-fin`.
+- **Latido**: mientras trabaja, la instancia deja un comentario de reclamo nuevo cada 5 minutos.
+- **Caduca** a los `reclamo_minutos` (15 por defecto) sin latido: el ticket en `In progress` se libera y lo retoma quien le corresponda.
+- **Al terminar** (entrega, pregunta o fallo) se escribe el resultado y un `<!-- memo-agente:claim-fin ... -->` cierra el reclamo.
+- Los drafts de GitHub no admiten comentarios: no se reclaman (siguen como antes).
+
 ## Migrar a equipo (individual → agente compartido)
 Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).
 El PR lo abre el bot, asi que el agente dice quien lo pidio: linea `Pedido por: @<owner>` arriba del cuerpo del PR y en el hilo,

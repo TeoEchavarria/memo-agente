@@ -92,7 +92,7 @@ def cargar(cfg) -> Fuentes:
 _CAMPOS = {
     "memo": (),
     "google_tasks": ("lista", "siguientes"),
-    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar"),
+    "github_projects": ("owner", "numero", "tipo_owner", "campo_estado", "estados", "proyecto", "compartido", "toma_sin_asignar", "reclamo_minutos"),
     "azure_devops": ("organizacion", "proyecto", "wiql", "estados", "proyecto_agente", "repo_defecto"),
 }
 _ESTADOS = ("listo", "en_curso", "pregunta", "revision", "hecho")
@@ -121,6 +121,11 @@ def validar_spec(fid: str, cuerpo: dict) -> dict:
             if not isinstance(v, dict) or not all(a in _ESTADOS and isinstance(b, str) and len(b) <= 60 for a, b in v.items()):
                 raise ValueError("States must map " + ", ".join(_ESTADOS) + " to a column or state name.")
             spec[k] = {a: b.strip() for a, b in v.items()}
+        elif k == "reclamo_minutos":                       # E2: minutos sin latido para que un reclamo caduque
+            try:
+                spec[k] = max(1, min(int(v), 24 * 60))
+            except (TypeError, ValueError):
+                raise ValueError("Claim minutes must be a number.") from None
         elif k == "numero":
             try:
                 spec[k] = int(v)
