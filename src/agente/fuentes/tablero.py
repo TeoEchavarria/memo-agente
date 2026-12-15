@@ -157,7 +157,11 @@ class FuenteTablero(Fuente):
             if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
-            libre = self.compartido and nombre == en_curso and caducado(self._coments(it), self.reclamo_minutos)   # E2: su instancia cayo
+            coms = self._coments(it) if self.compartido and nombre == en_curso else []
+            libre = bool(coms) and caducado(coms, self.reclamo_minutos)   # E2: su instancia cayo
+            if self.compartido:                                 # E3: quien lo tiene en curso (y su ultimo latido), para la interfaz
+                v = next(iter(vigentes(coms, self.reclamo_minutos)), None) if coms else None
+                dueno.update(reclamado_por=v["agente"] if v else None, latido=v["ultimo"] if v else None)
             if libre:
                 log.info("%s: claim expired, %s is free again", self.id, tid)
             if loc is None:
@@ -252,6 +256,7 @@ class FuenteTablero(Fuente):
                 self.almacen.poner(t["id"], motivo=motivo, de=a.de if motivo else None)
                 if motivo:
                     log.info("%s: not mine (%s belongs to %s)", aid, t["id"], a.de or "nobody")
+                    self.almacen.mensaje(t["id"], "sistema", f"Skipped: assigned to {a.de}" if a.de else "Skipped: not assigned")   # E3
             return a.mio
         return mio
 
@@ -297,6 +302,7 @@ class FuenteTablero(Fuente):
     def _ceder(self, t: dict, otro: str) -> dict:
         log.info("%s: %s is already being worked by %s", self.id, t["id"], otro)
         self.almacen.poner(t["id"], ya_iniciado_por=otro)
+        self.almacen.mensaje(t["id"], "sistema", f"Skipped: running on {otro}")   # E3
         return {"ok": False, "ya_iniciado_por": otro}
 
     def latido(self, tarea_id: str) -> None:
@@ -375,7 +381,10 @@ class FuenteTablero(Fuente):
                 "actualizado": t.get("actualizado"), "resumen": t.get("resumen", ""),
                 "owner": t.get("owner"), "owner_origen": t.get("owner_origen"), "asignados": list(t.get("asignados") or []),
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
-                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url"), "iteracion": t.get("iteracion")}
+                "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "url": t.get("url"), "iteracion": t.get("iteracion"),
+                # E3: quien lo tiene (reclamo vigente) y a quien pertenece (E1); solo con `compartido`
+                "compartido": self.compartido, "reclamado_por": t.get("reclamado_por"), "latido": t.get("latido"),
+                "motivo": t.get("motivo"), "de": t.get("de")}
 
     def _vista_en_vivo(self) -> list[dict]:
         locales, listo = self.almacen.tareas(), self.estados["listo"].lower()
