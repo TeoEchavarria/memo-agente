@@ -171,6 +171,7 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
 
     if con_hilo():
         if not hilos.leer(p.id, tid):
+            hilos.abrir(p.id, tid, t.get("owner"))
             hilos.anadir(p.id, tid, "usuario", t["titulo"] + ("\n" + t["notas"] if t.get("notas") else ""), "mensaje")
         hilos.espejar(p.id, tid, t.get("hilo", []))
     nota_mem = ""

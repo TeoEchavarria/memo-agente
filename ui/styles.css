@@ -68,6 +68,10 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
 .gresults a small { color: var(--muted); margin-left: auto; }
 .gresults svg { width: 16px; height: 16px; color: var(--muted); flex: none; }
 .top .who { display: flex; align-items: center; gap: 10px; color: var(--muted); white-space: nowrap; }
+.top .scope { display: flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; font-size: 13px; }
+.top .scope[hidden] { display: none; }
+.top .scope select { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line, #ddd); border-radius: 6px; padding: 3px 6px; max-width: 160px; }
+.showing { margin: 0 0 8px; } .team-chips { margin: 0 0 6px; } .mine-only { display: inline-flex; gap: 6px; align-items: center; margin-top: 8px; color: var(--muted); }
 .avatar { width: 28px; height: 28px; border-radius: 50%; background: #2f8f83; color: #fff; display: grid; place-items: center; font-weight: 600; font-size: 13px; }
 .menu-btn { display: none; }
 
@@ -372,7 +376,8 @@ dialog.modal footer { display: flex; gap: 8px; padding: 12px 18px; border-top: 1
   .cat-main { padding: 14px; }
   .detail { grid-template-columns: 1fr; }
   .two, .task-form .frow { grid-template-columns: 1fr; }
-  .top .who span, .top .brand small { display: none; }
+  .top .who span, .top .brand small, .top .scope > span { display: none; }
+  .top .scope select { max-width: 110px; }
   .budget .row { grid-template-columns: 1fr; gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .nav { transition: none; } }

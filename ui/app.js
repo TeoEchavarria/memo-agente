@@ -3,6 +3,8 @@
 
 function route() {
   clearInterval(timer);
+  const u = scopeFromUrl();
+  if (u && scopeIds().includes(u) && u !== SCOPE) { SCOPE = u; $("#scope").value = u; }
   const [path, query] = (location.hash.slice(1) || "/jobs").split("?");
   const p = path.split("/").filter(Boolean).map(decodeURIComponent);
   let active = "jobs";
@@ -29,4 +31,24 @@ function route() {
 }
 $("#menu").addEventListener("click", () => { const open = $("#nav").classList.toggle("open"); $("#menu").setAttribute("aria-expanded", String(open)); });
 window.addEventListener("hashchange", route);
-route();
+
+/* Scope selector (C3): hidden when only "All teams" exists (no equipos.json). Changing it repaints the page without reloading. */
+function setScope(id) {
+  SCOPE = id;
+  try { localStorage.setItem("memo.scope", id); } catch { /* sin storage */ }
+  if (/[?&]scope=/.test(location.hash)) location.hash = location.hash.replace(/([?&]scope=)[^&]*/, "$1" + encodeURIComponent(id));
+  else route();
+}
+function drawScope() {
+  const sel = $("#scope");
+  sel.innerHTML = ME.scopes.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}${s.role ? " (" + esc(s.role) + ")" : ""}</option>`).join("");
+  sel.value = SCOPE;
+  $("#scope-wrap").hidden = ME.scopes.length < 2;
+  sel.onchange = () => setScope(sel.value);
+  if (ME.name) {
+    $("#who-name").textContent = ME.name;
+    const av = $(".who .avatar");
+    if (av) av.textContent = ME.name.trim().charAt(0).toUpperCase() || "M";
+  }
+}
+ME_READY.then(() => { drawScope(); route(); });

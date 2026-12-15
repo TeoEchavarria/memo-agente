@@ -120,6 +120,23 @@ let readOnly = false;
 const canWrite = () => !readOnly;
 S.get("/connections").then((c) => { readOnly = !!c.read_only; }).catch(() => {});
 
+/* ---------- scope (C3): My work · one per team · All teams. URL → localStorage → mine. The API does the filtering. ---------- */
+let ME = { login: null, name: null, scopes: [{ id: "all", label: "All teams" }] };
+let SCOPE = "all";
+const scopeIds = () => ME.scopes.map((s) => s.id);
+const scopeFromUrl = () => new URLSearchParams(location.hash.split("?")[1] || "").get("scope");
+const scopeLabel = () => (ME.scopes.find((s) => s.id === SCOPE) || {}).label || SCOPE;
+const scoped = () => SCOPE !== "all" && ME.scopes.length > 1;
+const withScope = (p) => p + (p.includes("?") ? "&" : "?") + "scope=" + encodeURIComponent(SCOPE);
+function pickScope() {
+  const ids = scopeIds();
+  let saved = null;
+  try { saved = localStorage.getItem("memo.scope"); } catch { /* sin storage */ }
+  const want = [scopeFromUrl(), saved, "mine"].find((x) => x && ids.includes(x));
+  return want || "all";
+}
+const ME_READY = S.get("/me").then((m) => { if (m && Array.isArray(m.scopes) && m.scopes.length) ME = m; }).catch(() => {}).then(() => { SCOPE = pickScope(); });
+
 /* ---------- empty states and errors ---------- */
 function empty(title, body) { return `<div class="empty"><strong>${esc(title)}</strong>${body || ""}</div>`; }
 function errorBox(e, what) {
