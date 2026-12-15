@@ -8,7 +8,7 @@ async function pageUsage() {
   crumbs.innerHTML = "Settings / Usage";
   view.innerHTML = `<h1>Usage</h1><p class="sub">What the worker spends on Claude, by day and by job.</p>
     <div class="toolbar"><div class="seg" id="seg-days" role="group" aria-label="Period"></div></div>
-    <div class="panel" id="usage">${loading}</div><div id="budget"></div>`;
+    <div class="panel" id="usage">${loading}</div><div id="plan"></div><div id="budget"></div>`;
   const seg = $("#seg-days");
   const draw = async () => {
     seg.innerHTML = [7, 30, 90].map((d) => `<button type="button" data-d="${d}" aria-pressed="${usageState.days === d}">Last ${d} days</button>`).join("");
@@ -32,6 +32,7 @@ async function pageUsage() {
       </tbody></table></div>`;
   };
   await draw();
+  try { $("#plan").innerHTML = planLimitPanel(await S.get("/plan-limit")); } catch (e) { $("#plan").innerHTML = ""; }
   try {
     const c = await getJson("/api/memo/config");
     const meter = (label, used, cap) => cap ? `<div class="row"><span>${label}</span><div class="meter ${used / cap > 0.8 ? "hot" : ""}"><span style="width:${Math.min(100, (used / cap) * 100).toFixed(1)}%"></span></div><span class="num muted">${fmtInt(used)} / ${fmtInt(cap)} tokens</span></div>` : "";
@@ -41,6 +42,16 @@ async function pageUsage() {
   } catch (e) {
     $("#budget").innerHTML = `<p class="hint" style="margin-top:18px">Token limits are not shown: Memo isn't connected. See <a href="#/connections">Connections</a>.</p>`;
   }
+}
+
+/* E4: shared subscription. Paused label and tokens per hour of each instance (last 24 h). */
+function planLimitPanel(p) {
+  const head = p.paused ? `<span class="pill warn">${esc(p.label)}</span> until ${esc(new Date(p.until).toLocaleString())}${p.by ? ` · reached on ${esc(p.by)}` : ""}` : "Not paused: the subscription has quota.";
+  const hours = (p.agents.find((a) => a.hours) || { hours: [] }).hours.map((h) => h.hour);
+  const row = (a) => `<tr><td>${esc(a.id)}${a.me ? ' <span class="muted">(this one)</span>' : ""}</td>${a.hours ? a.hours.map((h) => `<td class="r num">${h.tokens ? fmtInt(h.tokens) : "·"}</td>`).join("") + `<td class="r num"><b>${fmtInt(a.hours.reduce((s, h) => s + h.tokens, 0))}</b></td>` : `<td colspan="${hours.length + 1}" class="muted">Spend not reported by this instance</td>`}</tr>`;
+  return `<h2 style="margin-top:22px">Plan limit (shared subscription)</h2><div class="panel budget"><p class="hint" style="margin:0 0 10px">${head}</p>
+    <div class="table-wrap"><table><thead><tr><th>Instance</th>${hours.map((h) => `<th class="r">${esc(h.slice(11, 13))}h</th>`).join("")}<th class="r">24 h</th></tr></thead>
+    <tbody>${p.agents.map(row).join("")}</tbody></table></div><p class="hint" style="margin:10px 0 0">Tokens per hour (UTC). Both instances share the same Claude subscription.</p></div>`;
 }
 
 function chart(rs, jobs, days, color) {

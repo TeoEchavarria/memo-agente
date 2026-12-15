@@ -79,6 +79,16 @@ El canal es el propio tablero (sin servidor aparte). Solo con `"compartido": tru
 - **Al terminar** (entrega, pregunta o fallo) se escribe el resultado y un `<!-- memo-agente:claim-fin ... -->` cierra el reclamo.
 - Los drafts de GitHub no admiten comentarios: no se reclaman (siguen como antes).
 
+### Límite del plan (E4): una suscripción para dos agentes
+Las instancias comparten la suscripción de Claude (cupo de 5 horas y semanal). Código: `src/agente/limite_plan.py`.
+- Si `claude` responde con el aviso de límite, el ejecutor llama a `marcar_limite_plan` y guarda `limite-plan.json` en `/work` con la
+  hora del reinicio (si el aviso no la trae, se reintenta en 1 h). Mientras esté vigente **no se llama a Claude** y la cola se corta.
+- Con `"compartido": true` se comenta `<!-- memo-agente:plan-limit hasta=<utc> id=<AGENTE_ID> -->` en la épica (el item con más
+  sub-issues) o en `limite_item` (key, URL o número de issue). No se publica si ya hay una marca vigente igual o más tardía.
+- La otra instancia la lee al sincronizar y aplica el mismo `limite-plan.json` (se queda la hora más tardía; las caducadas se ignoran).
+- La corrida queda **omitida** y se reintenta en cada sondeo; pasada la hora, las dos retoman su cola solas.
+- **Settings → Usage** muestra `Paused · plan limit` y los tokens por hora de cada instancia (`GET /plan-limit`).
+
 ## Migrar a equipo (individual → agente compartido)
 Sigue `docs/propuestas/equipos-migracion.md` (opcion A: un agente por equipo en un servidor, con token de una cuenta bot).
 El PR lo abre el bot, asi que el agente dice quien lo pidio: linea `Pedido por: @<owner>` arriba del cuerpo del PR y en el hilo,
