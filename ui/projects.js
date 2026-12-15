@@ -119,14 +119,23 @@ const THREAD_LABEL = { mensaje: "", pregunta: "Question", respuesta: "Reply", pl
 
 async function pageProject(id) {
   crumbs.innerHTML = `<a href="#/projects">Projects</a> / ${esc(id)}`;
-  view.innerHTML = `<h1>${esc(id)}</h1><p class="sub" id="psub"></p><div class="toolbar">${canWrite() ? `<button class="btn" id="edit">Edit project</button>` : ""}</div>
-    <div class="detail threads"><div class="panel"><div class="table-wrap" id="threads">${loading}</div></div><div class="panel" id="msgs">${empty("Pick a thread", "")}</div></div>
-    <h2 style="margin-top:24px">Recent activity</h2><div id="activity"></div>`;
-  activityPanel($("#activity"), id);
+  view.innerHTML = `<h1>${esc(id)}</h1><p class="sub" id="psub"></p><p class="env-line muted" id="env-line"></p><div class="toolbar">${canWrite() ? `<button class="btn" id="edit">Edit project</button>` : ""}</div>
+    <div class="proj-layout"><div class="proj-main">
+      <div class="detail threads"><div class="panel"><div class="table-wrap" id="threads">${loading}</div></div><div class="panel" id="msgs">${empty("Pick a thread", "")}</div></div>
+      <h2 style="margin-top:24px">Recent activity</h2><div id="activity"></div></div>
+    <aside class="proj-side" id="proj-side">
+      <section class="side-block" id="side-runs"><h3 class="side-title">Runs</h3><div id="runs-slot"></div></section>
+      <section class="side-block" id="side-envs"><h3 class="side-title">Environments</h3><div id="envs">${loading}</div></section>
+      <section class="side-block" id="side-active" data-slot="active-tickets"><h3 class="side-title">Active tickets</h3><div id="active-slot">${empty("Coming soon", "Active tickets with their progress will show here.")}</div></section>
+    </aside></div>`;
+  activityPanel($("#activity"), id, $("#runs-slot"));
   let data;
   try { data = await S.get("/projects"); } catch (e) { $("#threads").innerHTML = errorBox(e, "the workspace service"); return; }
   const p = data.projects.find((x) => x.id === id);
   if (!p) { view.innerHTML = `<h1>${esc(id)}</h1>${empty("Project not found", '<a href="#/projects">Back to projects</a>')}`; return; }
+  const envLine = () => { $("#env-line").innerHTML = `Environments: ${envSummary(p)}`; };
+  envLine();
+  envPanel($("#envs"), p, (ramas) => { p.ramas = ramas; envLine(); });
   const teamsOn = ME.scopes.length > 1;
   if (teamsOn) $("#psub").insertAdjacentHTML("beforebegin", `<p class="team-chips">${teamChips(p)}</p>`);
   if (scoped()) {        // the project page is not filtered; it only warns when the project is outside the current scope
@@ -161,6 +170,86 @@ async function pageProject(id) {
   await loadThreads();
 }
 
+/* D4 · Environments panel (right column): one section per repository, one row per environment of the branch chain,
+   with its rules (auto-validate, auto-merge), the commits it lacks from the previous one and "Promote →". Rules are saved
+   with PUT /projects/<id> (`ramas`); promotion goes through POST /projects/<id>/promote. The header keeps a one-line summary. */
+const ENV_NAME = (b) => String(b.ambiente || "dev").toUpperCase();
+const SPIN = '<span class="spinner" aria-hidden="true"></span>';
+const needsAuth = (r, i, n) => r.requires_authorization || r.autorizacion === "persona" || r.ambiente === "prod" || (n > 1 && i === n - 1);
+
+function envSummary(p) {
+  const rs = p.ramas && p.ramas.length ? p.ramas : [{ nombre: p.rama_base, ambiente: "dev" }];
+  return rs.map((r, i) => `<b>${esc(ENV_NAME(r))}</b> <span class="mono">${esc(r.nombre)}</span>${needsAuth(r, i, rs.length) ? " (requires authorization)" : ""}`).join(" → ");
+}
+
+const projectBody = (p, ramas) => ({
+  repos: p.repos.map((r) => ({ alias: r.alias, repo: r.repo, rama_base: r.rama_base, validar: r.validar || [] })),
+  talla: p.talla, talla_minima: p.talla_minima, max_agentes: p.max_agentes, ambientes: p.ambientes || [], memoria: !!p.memoria,
+  equipos: p.equipos || [], ramas,
+});
+
+function envPanel(host, p, onSaved) {
+  let data = null;
+  const url = `/projects/${encodeURIComponent(p.id)}`;
+  const principal = () => data.repos.find((r) => r.principal) || data.repos[0];
+  const pendingText = (b, prev) => (b.pending == null ? "—" : b.pending === 0 ? "Up to date" : `${b.pending} commit${b.pending === 1 ? "" : "s"} behind ${ENV_NAME(prev)}`);
+  const row = (rp, b, k) => {
+    const prev = rp.branches[k - 1], nxt = rp.branches[k + 1], w = canWrite() && rp.principal;
+    const sw = (rule, label) => `<label class="switch"><input type="checkbox" data-rule="${rule}" ${b[rule] ? "checked" : ""} ${w ? "" : "disabled"}><span>${label}</span></label>`;
+    return `<div class="env-row" data-branch="${esc(b.nombre)}">
+      <div class="env-head"><b class="env-name">${esc(ENV_NAME(b))}</b><span class="chip mono">${esc(b.nombre)}</span>${k ? `<span class="env-pending muted" title="${b.pending == null ? "Could not compare on GitHub" : `Commits in ${esc(prev.nombre)} not yet in ${esc(b.nombre)}`}">${esc(pendingText(b, prev))}</span>` : ""}</div>
+      <div class="env-rules">${sw("auto_validate", "auto-validate")}${b.requires_authorization ? '<span class="pill warn env-auth">requires authorization</span>' : sw("auto_merge", "auto-merge")}</div>
+      ${b.next && nxt && w ? `<button class="btn env-promote" data-promote="${esc(b.nombre)}" ${nxt.pending === 0 ? 'disabled title="Nothing to promote"' : ""}>Promote → ${esc(ENV_NAME(nxt))}</button>` : ""}</div>`;
+  };
+  const draw = () => {
+    if (!data.repos.length || !data.repos.some((r) => r.branches.length)) { host.innerHTML = empty("No environments", "Add a repository to this project first."); return; }
+    const multi = data.repos.length > 1;
+    host.innerHTML = data.repos.map((rp) => `<section class="env-repo panel" data-repo="${esc(rp.alias)}">
+      ${multi ? `<h4 class="env-repo-title"><span class="mono">${esc(rp.alias)}</span> <span class="muted">${esc(rp.repo)}</span></h4>` : ""}
+      ${rp.branches.map((b, k) => row(rp, b, k)).join("")}
+      ${rp.principal && !rp.configured ? '<p class="muted env-note">Only the base branch so far: turning on a rule starts the chain.</p>' : ""}
+      ${rp.principal ? "" : '<p class="muted env-note">The environment chain applies to the default repository.</p>'}</section>`).join("");
+  };
+  const busy = (el) => { el.classList.add("busy"); el.querySelectorAll("input, button").forEach((x) => { x.disabled = true; }); $(".env-head", el).insertAdjacentHTML("beforeend", SPIN); };
+  const load = async () => {
+    try { data = await S.get(url + "/environments"); draw(); }
+    catch (e) { host.innerHTML = errorBox(e, "the environments"); }
+  };
+  host.onchange = async (ev) => {
+    const inp = ev.target.closest("input[data-rule]");
+    if (!inp) return;
+    const el = inp.closest(".env-row"), name = el.dataset.branch, rule = inp.dataset.rule, on = inp.checked;
+    const why = rule === "auto_merge" ? "The agent's pull requests into this branch will merge on their own." : "Changes will only merge here after the check commands pass.";
+    if (on && !confirm(`Turn on ${rule.replace("_", "-")} for ${name}? ${why}`)) { inp.checked = false; return; }
+    const ramas = principal().branches.map((b, i, all) => ({ nombre: b.nombre, ambiente: b.ambiente, auto_validate: !!b.auto_validate, auto_merge: !!b.auto_merge,
+      autorizacion: needsAuth(b, i, all.length) ? "persona" : "ninguna", ...(b.nombre === name ? { [rule]: on } : {}) }));
+    busy(el);
+    try {
+      await S.put(url, projectBody(p, ramas));
+      toast(`${rule.replace("_", "-")} ${on ? "on" : "off"} for ${name}`);
+      if (onSaved) onSaved(ramas);
+    } catch (e) { toast(e.message || String(e), "bad"); }
+    await load();
+  };
+  host.onclick = async (ev) => {
+    const btn = ev.target.closest("button[data-promote]");
+    if (!btn || btn.disabled) return;
+    const from = btn.dataset.promote, bs = principal().branches, k = bs.findIndex((b) => b.nombre === from), to = bs[k + 1];
+    if (!to) return;
+    const msg = `Promote ${from} → ${to.nombre} (${ENV_NAME(to)})?${to.pending ? ` ${to.pending} commit(s) will move.` : ""}${to.requires_authorization ? ` ${ENV_NAME(to)} requires authorization: confirming authorizes it.` : ""}`;
+    if (!confirm(msg)) return;
+    busy(btn.closest(".env-row"));
+    btn.insertAdjacentHTML("afterbegin", SPIN);
+    try {
+      const r = await S.post(url + "/promote", { from, authorized: true });
+      toast(r.promovida ? `Promoted ${from} → ${r.hacia}` : `Not promoted: ${r.motivo}`, r.promovida ? "ok" : "bad");
+    } catch (e) { toast(e.message || String(e), "bad"); }
+    await load();
+  };
+  host.innerHTML = loading;
+  return load();
+}
+
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.
    "Refresh" asks Memo to read Google Tasks right now; the page also re-reads what Memo already has every 15 seconds. */
 const TASK_STATE_CLASS = { nueva: "", respondida: "", espera_usuario: "warn", necesita_ok: "warn", aprobada: "ok", rechazada: "bad", hecha: "ok", ya_esta: "ok" };
@@ -174,10 +263,13 @@ function ownerBadge(x) {
   return `<span class="owner" title="${esc(tip)}"><span class="owner-ini">${esc(initials(name))}</span><span class="owner-name">${esc(name)}</span></span>`;
 }
 
-function activityPanel(host, projectId) {
+function activityPanel(host, projectId, runsHost) {      // D4: `runsHost` puts the runs table in the right column
+  const runsHtml = `<div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
   host.innerHTML = `<div class="toolbar"><button class="btn" id="act-refresh">${ICON.refresh || "↻"} Refresh</button><span class="muted" id="act-note"></span></div>
     <div class="panel"><div class="table-wrap" id="act-tasks">${loading}</div></div>
-    <h3 style="margin:18px 0 8px">Recent runs</h3><div class="panel"><div class="table-wrap" id="act-runs"></div></div>`;
+    ${runsHost ? "" : `<h3 style="margin:18px 0 8px">Recent runs</h3>${runsHtml}`}`;
+  if (runsHost) runsHost.innerHTML = runsHtml;
+  const runsEl = $("#act-runs", runsHost || host);
   const note = $("#act-note", host), btn = $("#act-refresh", host);
   const teamsOn = ME.scopes.length > 1, inScope = !projectId && scoped();   // a project page is not filtered by scope
   // D1 · "Only mine" only exists with equipos.json (a known login and more than one scope)
@@ -203,11 +295,11 @@ function activityPanel(host, projectId) {
        <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td><td class="owner-col">${ownerBadge(t)}</td></tr>`).join("")}</tbody></table>`
       : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
-    $("#act-runs", host).innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
+    runsEl.innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
       `<tr class="click" data-run="${esc(r.id)}"><td>${when(r.start)}</td><td>${esc(r.trigger || "")}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td>
        <td class="r num">${fmtUsd(r.usd)}</td><td>${r.projects.map((x) => `<span class="chip mono">${esc(x)}</span>`).join(" ") || '<span class="muted">–</span>'}</td><td style="white-space:normal">${esc(r.last_event)}<div class="owner-tag">${ownerBadge(r)}</div></td><td class="owner-col">${ownerBadge(r)}</td></tr>`).join("")}</tbody></table>`
       : empty("No runs yet", "");
-    $("#act-runs", host).onclick = (ev) => { const tr = ev.target.closest("tr[data-run]"); if (tr) location.hash = "#/runs/memo_agent/" + encodeURIComponent(tr.dataset.run); };
+    runsEl.onclick =(ev) => { const tr = ev.target.closest("tr[data-run]"); if (tr) location.hash = "#/runs/memo_agent/" + encodeURIComponent(tr.dataset.run); };
   };
   const load = async (sync) => {
     btn.disabled = true;
