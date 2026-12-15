@@ -175,6 +175,16 @@ def login_github(env: dict, code: str, redirect_uri: str) -> str:
     return login
 
 
+def lista_ambientes(d: Path, semillas: Path) -> dict:
+    """D2: la cadena de ramas de cada proyecto con las reglas de su ambiente (sin cadena: solo la rama base como dev)."""
+    out = []
+    for p in proyectos.cargar_proyectos(semillas, d).values():
+        out.append({"project": p.id, "auto_validate": p.auto_validate, "configured": bool(p.ramas),
+                    "branches": [{"nombre": r.nombre, "ambiente": r.ambiente, "auto_merge": r.auto_merge, "auto_validate": r.auto_validate,
+                                  "autorizacion": r.autorizacion} for r in p.cadena]})
+    return {"environments": out}
+
+
 def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
     ps = proyectos.cargar_proyectos(semillas, d)
     tallas = proyectos.cargar_tallas(semillas)
@@ -727,6 +737,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                     return 200, {"connected": True, "repos": [], "error": "GitHub did not accept the saved token."}
             if ruta == "/projects" and metodo == "GET":
                 return 200, lista_proyectos(d, semillas, env, self._qs("scope")[0])
+            if ruta == "/environments" and metodo == "GET":
+                return 200, lista_ambientes(d, semillas)
             mb = re.fullmatch(r"/teams/([a-z][a-z0-9_-]{0,40})/budget", ruta)
             if mb and metodo == "PUT":                                   # C6: tope por equipo (se suma al global)
                 m_eq, err = equipos.leer(d)
