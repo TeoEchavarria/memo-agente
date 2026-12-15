@@ -5,6 +5,8 @@ import json
 import os
 import re
 import logging
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -99,7 +101,13 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             tope = min(usd_corrida - usd, usd_corrida)
             if est["restante"] is not None:
                 tope = min(tope, est["restante"])
-            r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
+            if not _reclamar(api, t, cid):              # E2: otra instancia lo tiene (reclamo vigente): no se gasta
+                continue
+            try:
+                with _latiendo(api, t["id"]):
+                    r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
+            finally:
+                _soltar(api, t["id"])
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
             gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
             _anotar_coste(cfg, t, r, eq)
@@ -130,6 +138,54 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             log.error("no pude cerrar la corrida %s: %s", cid, e)
     return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
             "pausados": sorted(pausados)}
+
+
+def _reclamar(api, t: dict, cid: str) -> bool:
+    """E2: en un tablero compartido, reclama el ticket antes de trabajarlo. Las fuentes sin `iniciar` siempre trabajan."""
+    if not hasattr(api, "iniciar"):
+        return True
+    try:
+        r = api.iniciar(t["id"], cid)
+    except Exception as e:  # noqa: BLE001 - sin poder reclamar no se trabaja: otra instancia podria tenerlo
+        log.warning("no pude reclamar %s: %s", t.get("id"), e)
+        return False
+    if not r.get("ok", True):
+        log.info("tarea %s ya la trabaja %s", t.get("id"), r.get("ya_iniciado_por"))
+        return False
+    return True
+
+
+@contextmanager
+def _latiendo(api, tarea_id: str):
+    """E2: renueva el reclamo cada `LATIDO_SEGUNDOS` mientras se trabaja; si el proceso muere, el reclamo caduca solo."""
+    if not hasattr(api, "latido"):
+        yield
+        return
+    from .fuentes.tablero import LATIDO_SEGUNDOS
+    alto = threading.Event()
+
+    def latir():
+        while not alto.wait(LATIDO_SEGUNDOS):
+            try:
+                api.latido(tarea_id)
+            except Exception as e:  # noqa: BLE001 - un latido perdido no corta el trabajo
+                log.warning("latido de %s fallo: %s", tarea_id, e)
+    h = threading.Thread(target=latir, daemon=True, name=f"latido-{tarea_id}")
+    h.start()
+    try:
+        yield
+    finally:
+        alto.set()
+        h.join(timeout=5)
+
+
+def _soltar(api, tarea_id: str) -> None:
+    """E2: si no se llego a escribir el resultado (fallo), el reclamo se cierra igual para no esperar a que caduque."""
+    if hasattr(api, "soltar"):
+        try:
+            api.soltar(tarea_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("no pude soltar el reclamo de %s: %s", tarea_id, e)
 
 
 def _equipo_de(cfg: Config, t: dict) -> str:

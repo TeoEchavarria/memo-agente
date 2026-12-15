@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,48 @@ from .local import Almacen, ahora
 
 log = logging.getLogger("agente.fuentes.tablero")
 MARCA = "<!-- memo-agente -->"
+RECLAMO_RE = re.compile(r"<!-- memo-agente:claim(-fin)? id=(\S+) corrida=(\S+)(?: ts=(\S+))? -->")
+RECLAMO_MINUTOS = 15                   # E2: sin latido en este tiempo el reclamo caduca y el ticket se libera
+LATIDO_SEGUNDOS = 300
+
+
+def _utc() -> datetime:
+    """Hora UTC (los tests la sustituyen)."""
+    return datetime.now(timezone.utc)
+
+
+def _ts(d: datetime) -> str:
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reclamos(comentarios) -> dict:
+    """E2: {(agente, corrida): {agente, corrida, desde, ultimo, cerrado}} desde las marcas `memo-agente:claim` de los comentarios.
+    `desde` (quien reclamo primero) usa la hora del comentario en el tablero si la hay: es un reloj comun a las dos instancias."""
+    out: dict = {}
+    for c in comentarios or []:
+        for fin, aid, cid, ts in RECLAMO_RE.findall(c.get("texto") or ""):
+            r = out.setdefault((aid, cid), {"agente": aid, "corrida": cid, "desde": None, "ultimo": None, "cerrado": False})
+            if fin:
+                r["cerrado"] = True
+            elif ts:
+                orden = str(c.get("creado") or ts)
+                r["desde"] = min(x for x in (r["desde"], orden) if x)
+                r["ultimo"] = max(x for x in (r["ultimo"], ts) if x)
+    return out
+
+
+def vigentes(comentarios, minutos: float) -> list[dict]:
+    """Reclamos abiertos con latido reciente; el primero gana (el mas antiguo; empate: el id menor)."""
+    corte = _ts(_utc() - timedelta(minutes=minutos))
+    vivos = [r for r in reclamos(comentarios).values() if not r["cerrado"] and r["ultimo"] and r["ultimo"] > corte]
+    return sorted(vivos, key=lambda r: (r["desde"], r["agente"]))
+
+
+def caducado(comentarios, minutos: float) -> bool:
+    """Hay un reclamo abierto sin latido (su instancia murio) y ninguno vigente."""
+    abiertos = [r for r in reclamos(comentarios).values() if not r["cerrado"] and r["ultimo"]]
+    return bool(abiertos) and not vigentes(comentarios, minutos)
+
 ESTADOS_DEFECTO = {"listo": "Ready", "en_curso": "In progress", "pregunta": "Needs info", "revision": "In review", "hecho": "Done"}
 
 def _si(v) -> bool:
@@ -99,6 +142,7 @@ class FuenteTablero(Fuente):
             raise
         ctx = self._contexto_dueno() if self.con_dueno else None
         listo, hecho = self.estados["listo"].lower(), self.estados["hecho"].lower()
+        en_curso = (self.estados.get("en_curso") or "").lower()
         nuevas, vistos = 0, set()
         lectura = uuid.uuid4().hex[:10]                         # identifica ESTA lectura: lo que no aparece en ella no se trabaja, pero tampoco se borra
         for it in items:
@@ -113,9 +157,12 @@ class FuenteTablero(Fuente):
             if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
                 d = self._dueno(titulo, it.get("asignados"), ctx)
                 dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
+            libre = self.compartido and nombre == en_curso and caducado(self._coments(it), self.reclamo_minutos)   # E2: su instancia cayo
+            if libre:
+                log.info("%s: claim expired, %s is free again", self.id, tid)
             if loc is None:
                 dueno.update({k: it.get(k) for k in CAMPOS_AVANCE})
-                if nombre == listo:
+                if nombre == listo or libre:
                     self.almacen.poner(tid, key=it["key"], titulo=titulo, notas=(it.get("cuerpo") or "")[:2000], repo=it.get("repo"), url=it.get("url"),
                                        estado="nueva", resumen="", accion=None, estado_tablero=nombre, estado_desde=ahora(), visto=lectura, **dueno)
                     nuevas += 1
@@ -127,6 +174,8 @@ class FuenteTablero(Fuente):
                 cambios.update(estado_tablero=nombre, estado_desde=ahora())     # C4: la «edad» en el estado actual
             if nombre == hecho and loc["estado"] not in CERRADOS:
                 cambios.update(estado="hecha", resumen=loc.get("resumen") or "Closed on the board")
+            elif libre and loc["estado"] in CERRADOS:
+                cambios["estado"] = "nueva"
             elif nombre == listo and previo and previo != listo and loc["estado"] in CERRADOS:
                 cambios["estado"] = "nueva"                         # lo moviste de vuelta a listo: el agente la retoma (si nunca salio de listo, no)
             if titulo != loc.get("titulo"):
@@ -146,10 +195,14 @@ class FuenteTablero(Fuente):
         self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura))
         return {"nuevas": nuevas, "descartadas": len(viejas)}
 
-    def _leer_respuesta(self, t: dict, it: dict) -> None:
+    def _coments(self, it: dict) -> list[dict]:
         coments = it.get("comentarios")
         if coments is None:                                         # algunos tableros solo dan los comentarios bajo demanda
             coments = self._comentarios(it["key"])
+        return coments or []
+
+    def _leer_respuesta(self, t: dict, it: dict) -> None:
+        coments = self._coments(it)
         coments = sorted(coments, key=lambda c: c.get("creado", ""))
         ult = max((i for i, c in enumerate(coments) if self.marca in (c.get("texto") or "")), default=-1)
         mios = [c["texto"].strip() for c in coments[ult + 1:] if self.marca not in (c.get("texto") or "") and c.get("texto", "").strip()]
@@ -202,6 +255,69 @@ class FuenteTablero(Fuente):
             return a.mio
         return mio
 
+    # --- E2: reclamo de un ticket en un tablero compartido (el canal es el propio tablero, sin servidor aparte)
+    @property
+    def reclamo_minutos(self) -> float:
+        try:
+            return max(1.0, float(self.spec.get("reclamo_minutos") or RECLAMO_MINUTOS))
+        except (TypeError, ValueError):
+            return float(RECLAMO_MINUTOS)
+
+    def _releer(self, t: dict) -> list[dict]:
+        """Comentarios frescos del item: se relee el tablero, lo guardado puede estar viejo."""
+        it = next((i for i in self._items() if str(i["key"]) == str(t.get("key"))), None)
+        return self._coments(it) if it else []
+
+    def _marca_reclamo(self, aid: str, corrida_id: str, fin: bool = False) -> str:
+        if fin:
+            return f"{self.marca}\n<!-- memo-agente:claim-fin id={aid} corrida={corrida_id} -->"
+        return f"{self.marca}\n<!-- memo-agente:claim id={aid} corrida={corrida_id} ts={_ts(_utc())} -->"
+
+    def iniciar(self, tarea_id: str, corrida_id: str) -> dict:
+        """Reclama el ticket antes de gastar: `{"ok": True}` o `{"ok": False, "ya_iniciado_por": <id>}`.
+        Sin `compartido` no hace nada. Si dos reclaman a la vez gana el mas antiguo (empate: id menor) y el otro se retira."""
+        t = self.almacen.get(tarea_id)
+        if not self.compartido or t is None:
+            return {"ok": True}
+        from .. import equipos
+        aid = equipos.agente_id()
+        otros = [r for r in vigentes(self._releer(t), self.reclamo_minutos) if r["agente"] != aid]
+        if otros:
+            return self._ceder(t, otros[0]["agente"])
+        self._comentar(t, self._marca_reclamo(aid, corrida_id))
+        if self.estados.get("en_curso"):
+            self._mover(t, self.estados["en_curso"])
+        ganador = next(iter(vigentes(self._releer(t), self.reclamo_minutos)), None)
+        if ganador and ganador["agente"] != aid:              # carrera: el otro reclamo es mas antiguo; me retiro sin gastar
+            self._comentar(t, self._marca_reclamo(aid, corrida_id, fin=True))
+            return self._ceder(t, ganador["agente"])
+        self.almacen.poner(tarea_id, reclamo={"corrida": corrida_id, "agente": aid}, ya_iniciado_por=None)
+        return {"ok": True}
+
+    def _ceder(self, t: dict, otro: str) -> dict:
+        log.info("%s: %s is already being worked by %s", self.id, t["id"], otro)
+        self.almacen.poner(t["id"], ya_iniciado_por=otro)
+        return {"ok": False, "ya_iniciado_por": otro}
+
+    def latido(self, tarea_id: str) -> None:
+        """Renueva el reclamo mientras se trabaja (cada `LATIDO_SEGUNDOS`)."""
+        t = self.almacen.get(tarea_id)
+        r = (t or {}).get("reclamo")
+        if self.compartido and r:
+            self._comentar(t, self._marca_reclamo(r["agente"], r["corrida"]))
+
+    def soltar(self, tarea_id: str) -> None:
+        """Cierra el reclamo si sigue abierto (la tarea fallo sin escribir resultado): el ticket queda libre al instante."""
+        t = self.almacen.get(tarea_id)
+        if t:
+            self._cerrar_reclamo(t)
+
+    def _cerrar_reclamo(self, t: dict) -> None:
+        r = t.get("reclamo")
+        if self.compartido and r:
+            self._comentar(t, self._marca_reclamo(r["agente"], r["corrida"], fin=True))
+            self.almacen.poner(t["id"], reclamo=None)
+
     def resultado(self, tarea_id: str, cuerpo: dict) -> dict:
         estado = cuerpo.get("estado")
         t = self.almacen.get(tarea_id)
@@ -225,6 +341,7 @@ class FuenteTablero(Fuente):
             menciones = "".join(f"@{x} " for x in self._dueno(t.get("titulo", ""), t.get("asignados")).notificar)
         try:
             self._comentar(t, f"{self.marca}\n{menciones}**[{estado}]** {mensaje}{extra}")
+            self._cerrar_reclamo(t)                               # E2: el resultado ya esta escrito; el ticket queda libre
             nuevo = self.estados.get(destino)
             if nuevo:
                 self._mover(t, nuevo)
