@@ -22,6 +22,7 @@ class Config:
     poll_segundos: int = 180
     triaje_previo: bool = True
     ajustes_dir: Path = Path("/ajustes")  # volumen editable desde la interfaz: credenciales, jobs, skills, MCP
+    modo: str = "equipo"                  # C7 AGENTE_MODO: equipo (como siempre) | sombra (no trabaja) | personal (salta proyectos con equipos)
 
     @classmethod
     def desde_entorno(cls, env: dict | None = None) -> "Config":
@@ -39,6 +40,7 @@ class Config:
             poll_segundos=max(30, int(env.get("POLL_SEGUNDOS", "180"))),
             triaje_previo=env.get("TRIAJE_PREVIO", "1") not in ("0", "false", "no"),
             ajustes_dir=Path(env.get("AJUSTES_DIR", "/ajustes")),
+            modo=_modo(env.get("AGENTE_MODO", "")),
         )
 
     @property
@@ -68,6 +70,15 @@ class Config:
     @property
     def estado_path(self) -> Path:
         return self.workdir / "estado.json"
+
+
+MODOS = ("equipo", "sombra", "personal")
+
+
+def _modo(v: str) -> str:
+    """Valor desconocido o vacio → `equipo`: el agente se comporta como antes de C7."""
+    v = (v or "").strip().lower()
+    return v if v in MODOS else "equipo"
 
 
 def leer_declaracion(config_dir: Path) -> dict:

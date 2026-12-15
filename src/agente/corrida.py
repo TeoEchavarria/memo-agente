@@ -86,6 +86,10 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 estado = "recortada"
                 break
             eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
+            salto = salto_por_modo(cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
+            if salto:
+                log.info("tarea %s no se trabaja: %s", t.get("id"), salto)
+                continue
             est = _estado_equipo(cfg, eq, gasto_eq.get(eq, 0.0))
             if not est["permitido"]:                     # R7: se salta (queda para la siguiente corrida); los demas equipos siguen
                 estado = "recortada"
@@ -139,6 +143,25 @@ def _equipo_de(cfg: Config, t: dict) -> str:
     except Exception as e:  # noqa: BLE001 - imputar nunca tumba la corrida
         log.warning("no pude resolver el equipo de %s: %s", t.get("id"), e)
         return equipos.PERSONAL
+
+
+def salto_por_modo(cfg: Config, t: dict, eq: str) -> str:
+    """C7 (`docs/propuestas/equipos-migracion.md`, fases 1–2). Devuelve el motivo para no trabajar la tarea, o "".
+    - `sombra`: el servidor nuevo solo resuelve owner y equipo y lo registra; no trabaja, no comenta, no gasta.
+    - `personal`: el agente local de una persona salta los proyectos con equipos (los toma el servidor)."""
+    modo = getattr(cfg, "modo", "equipo")
+    if modo == "sombra":
+        msg = f"shadow mode: owner={t.get('owner') or '-'} team={eq}"
+        eventos.emitir("resultado", msg, tarea=str(t.get("titulo", ""))[:80])
+        return msg
+    if modo == "personal":
+        try:
+            sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+        except Exception:  # noqa: BLE001 - sin proyectos legibles no hay nada que saltar
+            return ""
+        if sol.proyecto is not None and sol.proyecto.equipos:
+            return f"personal mode: project {sol.proyecto.id} belongs to a team"
+    return ""
 
 
 def _estado_equipo(cfg: Config, eq: str, gastado_corrida: float) -> dict:

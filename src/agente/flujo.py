@@ -42,6 +42,20 @@ def _token(cfg, p) -> str:
     return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
 
 
+def autoria_de(cfg, t: dict, p) -> dict:
+    """C7: `Pedido por` del PR. Owner de C2; sin owner, los lead del equipo dueño (C6). Nunca tumba la entrega."""
+    from . import equipos
+    eq, ls = None, []
+    try:
+        m = equipos.cargar_equipos(cfg.ajustes_dir)
+        if m.equipos:
+            eq = equipos.equipo_dueno(p, m, t.get("etiquetas") or ())
+            ls = equipos.leads(m, eq) if eq in m.equipos else []
+    except Exception:  # noqa: BLE001 - equipos.json roto: la autoria cae al owner solo
+        log.warning("no pude leer equipos.json para la autoria de %s", t.get("id"))
+    return entrega.autoria(t.get("owner"), eq, ls, str(t.get("url") or ""))
+
+
 def _tarea(t: dict) -> dict:
     """Lo que ve el agente de la tarea. El hilo (preguntas y respuestas) va SIEMPRE, no solo en las tallas con hilo propio: sin el, la respuesta de
     quien contesta nunca llegaria al agente y la misma pregunta se haria en bucle."""
@@ -323,6 +337,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     eventos.emitir("rama", f"Worktree on branch {rama} ({v.repo})", recurso=rama, **ev)
     tk = _token(cfg, v)
     env = {"GITHUB_TOKEN": tk, "GH_TOKEN": tk} if tk else None
+    aut = autoria_de(cfg, t, p)
     contexto = hilos.contexto(p.id, tid) if con_hilo() else ""
     # la parte del plan que toca a este repo (las subtareas sin `repo` van al principal)
     sub = [s for s in (plan or {}).get("subtareas") or [] if (p.repo_por(s.get("repo") or "") or p.repos[0]).alias == v.alias] if plan else []
@@ -357,7 +372,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
     # validar (determinista); si falla, se sube la talla y se reintenta una vez con el motivo
     for intento in (0, 1):
         try:
-            repos.confirmar(wt, f"claude: {sol.titulo}")
+            repos.confirmar(wt, f"claude: {sol.titulo}", aut["trailer"])
             for f in repos.archivos_cambiados(wt, v)[:30]:
                 eventos.emitir("archivo_modificado", f"Changed {f}", recurso=f, **ev)
             res = validacion.comprobar(wt, v)
@@ -381,15 +396,17 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
             raise fallo(s.error or "sin resultado")
 
     # entregar: PR en borrador
-    cuerpo = (f"Automated change for the request:\n\n> {sol.titulo}\n\n{mensaje_agente}\n\n**Automatic checks:** {res.resumen()}\n\n"
+    cuerpo = (f"{aut['linea']}\n\nAutomated change for the request:\n\n> {sol.titulo}\n\n{mensaje_agente}\n\n**Automatic checks:** {res.resumen()}\n\n"
               "Opened as a draft by memo-agente. Nothing is merged or deployed without your review.")
     try:
-        ent = entrega.entregar(wt, v, rama, sol.titulo, cuerpo, tk)
+        ent = entrega.entregar(wt, v, rama, sol.titulo, cuerpo, tk, aut=aut)
     except repos.ErrorGit as e:
         eventos.emitir("error", str(e), **ev)
         raise _Fin(responder("espera_usuario", f"The change passed the checks but I could not publish it: {e}\nIt is committed on branch {rama}.", False)) from None
     if ent["pr"]:
         eventos.emitir("pr", f"Draft pull request opened: {ent['pr']}", recurso=ent["pr"], **ev)
+        if con_hilo():
+            hilos.anadir(p.id, tid, "sistema", f"PR {ent['pr']} · {aut['linea']}", "hito")
     else:
         eventos.emitir("rama", f"Committed on {rama}; no GitHub token, nothing was pushed", recurso=rama, **ev)
     return {"alias": v.alias, "vista": v, "rama": rama, "pr": ent["pr"], "mensaje": mensaje_agente, "checks": res.resumen(), "cuerpo": cuerpo}

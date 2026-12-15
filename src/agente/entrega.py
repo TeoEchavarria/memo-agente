@@ -29,14 +29,54 @@ def abrir_pr(p: Proyecto, rama: str, titulo: str, cuerpo: str, token: str, clien
         raise repos.ErrorGit(f"GitHub rejected the pull request: {str(e)[:200]}") from None
 
 
+def autoria(owner: str | None, equipo: str | None = None, leads: list[str] | None = None, ticket: str = "") -> dict:
+    """C7: quien pidio el trabajo, dicho de tres formas porque el PR lo abre el token del bot.
+    `linea` va en el cuerpo del PR y en el hilo, `revisores` se piden en GitHub y `trailer` va en el commit."""
+    owner = (owner or "").strip().lstrip("@").lower() or None
+    leads = [x for x in (leads or []) if x]
+    if owner:
+        linea = f"Pedido por: @{owner}"
+        revisores = [owner]
+        trailer = f"Requested-by: {owner} <{owner}@users.noreply.github.com>"
+    else:
+        linea = f"Pedido por: leads de {equipo}" if equipo and leads else "Pedido por: (sin dueño)"
+        revisores, trailer = [], ""
+    for l in leads:                         # si el owner no valida (C2), revisan los lead
+        if l not in revisores and not owner:
+            revisores.append(l)
+    if ticket:
+        linea += f" · ticket {ticket}"
+    return {"linea": linea, "revisores": revisores, "trailer": trailer}
+
+
+def pedir_revision(p: Proyecto, url_pr: str, revisores: list[str], token: str, cliente: httpx.Client | None = None) -> bool:
+    """Pide revision a `revisores`. Nunca falla la entrega: GitHub rechaza (422) a quien no es colaborador o abrio el PR."""
+    numero = url_pr.rstrip("/").rsplit("/", 1)[-1]
+    if not token or not revisores or not numero.isdigit():
+        return False
+    c = cliente or httpx.Client(timeout=30)
+    try:
+        r = c.post(f"{API}/repos/{p.repo}/pulls/{numero}/requested_reviewers", json={"reviewers": revisores[:10]},
+                   headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+        return r.status_code in (200, 201)
+    except httpx.HTTPError:
+        return False
+
+
 def entregar(worktree: Path, p: Proyecto, rama: str, titulo: str, cuerpo: str, token: str,
-             cliente: httpx.Client | None = None) -> dict:
-    """Commit + push + PR borrador. Sin token se queda en commit local y lo dice. Devuelve {rama, pr, empujado}."""
-    repos.confirmar(worktree, titulo)
+             cliente: httpx.Client | None = None, aut: dict | None = None) -> dict:
+    """Commit + push + PR borrador. Sin token se queda en commit local y lo dice. Devuelve {rama, pr, empujado}.
+    Con `aut` (de `autoria`): la linea `Pedido por` encabeza el cuerpo, el commit lleva el trailer y se piden revisores."""
+    if aut and aut.get("linea") and aut["linea"] not in cuerpo:
+        cuerpo = f"{aut['linea']}\n\n{cuerpo}"
+    repos.confirmar(worktree, titulo, (aut or {}).get("trailer", ""))
     if not token:
         return {"rama": rama, "pr": "", "empujado": False}
     repos.empujar(worktree, rama, token)
-    return {"rama": rama, "pr": abrir_pr(p, rama, titulo, cuerpo, token, cliente), "empujado": True}
+    url = abrir_pr(p, rama, titulo, cuerpo, token, cliente)
+    if aut and aut.get("revisores"):
+        pedir_revision(p, url, aut["revisores"], token, cliente)
+    return {"rama": rama, "pr": url, "empujado": True}
 
 
 def actualizar_cuerpo(p: Proyecto, url_pr: str, cuerpo: str, token: str, cliente: httpx.Client | None = None) -> bool:
