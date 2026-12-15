@@ -55,6 +55,17 @@ class MemoAPI:
     def tareas(self, sincronizar: bool = False) -> dict:
         return self._req("GET", "/tareas", params={"sincronizar": "true" if sincronizar else "false", "cerradas": 8})
 
+    def responder(self, tarea_id: str, accion: str, texto: str = "") -> dict:
+        """Memo recibe la respuesta por sus endpoints; la validacion de un PR no existe aqui (se valida por el titulo en Google)."""
+        texto = (texto or "").strip()[:1500]
+        if accion in ("answer", "changes"):
+            if not texto:
+                raise ValueError("Write your answer.")
+            return self._req("POST", f"/tareas/{tarea_id}/mensajes", json={"texto": texto})
+        if accion in ("approve", "reject"):
+            return self._req("POST", f"/tareas/{tarea_id}/{'aprobar' if accion == 'approve' else 'rechazar'}", json={"nota": texto or None})
+        raise ValueError("Memo validates through the Google task title.")
+
     def estado(self) -> dict:
         try:
             self.config()

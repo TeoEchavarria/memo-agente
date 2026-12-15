@@ -394,3 +394,536 @@ def test_actividad_junta_las_tareas_de_todas_las_fuentes(srv):
     assert [(s["id"], s["type"], s["connected"]) for s in a["sources"]] == [("google", "google_tasks", True)] and a["memo"]["connected"] is False
     (t,) = a["tasks"]
     assert (t["source"], t["project"], t["repo"], t["size"], t["state_label"]) == ("google", "fime", "backend", "s", "Waiting for you")
+
+
+# ------------------------------------------------------------------ solicitudes: lista, detalle y respuesta desde la interfaz
+def _montar_solicitudes(c, d, monkeypatch):
+    from agente.fuentes import google_tasks
+    from agente.hilos import Hilos
+    c.put("/sources/google", json={"tipo": "google_tasks"}, headers=H)
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    work = d / "work"
+    (work / "fuentes").mkdir(parents=True)
+    pr = "https://github.com/u/fime/pull/3"
+    (work / "fuentes" / "google.json").write_text(json.dumps({"tareas": {
+        "g-A1": {"id": "g-A1", "titulo": "[fime] [fime] #xs En la app del reloj cambiar categorias", "estado": "hecha", "intentos": 1, "creado": "2026-12-11T10:00:00",
+                 "actualizado": "2026-12-11T16:41:37+00:00", "resumen": "Listo", "pendiente": {"lista": "NA", "task": "P1", "tipo": "validacion", "pregunta": "x"},
+                 "entrega": {"prs": [pr], "resumen": "interno", "titular": "Migracion"}},
+        "g-B2": {"id": "g-B2", "titulo": "[fime] #s Otra", "estado": "hecha", "intentos": 1, "creado": "2026-12-10T10:00:00", "actualizado": "2026-12-10T10:00:00", "resumen": "ok"},
+        "g-C3": {"id": "g-C3", "titulo": "[fime] #s Una pregunta", "estado": "espera_usuario", "intentos": 1, "creado": "2026-12-11T11:00:00", "actualizado": "2026-12-11T11:00:00",
+                 "resumen": "¿Cual?", "pendiente": {"lista": "NA", "task": "P2", "tipo": "contexto", "pregunta": "¿Cual archivo?"}}}, "mensajes": {}, "meta": {}}))
+    h = Hilos(work / "hilos")
+    h.anadir("fime", "g-A1", "usuario", "[fime] [fime] #xs En la app del reloj cambiar categorias", "mensaje")
+    h.anadir("fime", "g-A1", "entrega", "[fime] " + pr + " | branch claude/x | files: a.kt, b.kt | checks: ok", "hito")
+    h.poner_ficha("fime", "g-A1", {"v": 1, "tema": "Categorias del reloj", "resumen": "Migra Mercado a Otros", "avisos": ["No compilado"], "prs": [{"alias": "fime", "url": pr, "rama": "claude/x"}]})
+    llamadas = []
+
+    def falso(self, metodo, ruta, **kw):
+        llamadas.append((metodo, ruta, kw.get("json")))
+        return {"title": "[fime] [fime] 3 status : Open", "notes": pr} if metodo == "GET" else {}
+    monkeypatch.setattr(google_tasks.GoogleTasksFuente, "_req", falso)
+    return llamadas
+
+
+def test_lista_de_solicitudes_pone_primero_lo_que_espera_algo_de_ti(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    r = c.get("/projects/fime/requests").json()
+    estados = {x["id"]: x for x in r["requests"]}
+    assert [x["state"] for x in r["requests"]][-1] == "done"                                          # lo terminado, al final
+    a = estados["g-A1"]
+    assert a["state"] == "validate" and a["title"] == "Categorias del reloj" and a["summary"] == "Migra Mercado a Otros"       # tema y resumen de la ficha
+    assert a["prs"] == [{"url": "https://github.com/u/fime/pull/3", "number": 3, "alias": "fime", "state": "", "base": "", "head": ""}] and a["thread"]["messages"] == 2
+    assert estados["g-C3"]["state"] == "answer" and estados["g-C3"]["question"] == "¿Cual archivo?"
+    assert estados["g-B2"]["state"] == "done" and estados["g-B2"]["title"] == "Otra"                  # sin ficha: titulo limpio, sin etiquetas
+    assert {r["requests"][0]["id"], r["requests"][1]["id"]} == {"g-A1", "g-C3"}
+
+
+def test_detalle_de_una_solicitud_trae_ficha_y_titulares(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    det = c.get("/projects/fime/requests/g-A1").json()
+    assert det["ficha"]["avisos"] == ["No compilado"]
+    assert [m["resumen"] for m in det["messages"]] == ["Request · En la app del reloj cambiar categorias", "Delivery · PR #3 · 2 files"]
+    assert all(m["tipo"] != "ficha" for m in det["messages"])                                          # la ficha no va mezclada con los mensajes
+    assert c.get("/projects/fime/requests/g-nope").json()["ficha"] is None
+
+
+def test_tu_respuesta_sale_en_el_hilo_aunque_el_agente_aun_no_haya_vuelto_a_trabajar_el_ticket(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    arch = d / "work" / "fuentes" / "google.json"
+    datos = json.loads(arch.read_text())
+    datos["mensajes"]["g-C3"] = [{"rol": "agente", "texto": "¿Cual archivo?", "creado": "2026-12-11T11:00:00"},
+                                 {"rol": "usuario", "texto": "Categorias.kt", "creado": "2026-12-11T11:05:00"}]
+    arch.write_text(json.dumps(datos))
+    ms = c.get("/projects/fime/requests/g-C3").json()["messages"]                  # el hilo en disco aun no la tiene
+    assert [m["texto"] for m in ms] == ["Categorias.kt"] and ms[0]["pendiente"] and ms[0]["de"] == "usuario" and ms[0]["t"].endswith("+00:00")
+    from agente.hilos import Hilos
+    Hilos(d / "work" / "hilos").espejar("fime", "g-C3", [{"rol": "usuario", "texto": "Categorias.kt"}])      # cuando el agente la copia, no se duplica
+    ms = c.get("/projects/fime/requests/g-C3").json()["messages"]
+    assert [m["texto"] for m in ms] == ["Categorias.kt"] and not ms[0].get("pendiente")
+
+
+def test_responder_desde_la_interfaz_escribe_en_la_fuente_y_despierta_al_agente(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    r = c.post("/projects/fime/requests/g-A1/reply", json={"action": "validate"}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "woken": True}
+    patch = [x for x in llamadas if x[0] == "PATCH"][0]
+    assert patch[1].endswith("/lists/NA/tasks/P1") and patch[2]["title"] == "[fime] [fime] 3 status : CLOSE" and patch[2]["status"] == "completed"
+    pedidos = list((d / "pedidos").glob("*.json"))
+    assert len(pedidos) == 1 and json.loads(pedidos[0].read_text()) == {"sync": True}                  # validar solo se reconoce: pide sincronizar, no gasta una corrida
+    llamadas.clear()
+    assert c.post("/projects/fime/requests/g-C3/reply", json={"action": "answer", "text": "Categorias.kt"}, headers=H).status_code == 200
+    assert any(json.loads(p.read_text()).get("job") == "memo_agent" for p in (d / "pedidos").glob("*.json"))     # responder si despierta al agente para que trabaje
+    assert [x for x in llamadas if x[0] == "PATCH"][0][2]["notes"].endswith("--- Tu respuesta ---\nCategorias.kt")
+
+
+def test_responder_valida_la_peticion_y_respeta_las_defensas(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    u = "/projects/fime/requests/g-A1/reply"
+    assert c.post(u, json={"action": "validate"}).status_code == 403                                   # sin la cabecera de confirmacion
+    assert c.post(u, json={"action": "borrar"}, headers=H).status_code == 400
+    assert c.post(u, json={"action": "answer", "text": "x" * 1501}, headers=H).status_code == 400
+    assert c.post(u, json={"action": "changes", "text": ""}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests/g-nope/reply", json={"action": "answer", "text": "hola"}, headers=H).status_code == 404
+    assert c.get(u).status_code in (404, 405)
+    ro, _ = srv({"UI_SOLO_LECTURA": "1"})
+    assert ro.post(u, json={"action": "validate"}, headers=H).status_code == 403                       # el modo solo lectura tampoco deja contestar
+
+
+def test_el_enlace_externo_del_ticket_y_su_etiqueta_corta(srv, monkeypatch):
+    assert ajustes._etiqueta("https://github.com/u/r/issues/12") == "#12" and ajustes._etiqueta("https://github.com/u/r/pull/3") == "#3"
+    assert ajustes._etiqueta("https://dev.azure.com/o/p/_workitems/edit/456") == "ADO-456"
+    assert ajustes._etiqueta("https://tasks.google.com/x") == "" and ajustes._etiqueta("") == ""
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    assert all({"url", "key"} <= set(x) for x in c.get("/projects/fime/requests").json()["requests"])      # la pantalla oculta el enlace si va vacio
+
+
+def test_las_ultimas_modificaciones_del_proyecto_salen_ordenadas_y_sin_ruido(srv, monkeypatch):
+    from agente.hilos import Hilos
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    work = d / "work"
+    h = Hilos(work / "hilos")
+    h.anadir("fime", "g-A1", "sistema", "Waiting for the user to validate. notas internas", "hito")
+    h.anadir("fime", "g-A1", "agente", "Hice el cambio", "mensaje")                                        # no es un evento: lo cubre la entrega
+    h.anadir("fime", "g-C3", "usuario", "[fime] #s Una pregunta", "mensaje")
+    h.anadir("fime", "g-C3", "agente", "¿Cual archivo?", "pregunta")
+    h.anadir("fime", "universal", "g-B2", "cierre viejo", "cierre")                                         # el hilo general no es una solicitud
+    (work / "jobs-estado.json").write_text(json.dumps({"jobs": {"memo_agent": {"runs": [
+        {"id": "r1", "inicio": "2999-01-01T00:00:00+00:00", "estado": "Succeeded", "usd": 0.4, "recursos": {"proyectos": ["fime"]}, "eventos": [{"texto": "Delivered"}]},
+        {"id": "r2", "inicio": "2999-01-02T00:00:00+00:00", "estado": "Succeeded", "recursos": {"proyectos": ["otro"]}}]}}}))
+    ev = c.get("/projects/fime/events").json()["events"]
+    assert [e["kind"] for e in ev][0] == "run" and ev[0]["state"] == "Succeeded" and ev[0]["text"] == "Delivered"      # lo mas reciente primero; el run de otro proyecto no
+    assert all(ev[i]["t"] >= ev[i + 1]["t"] for i in range(len(ev) - 1))
+    por = {(e["ticket"], e["kind"]) for e in ev}
+    assert {("g-A1", "request"), ("g-A1", "delivery"), ("g-A1", "waiting"), ("g-C3", "request"), ("g-C3", "question")} <= por
+    assert not any(e["ticket"] == "universal" or e["kind"] in ("notice", "plan") for e in ev) and len(ev) == 6
+    entrega = next(e for e in ev if e["kind"] == "delivery")
+    assert entrega["title"] == "Categorias del reloj" and entrega["prs"][0]["number"] == 3 and entrega["text"].startswith("Delivery")
+    assert c.get("/projects/nada/events").json() == {"events": []}
+
+
+def test_crear_un_thread_desde_la_interfaz_lo_deja_en_la_lista_de_entrada_y_despierta_al_agente(srv, monkeypatch):
+    from agente.fuentes import google_tasks
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    llamadas = []
+
+    def falso(self, metodo, ruta, **kw):
+        llamadas.append((metodo, ruta, kw.get("json")))
+        if ruta == "/users/@me/lists":
+            return {"items": [{"id": "CL", "title": "CLAUDE"}]}
+        return {"id": "NEW1"}
+    monkeypatch.setattr(google_tasks.GoogleTasksFuente, "_req", falso)
+    r = c.post("/projects/fime/requests", json={"title": "  Arreglar   el footer ", "text": "Que no se corte en movil", "size": "s"}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "id": "g-NEW1", "woken": True}
+    post = [x for x in llamadas if x[0] == "POST"][0]
+    assert post[1] == "/lists/CL/tasks" and post[2] == {"title": "[fime] #s Arreglar el footer", "notes": "Que no se corte en movil"}     # la misma forma que escribirias en Google
+    assert len(list((d / "pedidos").glob("*.json"))) == 1
+    # defensas: cabecera de confirmacion, proyecto, titulo, talla y fuente
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo"}).status_code == 403
+    assert c.post("/projects/nada/requests", json={"title": "Hola mundo"}, headers=H).status_code == 404
+    assert c.post("/projects/fime/requests", json={"title": "ab"}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo", "size": "xl"}, headers=H).status_code == 400
+    assert c.post("/projects/fime/requests", json={"title": "Hola mundo", "text": "x" * 1501}, headers=H).status_code == 400
+    assert len([x for x in llamadas if x[0] == "POST"]) == 1                                                  # ninguna de las rechazadas llego a Google
+
+
+def _con_github(monkeypatch, estados, mergeados=None, falla=None):
+    """Sin red: el estado de cada PR sale de `estados` y `mergear` solo anota lo que se pidio."""
+    from agente import repos
+    monkeypatch.setattr(ajustes, "_CACHE_PR", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "tk")
+    monkeypatch.setattr(ajustes.entrega, "info_pr", lambda url, tk, c=None: {"state": estados.get(url, ""), "base": "main", "head": "claude/x"})
+
+    def mergear(url, repo, base, tk, *a, **k):
+        if falla:
+            raise repos.ErrorGit(falla)
+        (mergeados if mergeados is not None else []).append((url, repo, base))
+        return {"merged": True, "already": False, "branch_deleted": True, "sha": "s"}
+    monkeypatch.setattr(ajustes.entrega, "mergear", mergear)
+
+
+def test_un_hilo_validado_con_el_pr_abierto_queda_listo_para_mergear(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    pr = "https://github.com/u/fime/pull/3"
+    g = d / "work" / "fuentes" / "google.json"
+    datos = json.loads(g.read_text())
+    datos["tareas"]["g-A1"].pop("pendiente")                                                       # ya lo validaste
+    g.write_text(json.dumps(datos))
+    _con_github(monkeypatch, {pr: "draft"})
+    a = {x["id"]: x for x in c.get("/projects/fime/requests").json()["requests"]}["g-A1"]
+    assert a["state"] == "merge" and a["prs"][0]["state"] == "draft"
+    assert c.get("/projects/fime/requests").json()["requests"][0]["id"] in ("g-A1", "g-C3")          # y sube entre lo que te necesita
+    _con_github(monkeypatch, {pr: "merged"})                                                       # ya mergeado: vuelve a ser Done
+    assert {x["id"]: x for x in c.get("/projects/fime/requests").json()["requests"]}["g-A1"]["state"] == "done"
+
+
+def test_aceptar_el_pr_hace_merge_y_valida_el_hilo_si_estaba_esperando(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    pr = "https://github.com/u/fime/pull/3"
+    hechos = []
+    _con_github(monkeypatch, {pr: "draft"}, hechos)
+    assert c.post("/projects/fime/requests/g-A1/merge", json={}).status_code == 403                  # exige la cabecera
+    r = c.post("/projects/fime/requests/g-A1/merge", json={}, headers=H)
+    assert r.status_code == 200 and r.json() == {"ok": True, "merged": [3], "branches_deleted": 1, "validated": True, "warning": ""}
+    assert hechos == [(pr, "u/fime", "main")]                                                       # solo su repo y la base del proyecto
+    patch = [x for x in llamadas if x[0] == "PATCH"][0]
+    assert patch[2]["title"].endswith("status : CLOSE")                                             # aceptar tambien valida
+    assert c.post("/projects/fime/requests/g-nope/merge", json={}, headers=H).status_code == 404
+    assert c.post("/projects/fime/requests/g-C3/merge", json={}, headers=H).status_code == 400        # sin PR abierto no hay nada que aceptar
+
+
+def test_si_github_rechaza_el_merge_el_hilo_no_se_valida(srv, monkeypatch):
+    c, d = srv()
+    llamadas = _montar_solicitudes(c, d, monkeypatch)
+    _con_github(monkeypatch, {"https://github.com/u/fime/pull/3": "draft"}, falla="GitHub did not merge it (409): Merge conflict")
+    r = c.post("/projects/fime/requests/g-A1/merge", json={}, headers=H)
+    assert r.status_code == 400 and "PR #3 could not be merged" in r.json()["detail"] and "conflict" in r.json()["detail"]
+    assert not [x for x in llamadas if x[0] == "PATCH"]                                              # nada se valido
+
+
+def test_el_proyecto_guarda_el_merge_automatico(srv):
+    c, d = srv()
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}], "auto_merge": True}, headers=H).json()["projects"][0]["auto_merge"] is True
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H).json()["projects"][0]["auto_merge"] is False
+
+
+def test_la_cadena_de_ramas_es_libre_con_auto_merge_por_rama_y_promover_exige_tu_autorizacion(srv, monkeypatch):
+    from agente import repos
+    c, d = srv()
+    cadena = [{"rama": "dev", "auto_merge": True}, {"rama": "staging", "auto_merge": False}, {"rama": "main", "auto_merge": False}]
+    p = c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": cadena}]}, headers=H).json()["projects"][0]
+    r0 = p["repos"][0]
+    assert r0["ramas"] == cadena and r0["rama_base"] == "dev" and r0["rama_prod"] == "main" and p["auto_merge"] is True       # compat: base = la primera, prod = la ultima
+    for malo, motivo in (([{"rama": "dev"}, {"rama": "dev"}], "only once"), ([{"rama": "-x"}], "Invalid branch"), ([{"rama": "a"}] * 0 + [{"rama": f"b{i}"} for i in range(7)], "between 1 and 6")):
+        r = c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": malo}]}, headers=H)
+        assert r.status_code == 400 and motivo in r.json()["detail"], (malo, r.text)
+    monkeypatch.setattr(ajustes, "_CACHE_AHEAD", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "tk")
+    pares = {}
+    monkeypatch.setattr(ajustes.entrega, "adelantados", lambda repo, prod, dev, tk, c=None: pares.setdefault((dev, prod), len(pares) + 3))
+    envs = c.get("/projects/fime/environments").json()["environments"]
+    assert envs == [{"alias": "fime", "repo": "u/fime", "branches": [{"name": "dev", "auto_merge": True, "ahead": None, "locked": False, "env": "dev"},
+                                                                       {"name": "staging", "auto_merge": False, "ahead": 3, "locked": False, "env": "staging"},
+                                                                       {"name": "main", "auto_merge": False, "ahead": 4, "locked": True, "env": "prod"}]}]
+    assert list(pares) == [("dev", "staging"), ("staging", "main")]                                                 # cada rama se compara con la anterior
+    llamadas = []
+    monkeypatch.setattr(ajustes.entrega, "promover", lambda repo, a, b, tk, *x, **k: llamadas.append((repo, a, b)) or {"number": 9, "url": "u", "merged": True})
+    assert c.post("/projects/fime/promote", json={"to": "main"}).status_code == 403                                      # sin la cabecera no hay promocion
+    r = c.post("/projects/fime/promote", json={"to": "main"}, headers=H)
+    assert r.status_code == 200 and r.json()["from"] == "staging" and r.json()["to"] == "main" and llamadas == [("u/fime", "staging", "main")]
+    assert c.post("/projects/fime/promote", json={}, headers=H).json()["to"] == "staging"                                 # por defecto: el siguiente a la entrada
+    assert c.post("/projects/fime/promote", json={"to": "dev"}, headers=H).status_code == 400                             # no se "promueve" a la rama de entrada
+    assert c.post("/projects/fime/promote", json={"to": "otra"}, headers=H).status_code == 400
+    assert c.post("/projects/nada/promote", json={}, headers=H).status_code == 404
+    monkeypatch.setattr(ajustes.entrega, "promover", lambda *a, **k: (_ for _ in ()).throw(repos.ErrorGit("Nothing to promote: main already has everything in staging.")))
+    assert "Nothing to promote" in c.post("/projects/fime/promote", json={"to": "main"}, headers=H).json()["detail"]
+    # el formato anterior (rama_base + rama_prod + auto_merge del proyecto) sigue valiendo y se lee como cadena
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "rama_base": "dev", "rama_prod": "main"}], "auto_merge": True}, headers=H)
+    assert c.get("/projects").json()["projects"][0]["repos"][0]["ramas"] == [{"rama": "dev", "auto_merge": True}, {"rama": "main", "auto_merge": False}]
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)                                              # una sola rama: sin promocion
+    assert c.post("/projects/fime/promote", json={}, headers=H).status_code == 400
+    assert c.get("/projects/nada/environments").json() == {"environments": []}
+
+
+def test_un_item_del_tablero_que_nadie_mando_al_agente_es_idle_y_se_puede_enviar(srv):
+    assert ajustes._estado_solicitud({"state": "fuera", "failures": 0}, 2) == "idle" and "start" in ajustes.ACCIONES
+
+
+def test_un_refresh_pide_al_agente_que_guarde_las_fuentes_como_mucho_cada_10_segundos(srv, monkeypatch):
+    c, d = srv()
+    monkeypatch.setattr(ajustes, "_ULTIMO_SYNC", {"t": 0.0})
+    c.get("/projects/fime/requests")                                                       # leer lo guardado no pide nada
+    assert not (d / "pedidos").exists() or not list((d / "pedidos").glob("*.json"))
+    c.get("/projects/fime/requests?sync=1")
+    c.get("/projects/fime/requests?sync=1")                                                # clics seguidos: una sola peticion
+    pedidos = [json.loads(p.read_text()) for p in (d / "pedidos").glob("*.json")]
+    assert pedidos == [{"sync": True}]
+    monkeypatch.setattr(ajustes, "_ULTIMO_SYNC", {"t": 0.0})                                # pasados 10 s vuelve a pedirse
+    c.get("/projects/fime/requests?sync=1")
+    assert len(list((d / "pedidos").glob("*.json"))) == 2
+
+
+def test_las_epicas_agrupan_a_sus_tareas_por_el_id_del_contenido():
+    pedidos = [{"id": "gh-e", "content_id": "I_e", "parent_content": "", "children_total": 3, "children_done": 1},
+               {"id": "gh-1", "content_id": "I_1", "parent_content": "I_e", "children_total": 0, "children_done": 0},
+               {"id": "gh-2", "content_id": "I_2", "parent_content": "I_e", "children_total": 0, "children_done": 0},
+               {"id": "gh-suelto", "content_id": "I_s", "parent_content": "", "children_total": 0, "children_done": 0},
+               {"id": "g-google", "content_id": "", "parent_content": "", "children_total": 0, "children_done": 0},
+               {"id": "gh-huerfano", "content_id": "I_h", "parent_content": "I_que_no_esta", "children_total": 0, "children_done": 0}]
+    ajustes._ligar_epicas(pedidos)
+    por = {r["id"]: r for r in pedidos}
+    assert por["gh-e"]["epic"] and por["gh-e"]["children"] == ["gh-1", "gh-2"] and por["gh-e"]["parent"] is None
+    assert por["gh-1"]["parent"] == "gh-e" and not por["gh-1"]["epic"]
+    assert not por["gh-suelto"]["epic"] and not por["g-google"]["epic"] and por["g-google"]["parent"] is None            # sin tablero no hay epicas
+    assert por["gh-huerfano"]["parent"] is None                                                                          # el padre no esta entre los items: queda suelto
+
+
+def test_el_proyecto_guarda_auto_validate_y_lo_conserva_al_guardar_otras_cosas(srv):
+    c, d = srv()
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}], "auto_validate": True}, headers=H).json()["projects"][0]["auto_validate"] is True
+    assert c.get("/projects").json()["projects"][0]["auto_validate"] is True                                  # sobrevive a recargar
+    assert c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H).json()["projects"][0]["auto_validate"] is False       # apagado por defecto
+
+
+def _actividad_con_epica(monkeypatch, gastos=(0.0, 0.0), estados=("fuera", "fuera")):
+    def fila(i, titulo, **kw):
+        base = {"id": i, "source": "gh", "title": titulo, "project": "fime", "repo": "fime", "size": "s", "state": "fuera", "state_label": "", "awaiting": None, "prs": [], "question": "",
+                "updated": "2026-12-14T10:00:00", "summary": "", "url": "", "native": "Backlog", "spent": 0.0, "failures": 0, "content_id": "", "parent_content": "",
+                "children_total": 0, "children_done": 0, "attempts": 0, "last_run": None, "unknown_project": None}
+        return {**base, **kw}
+    tareas = [fila("gh-e", "Epica", content_id="I_e", children_total=2, url="https://github.com/u/fime/issues/1"),
+              fila("gh-a", "Tarea A", content_id="I_a", parent_content="I_e", url="https://github.com/u/fime/issues/3", spent=gastos[0], state=estados[0]),
+              fila("gh-b", "Tarea B", content_id="I_b", parent_content="I_e", url="https://github.com/u/fime/issues/2", spent=gastos[1], state=estados[1])]
+    monkeypatch.setattr(ajustes, "actividad", lambda d, env, semillas, sync=False: {"tasks": tareas, "sources": [], "last_trigger": None, "max_failures": 2})
+
+
+def test_el_autopilot_de_una_epica_se_enciende_con_tope_y_se_ve_su_estado_y_gasto(srv, monkeypatch):
+    c, d = srv()
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    _actividad_con_epica(monkeypatch, gastos=(1.25, 0.5))
+    ep = {r["id"]: r for r in c.get("/projects/fime/requests").json()["requests"]}["gh-e"]
+    assert ep["epic"] and ep["autopilot"]["status"] == "idle" and ep["autopilot"]["spent"] == 1.75 and not ep["autopilot"]["active"]        # apagado por defecto
+    assert c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 5}).status_code == 403                             # exige la cabecera
+    r = c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 5}, headers=H)
+    assert r.status_code == 200 and r.json()["woken"] is True
+    a = r.json()["autopilot"]
+    assert a["active"] and a["cap"] == 5.0 and a["status"] == "running" and a["libre"] and a["siguiente"] == "gh-b"                          # por numero de issue: #2 antes que #3
+    assert ajustes.autopilot.cargar(d)["I_e"] == {"activo": True, "tope_usd": 5.0, "proyecto": "fime"}
+    assert any(json.loads(p.read_text()).get("job") == "memo_agent" for p in (d / "pedidos").glob("*.json"))                          # arranca en segundos
+    c.put("/projects/fime/epics/gh-e/autopilot", json={"active": True, "cap_usd": 1.5}, headers=H)                                       # tope por debajo de lo gastado
+    assert {r["id"]: r for r in c.get("/projects/fime/requests").json()["requests"]}["gh-e"]["autopilot"]["status"] == "capped"
+    assert c.put("/projects/fime/epics/gh-e/autopilot", json={"active": False}, headers=H).json()["autopilot"]["status"] == "idle"        # apagar conserva el tope
+    assert ajustes.autopilot.cargar(d)["I_e"]["tope_usd"] == 1.5
+
+
+def test_el_autopilot_valida_lo_que_recibe(srv, monkeypatch):
+    c, d = srv()
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime"}]}, headers=H)
+    _actividad_con_epica(monkeypatch)
+    for cuerpo in ({"active": True, "cap_usd": 0}, {"active": True, "cap_usd": 500}, {"active": True, "cap_usd": "mucho"}, {"cap_usd": 5}, {"active": "si"}):
+        assert c.put("/projects/fime/epics/gh-e/autopilot", json=cuerpo, headers=H).status_code == 400, cuerpo
+    assert c.put("/projects/fime/epics/gh-a/autopilot", json={"active": True}, headers=H).status_code == 400                      # solo una epica
+    assert c.put("/projects/fime/epics/gh-nada/autopilot", json={"active": True}, headers=H).status_code == 404
+    assert c.put("/projects/nada/epics/gh-e/autopilot", json={"active": True}, headers=H).status_code == 404
+    assert ajustes.autopilot.cargar(d) == {}                                                                                      # nada rechazado llego a guardarse
+
+
+def test_epica_cuenta_como_avance_lo_que_esta_en_done_aunque_la_sub_issue_siga_abierta(srv):
+    from agente.ajustes import _ligar_epicas
+    mk = lambda i, st, nat="", parent="", cid="", total=0, done=0: {"id": i, "state": st, "native": nat, "parent_content": parent, "content_id": cid, "children_total": total, "children_done": done}
+    out = [mk("e", "idle", "Backlog", cid="E", total=3, done=0), mk("a", "done", "Done", parent="E"), mk("b", "working", "Ready", parent="E"), mk("c", "done", "Done", parent="E")]
+    _ligar_epicas(out)
+    e = out[0]
+    assert e["epic"] and e["children_done"] == 2 and e["children_total"] == 3
+    out2 = [mk("e", "idle", "Backlog", cid="E", total=5, done=4), mk("a", "done", "Done", parent="E")]       # GitHub ya cuenta 4 cerradas: no se achica
+    _ligar_epicas(out2)
+    assert out2[0]["children_done"] == 4 and out2[0]["children_total"] == 5
+
+
+def test_solicitud_detenida_por_el_tope_de_tokens_lo_dice_y_cuando_se_libera(srv):
+    import json as _j
+    from datetime import datetime, timedelta, timezone
+    from agente.ajustes import _marcar_detenidas
+    c, d = srv()
+    work = d / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
+    corridas = [{"id": "x1", "inicio": (ahora - timedelta(minutes=50)).isoformat(timespec="seconds"), "fin": "z", "estado": "ok", "tokens": 300_000, "usd": 3.0},
+                {"id": "x2", "inicio": (ahora - timedelta(minutes=10)).isoformat(timespec="seconds"), "fin": "z", "estado": "ok", "tokens": 200_000, "usd": 2.0}]
+    (work / "corridas.json").write_text(_j.dumps(corridas))
+    esperando = {"state": "working", "store_state": "respondida", "native": "Needs info"}
+    out = [dict(esperando), {"state": "done", "store_state": "hecha", "native": "Done"}]
+    _marcar_detenidas(d, {"WORKDIR": str(work)}, out)
+    s = out[0]["stopped"]
+    assert s["kind"] == "budget" and s["used"] == 500_000 and s["cap"] == 400_000 and s["resume_at"].endswith("+00:00") and "stopped" not in out[1]
+    (d / "agente-config.json").write_text(_j.dumps({"tokens_hora": 1_000_000}))                           # con el tope subido ya no es el tope: solo espera su turno
+    out = [dict(esperando)]
+    _marcar_detenidas(d, {"WORKDIR": str(work)}, out)
+    assert out[0]["stopped"]["kind"] == "queued"
+
+
+def test_los_topes_del_agente_se_leen_y_se_cambian_desde_la_interfaz(srv):
+    c, d = srv()
+    r = c.get("/agent/limits").json()
+    assert r["config"]["tokens_hora"] == 400_000 and r["permitido"]
+    assert c.put("/agent/limits", json={"tokens_hora": 900_000}).status_code == 403                         # exige la cabecera
+    assert c.put("/agent/limits", json={"tokens_hora": "mucho"}, headers=H).status_code == 400
+    assert c.put("/agent/limits", json={"tokens_hora": 99_000_000}, headers=H).status_code == 400            # fuera de rango
+    ok = c.put("/agent/limits", json={"tokens_hora": 900_000, "usd_corrida": 3}, headers=H).json()
+    assert ok["config"]["tokens_hora"] == 900_000 and ok["config"]["usd_corrida"] == 3.0 and ok["config"]["tokens_dia"] == 1_500_000
+    assert json.loads((d / "agente-config.json").read_text())["tokens_hora"] == 900_000                       # lo que lee el agente
+
+
+def test_la_rama_de_produccion_sale_bloqueada_y_sin_auto_merge_aunque_este_encendido_en_los_ajustes(srv, monkeypatch):
+    from agente import ajustes
+    c, d = srv()
+    cadena = [{"rama": "dev", "auto_merge": True}, {"rama": "main", "auto_merge": True}]          # alguien encendio el auto-merge de produccion
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": cadena}]}, headers=H)
+    monkeypatch.setattr(ajustes, "_CACHE_AHEAD", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "")
+    b = c.get("/projects/fime/environments").json()["environments"][0]["branches"]
+    assert [(x["name"], x["auto_merge"], x["locked"]) for x in b] == [("dev", True, False), ("main", False, True)]
+
+
+def test_checks_de_un_pr_pendientes_fallidos_y_ok(monkeypatch):
+    import httpx
+    from agente import entrega
+
+    def cliente(runs, estados=(), mergeable="clean"):
+        def h(req):
+            u = str(req.url)
+            if u.endswith("/pulls/9"):
+                return httpx.Response(200, json={"head": {"sha": "abc"}, "mergeable_state": mergeable})
+            if "/check-runs" in u:
+                return httpx.Response(200, json={"check_runs": runs})
+            return httpx.Response(200, json={"statuses": list(estados)})
+        return httpx.Client(transport=httpx.MockTransport(h))
+    url = "https://github.com/u/fime/pull/9"
+    ok = {"status": "completed", "conclusion": "success"}
+    assert entrega.checks_pr(url, "tk", cliente([ok, ok]))["state"] == "success"
+    assert entrega.checks_pr(url, "tk", cliente([ok, {"status": "in_progress"}]))["state"] == "pending"
+    assert entrega.checks_pr(url, "tk", cliente([ok, {"status": "completed", "conclusion": "failure"}]))["state"] == "failure"
+    assert entrega.checks_pr(url, "tk", cliente([], [{"state": "pending"}]))["pending"] == 1
+    assert entrega.checks_pr(url, "tk", cliente([]))["state"] == "none"                                    # sin checks: se deja mergear
+    assert entrega.checks_pr(url, "tk", cliente([ok], mergeable="dirty"))["conflicts"] is True
+    assert entrega.checks_pr(url, "", None)["state"] == "none"                                             # sin token no se sabe
+
+
+# ------------------------------------------------------------------ `.memo-agente.yml` (docs/ambientes.md)
+def _con_yaml(c, d, monkeypatch, texto=None):
+    from agente import configrepo
+    w = d / "work"
+    monkeypatch.setenv("WORKDIR", str(w))
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": [{"rama": "dev", "auto_merge": False}, {"rama": "main", "auto_merge": False}]}],
+                                  "config": {"repo": "fime", "path": ".memo-agente.yml"}}, headers=H)
+    res = configrepo.parsear(texto or "flujo:\n  - {ambiente: dev, rama: dev, auto_merge: true}\n  - {ambiente: prod, rama: main}\nrepos:\n  fime:\n    validar: ['pytest -q']\n", ("fime",))
+    assert res.ok, res.errores
+    configrepo.escribir_cache(w, "fime", {"estado": "ok", "sha": "abc1234ffff", "leido": "2026-12-15T10:00:00Z", "datos": res.datos, "texto": "x: 1\n"})
+    return w
+
+
+def test_la_lista_de_proyectos_trae_el_estado_del_archivo_y_lo_que_manda(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    p = c.get("/projects").json()["projects"][0]
+    assert p["config"] == {"repo": "fime", "path": ".memo-agente.yml"} and set(p["origen"]) >= {"flujo", "validar"}
+    assert p["config_status"]["estado"] == "ok" and p["config_status"]["sha"] == "abc1234" and p["config_status"]["branch"] == "dev"
+    assert [b["auto_merge"] for b in p["repos"][0]["ramas"]] == [True, False] and p["repos"][0]["validar"] == ["pytest -q"]      # lo que manda el YAML, ya resuelto
+
+
+def test_cambiar_desde_la_interfaz_lo_que_manda_el_yaml_se_rechaza_y_lo_demas_se_guarda(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    p = c.get("/projects").json()["projects"][0]
+    malo = json.loads(json.dumps(p))
+    malo["repos"][0]["ramas"][0]["auto_merge"] = False                  # el interruptor de dev: lo posee el YAML
+    r = c.put("/projects/fime", json=malo, headers=H)
+    assert r.status_code == 400 and "configuration file" in r.json()["detail"] and "flujo" in r.json()["detail"]
+    ok = json.loads(json.dumps(p))
+    ok["max_agentes"] = 4                                               # el YAML no lo define
+    assert c.put("/projects/fime", json=ok, headers=H).status_code == 200
+    crudo = json.loads((d / "proyectos.json").read_text())["proyectos"][0]
+    assert crudo["max_agentes"] == 4 and crudo["repos"][0]["ramas"][0]["auto_merge"] is False          # el JSON sigue siendo de los ajustes (no se horneo el YAML)
+
+
+def test_elegir_el_archivo_y_ver_su_detalle(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    g = c.get("/projects/fime/config?text=1").json()
+    assert g["enabled"] and g["estado"] == "ok" and g["path"] == ".memo-agente.yml" and g["text"] == "x: 1\n" and g["repos"] == [{"alias": "fime", "repo": "u/fime"}]
+    assert c.put("/projects/fime/config-source", json={"repo": "fime", "path": "ops/agente.yml"}).status_code == 403              # exige la cabecera
+    assert c.put("/projects/fime/config-source", json={"repo": "nope", "path": "x.yml"}, headers=H).status_code == 400            # el repo debe ser del proyecto
+    assert c.put("/projects/fime/config-source", json={"repo": "fime", "path": "../x"}, headers=H).status_code == 400
+    r = c.put("/projects/fime/config-source", json={"repo": "fime", "path": "ops/agente.yml"}, headers=H)
+    assert r.status_code == 200 and r.json()["path"] == "ops/agente.yml"
+    off = c.put("/projects/fime/config-source", json={}, headers=H).json()
+    assert off["enabled"] is False and off["default_path"] == ".memo-agente.yml"
+    assert c.get("/projects/nada/config").status_code == 404
+
+
+def test_el_editor_valida_en_vivo_genera_la_plantilla_y_solo_propone_un_pr(srv, monkeypatch):
+    from agente import ajustes
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    v = c.post("/projects/fime/config/validate", json={"text": "flujo:\n  - {rama: ../x}\n"}, headers=H)
+    assert v.status_code == 200 and v.json()["ok"] is False and any("invalid branch" in e for e in v.json()["errors"])
+    ok = c.post("/projects/fime/config/validate", json={"text": "flujo:\n  - {ambiente: dev, rama: dev, auto_merge: true}\n  - {ambiente: prod, rama: main}\n"}, headers=H).json()
+    assert ok["ok"] and ok["summary"]["fime"][0] == {"branch": "dev", "env": "dev", "auto_merge": True, "pipelines": 0} and "flujo" in ok["owns"]
+    assert "version: 1" in c.get("/projects/fime/config/template").json()["text"]
+    assert c.post("/projects/fime/config/propose", json={"text": "version: 1\n"}).status_code == 403                               # exige la cabecera
+    assert c.post("/projects/fime/config/propose", json={"text": "flujo: ["}, headers=H).status_code == 400                         # no abre un PR con un archivo roto
+    abiertos = []
+    monkeypatch.setattr(ajustes, "_token_github", lambda *a: "tk")
+    monkeypatch.setattr(ajustes.configrepo if hasattr(ajustes, "configrepo") else __import__("agente.configrepo", fromlist=["x"]), "proponer_pr",
+                        lambda repo, rama, ruta, texto, tk, titulo="", cliente=None: abiertos.append((repo, rama, ruta)) or {"url": "https://x/pull/1", "number": 1, "branch": "memo-config/x"})
+    r = c.post("/projects/fime/config/propose", json={"text": "version: 1\nflujo:\n  - {ambiente: dev, rama: dev}\n"}, headers=H)
+    assert r.status_code == 200 and r.json()["number"] == 1 and abiertos == [("u/fime", "dev", ".memo-agente.yml")]                   # contra la rama de entrada del repo elegido
+
+
+def test_la_ruta_de_feedback_exige_cabecera_valida_adjuntos_y_conoce_la_solicitud(srv, monkeypatch):
+    import base64 as b
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    u = "/projects/fime/requests/g-A1/feedback"
+    assert c.post(u, json={"text": "hola"}).status_code == 403                                                              # exige la cabecera
+    assert c.post("/projects/fime/requests/g-nope/feedback", json={"text": "hola"}, headers=H).status_code == 404
+    malo = c.post(u, json={"text": "hola", "attachments": [{"name": "virus.exe", "data": b.b64encode(b"MZ").decode()}]}, headers=H)
+    assert malo.status_code == 400 and "not allowed" in malo.json()["detail"]
+    falso = c.post(u, json={"text": "hola", "attachments": [{"name": "a.png", "data": b.b64encode(b"no soy png").decode()}]}, headers=H)
+    assert falso.status_code == 400 and "real .png" in falso.json()["detail"]
+    r = c.post(u, json={"text": "hola"}, headers=H)                                                                         # Google Tasks no sabe del feedback: se dice
+    assert r.status_code == 404
+
+
+def test_crear_editar_y_eliminar_exigen_cabecera_y_una_fuente_que_sepa(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)                                              # solo Google Tasks: no sabe editar ni borrar
+    u = "/projects/fime/requests/g-A1"
+    assert c.put(u, json={"title": "Nuevo titulo"}).status_code == 403
+    assert c.post(u + "/delete", json={"confirm": "#1"}).status_code == 403
+    r = c.put(u, json={"title": "Nuevo titulo", "text": ""}, headers=H)
+    assert r.status_code == 400 and "use GitHub Projects" in r.json()["detail"]
+    r = c.post(u + "/delete", json={"confirm": "#1"}, headers=H)
+    assert r.status_code == 400 and "use GitHub Projects" in r.json()["detail"]
+    assert c.get(u + "?body=1").status_code == 400
+    assert c.put("/projects/fime/requests/g-nope", json={"title": "Nuevo titulo"}, headers=H).status_code == 404
+    assert c.put(u, json={"title": "x"}, headers=H).status_code == 400                       # titulo demasiado corto
+
+
+def test_un_ticket_borrado_desaparece_de_la_actividad_con_su_lapida(srv, monkeypatch):
+    c, d = srv()
+    _montar_solicitudes(c, d, monkeypatch)
+    antes = {r["id"] for r in c.get("/projects/fime/requests").json()["requests"]}
+    assert "g-A1" in antes
+    (d / "eliminados.json").write_text(json.dumps({"g-A1": __import__("time").time()}))
+    despues = {r["id"] for r in c.get("/projects/fime/requests").json()["requests"]}
+    assert "g-A1" not in despues and antes - despues == {"g-A1"}

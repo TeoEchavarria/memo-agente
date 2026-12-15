@@ -7,7 +7,8 @@ espera() {  # metodo ruta codigo_esperado
   if [ "$got" = "$3" ]; then echo "ok    $1 $2 -> $got"; else echo "FALLA $1 $2 -> $got (esperaba $3)"; fallos=$((fallos+1)); fi
 }
 espera GET  /                                   200
-espera GET  /api/mlflow/health                  404   # MLflow ya no forma parte del proyecto
+espera PUT  /api/settings/projects/web/epics/x/autopilot 403   # encender el modo autonomo de una epica sin la cabecera X-Requested-With
+espera GET  /api/mlflow/health                 404   # MLflow ya no forma parte del proyecto
 espera POST /api/memo/tareas                    403   # Memo: solo lectura
 espera PUT  /api/memo/config                    403
 espera DELETE /api/memo/memoria/x               403
@@ -30,9 +31,25 @@ espera GET  /team.js                            200
 espera GET  /api/settings/teams                 200
 espera PUT  /api/settings/teams                 403   # sin la cabecera X-Requested-With
 espera GET  /api/settings/sources               200
+espera GET  /api/settings/agent/limits          200
+espera GET  /api/settings/projects/web/config   404   # el detalle del .memo-agente.yml de un proyecto (aqui no existe)
+espera PUT  /api/settings/projects/web/config-source 403   # elegir el archivo de configuracion sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/config/propose 403   # abrir el PR del archivo de configuracion sin la cabecera
+espera POST /api/settings/projects/web/config/validate 403
+espera POST /api/settings/projects/web/pipelines/run 403   # lanzar un workflow de CI sin la cabecera
+espera PUT  /api/settings/agent/limits          403   # cambiar los topes de gasto del agente sin la cabecera X-Requested-With
+espera GET  /api/settings/projects/web/requests 200
+espera GET  /api/settings/projects/web/events   200
+espera GET  /api/settings/projects/web/environments 200
+espera POST /api/settings/projects/web/promote  403   # promover a produccion sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests 403   # crear un thread sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/merge 403   # aceptar un PR sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/reply 403   # sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/feedback 403   # feedback con adjuntos sin la cabecera X-Requested-With
+espera PUT  /api/settings/projects/web/requests/x 403   # editar un ticket sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/requests/x/delete 403   # borrar un issue sin la cabecera X-Requested-With
 espera PUT  /api/settings/sources/google        403   # sin la cabecera X-Requested-With
 espera DELETE /api/settings/sources/google      403
-espera GET  /api/settings/google/login          400   # sin client ID y secreto
 espera PUT  /api/settings/connections/github    403   # sin la cabecera X-Requested-With
 espera DELETE /api/settings/jobs/memo_agent     403
 espera POST /api/settings/jobs/memo_agent/run   403

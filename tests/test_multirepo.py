@@ -55,7 +55,7 @@ def test_un_proyecto_con_dos_repos_y_los_segundos_corchetes():
 def test_formato_anterior_se_lee_como_un_repo_y_se_escribe_en_el_nuevo(tmp_path):
     (tmp_path / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "fime", "repo": "u/fime", "rama_base": "dev", "validar": ["pytest -q"]}]}))
     p = proyectos.cargar_proyectos(tmp_path, tmp_path)["fime"]
-    assert p.repos == (proyectos.Repo("fime", "u/fime", "dev", ("pytest -q",)),)
+    assert p.repos == (proyectos.Repo("fime", "u/fime", "dev", ("pytest -q",), "", (proyectos.Rama("dev", ambiente="dev"),)),)
     proyectos.guardar(tmp_path, tmp_path, "fime", {"repos": [{"repo": "u/fime", "rama_base": "dev"}, {"repo": "u/fime-backend"}], "ambientes": ["preview"]})
     d = json.loads((tmp_path / "proyectos.json").read_text())["proyectos"][0]
     assert [r["alias"] for r in d["repos"]] == ["fime", "backend"] and d["repo"] == "u/fime" and d["rama_base"] == "dev"
@@ -129,12 +129,12 @@ def mundo(tmp_path, monkeypatch):
     real = repos.asegurar_clon
     monkeypatch.setattr(repos, "asegurar_clon", lambda rd, p, tk="", remoto_=None: real(rd, p, tk, remoto=str(remotos[p.repo])))
     monkeypatch.setenv("GITHUB_TOKEN", "t")
-    prs, cuerpos = [], []
-    monkeypatch.setattr(entrega, "abrir_pr", lambda p, rama, titulo, cuerpo, token, cliente=None: prs.append(p.repo) or f"https://github.com/{p.repo}/pull/{len(prs)}")
+    prs, cuerpos, bodies = [], [], []
+    monkeypatch.setattr(entrega, "abrir_pr", lambda p, rama, titulo, cuerpo, token, cliente=None: (prs.append(p.repo), bodies.append(cuerpo)) and f"https://github.com/{p.repo}/pull/{len(prs)}")
     monkeypatch.setattr(entrega, "actualizar_cuerpo", lambda p, url, cuerpo, token, cliente=None: cuerpos.append((p.repo, cuerpo)) or True)
     evf = tmp_path / "ev.jsonl"
     monkeypatch.setenv(eventos.VARIABLE, str(evf))
-    return {"cfg": cfg, "prs": prs, "cuerpos": cuerpos, "eventos": evf, "remotos": remotos}
+    return {"cfg": cfg, "prs": prs, "cuerpos": cuerpos, "eventos": evf, "remotos": remotos, "bodies": bodies}
 
 
 def tarea(titulo, **kw):

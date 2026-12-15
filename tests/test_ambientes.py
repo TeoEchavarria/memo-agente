@@ -20,7 +20,7 @@ def _p(ramas=CADENA, **k):
 def test_proyecto_antiguo_se_lee_igual(tmp_path):
     (tmp_path / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "web", "repo": "u/web", "rama_base": "dev"}]}))
     p = proyectos.cargar_proyectos(tmp_path / "no", tmp_path)["web"]
-    assert p.ramas == () and p.cadena == (Rama("dev", "dev"),) and p.auto_validate is False
+    assert p.cadena == (Rama("dev", ambiente="dev"),) and p.auto_validate is False        # (mezclado con C: `ramas` siempre trae la cadena del repo)
 
 
 def test_cadena_antigua_sin_ambientes_y_auto_validate_global(tmp_path):
@@ -103,8 +103,8 @@ def test_llega_hasta_pruebas_y_se_detiene_en_prod(tmp_path, monkeypatch):
     monkeypatch.setattr(eventos, "emitir", lambda tipo, texto, **k: emitidos.append((tipo, texto)))
     p, c = _p(), _Cliente()
     ok = lambda wt, p: SimpleNamespace(ok=True, resumen=lambda: "ok")
-    assert entrega.promover(p, "dev", "tk", tmp_path, comprobar=ok, cliente=c)["promovida"] is True
-    r = entrega.promover(p, "pruebas", "tk", tmp_path, comprobar=ok, cliente=c)
+    assert entrega.promover_cadena(p, "dev", "tk", tmp_path, comprobar=ok, cliente=c)["promovida"] is True
+    r = entrega.promover_cadena(p, "pruebas", "tk", tmp_path, comprobar=ok, cliente=c)
     assert r["promovida"] is False and "person" in r["motivo"]
     assert c.merges == [("dev", "pruebas")]
     assert emitidos[-1][0] == "promocion" and "Not promoted" in emitidos[-1][1]
@@ -115,6 +115,6 @@ def test_pruebas_que_falla_no_se_promueve(tmp_path, monkeypatch):
     monkeypatch.setattr(eventos, "emitir", lambda tipo, texto, **k: emitidos.append(texto))
     p, c = _p(), _Cliente()
     mal = lambda wt, p: SimpleNamespace(ok=False, resumen=lambda: "pytest failed")
-    r = entrega.promover(p, "pruebas", "tk", tmp_path, autorizado=True, comprobar=mal, cliente=c)
+    r = entrega.promover_cadena(p, "pruebas", "tk", tmp_path, autorizado=True, comprobar=mal, cliente=c)
     assert r["promovida"] is False and c.merges == []
     assert any("pytest failed" in t for t in emitidos)

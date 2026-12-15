@@ -127,6 +127,19 @@ def fusionar(worktree: Path, rama: str, mensaje: str) -> bool:
         return False
 
 
+def alinear_con_remoto(worktree: Path, rama: str, token: str = "") -> None:
+    """Trae `origin/<rama>` y, si lo local no tiene nada que el remoto no tenga (un worktree reutilizado de una entrega anterior), lo deja igual: asi se
+    trabaja sobre lo ultimo que hay en el PR. Si hay commits locales sin empujar se conservan."""
+    git(["fetch", "origin", rama], worktree, token)
+    try:
+        git(["merge-base", "--is-ancestor", "HEAD", f"origin/{rama}"], worktree)
+    except ErrorGit:
+        return
+    if git(["status", "--porcelain"], worktree):
+        return
+    git(["reset", "--hard", f"origin/{rama}"], worktree)
+
+
 def conflictos(worktree: Path) -> list[str]:
     return [x for x in git(["diff", "--name-only", "--diff-filter=U"], worktree).splitlines() if x]
 

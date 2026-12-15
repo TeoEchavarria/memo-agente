@@ -118,6 +118,10 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
     tz = ZoneInfo(cfg.zona)
     ahora_fn = ahora_fn or (lambda: datetime.now(tz))
     estado = runner.Estado(cfg)
+    if parar is not None:                                  # el bucle permanente: lo que quedo "Running" de antes ya no corre
+        cerrados = estado.cerrar_huerfanos()
+        if cerrados:
+            log.warning("%d run(s) interrumpidos por un reinicio se marcaron como fallidos", cerrados)
     n = 0
     while vueltas is None or n < vueltas:
         n += 1
@@ -125,7 +129,12 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
             ahora = ahora_fn()
             todos, rotos = declaracion.cargar_jobs(cfg.ajustes_dir, cfg.config_dir)
             validos = {j.clave: j for j in todos if not j.errores}
+            if parar is not None:                                  # el bucle permanente: la pantalla ve lo ultimo de cada fuente sin esperar a que corra el job
+                _sincronizar_fuentes(cfg)
+            reanudar = reanudar_si_libre(cfg, api)                 # lo que quedo en cola por un tope sigue solo en cuanto se libera
             ctx = runner.Ctx(cfg, api, pol, estado, validos)
+            if reanudar and "memo_agent" in validos:
+                runner.correr_job(ctx, validos["memo_agent"], "manual")
             horarios = None
             for j in todos:
                 reg = estado.job(j.clave)
@@ -143,6 +152,10 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                     continue
                 estado.datos["atendidos"].append(pid)
                 estado.guardar()
+                if ped.get("sync"):                                                # solo poner al dia las fuentes (el Refresh de la interfaz)
+                    if parar is not None:
+                        _sincronizar_fuentes(cfg)
+                    continue
                 clave = str(ped.get("job", ""))
                 if clave in validos:
                     log.info("Run now: %s%s", clave, f" (task {ped['task']})" if ped.get("task") else "")
@@ -162,6 +175,64 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                 dormir(5)
                 if parar():
                     return
+                if _pedido_nuevo(cfg, estado) or (cfg.workdir / "reanudar.json").is_file():       # una respuesta desde la pantalla (o Run now, o una reanudacion) no espera
+                    break
+
+
+def reanudar_si_libre(cfg: Config, api) -> bool:
+    """True si una corrida se corto por un tope (tokens por hora/dia o el limite del plan de Claude, o el Autopilot pidio seguir) y ahora el agente ya puede
+    trabajar: el bucle lanza entonces UNA corrida que retoma todo lo que quedo en cola. Sin intervencion tuya. La marca vive en /work (el agente no escribe en /ajustes)."""
+    marca = cfg.workdir / "reanudar.json"
+    try:
+        if not marca.is_file() or not api.config().get("permitido", True):
+            return False
+        motivo = json.loads(marca.read_text(encoding="utf-8")).get("motivo", "")
+        marca.unlink(missing_ok=True)
+        log.info("tope liberado (%s): se retoma lo que estaba en cola", motivo)
+        return True
+    except Exception as e:  # noqa: BLE001 - reanudar es un extra: nunca rompe la vuelta
+        log.warning("no pude reanudar: %s", e)
+        return False
+
+
+def _sincronizar_fuentes(cfg: Config) -> None:
+    """Pone al dia el almacen local de cada fuente directa (Google Tasks, GitHub Projects, Azure DevOps): lo que ves en la pantalla sale de ahi. No corre el
+    job ni gasta tokens: solo lee las fuentes y aplica lo que ya hiciste (validar, responder, mover a Ready). Un fallo queda en la tarjeta de esa fuente."""
+    from . import fuentes
+    try:
+        lista = fuentes.cargar(cfg).lista
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude cargar las fuentes: %s", e)
+        return
+    for f in lista:
+        if not hasattr(f, "sincronizar"):
+            continue
+        try:
+            f.sincronizar()
+            if hasattr(f, "vigilar_conflictos"):                                   # un PR entregado con merge conflict vuelve a la cola para resolverse en su rama
+                f.vigilar_conflictos()
+        except Exception as e:  # noqa: BLE001 - el error ya queda en la fuente; las demas siguen
+            log.warning("no pude sincronizar %s: %s", getattr(f, "id", "?"), e)
+    _sincronizar_config(cfg)
+
+
+def _sincronizar_config(cfg: Config) -> None:
+    """Pone al dia lo que manda el `.memo-agente.yml` de cada proyecto (cache en /work/config-repo). Con ETag casi no cuesta; un fallo queda en la cache, no tumba la vuelta."""
+    from . import configrepo, flujo, proyectos
+    try:
+        ps = proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir, cfg.workdir)
+        configrepo.sincronizar(cfg.workdir, ps, lambda p: flujo._token(cfg, p))
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude sincronizar la configuracion de los proyectos: %s", e)
+
+
+def _pedido_nuevo(cfg: Config, estado) -> bool:
+    """Hay un pedido de corrida (Run now, respuesta desde la pantalla) que aun no se atendio."""
+    from . import declaracion
+    try:
+        return any(pid not in estado.datos["atendidos"] for pid, _ in declaracion.pedidos(cfg.ajustes_dir))
+    except OSError:
+        return False
 
 
 def _proximo_cron(j, ahora: datetime, tz: ZoneInfo):

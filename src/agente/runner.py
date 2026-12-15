@@ -63,6 +63,23 @@ class Estado:
             except (OSError, TypeError, ValueError, RuntimeError) as e:   # RuntimeError: otro hilo toco el dict mientras se serializaba
                 log.warning("no pude escribir el estado de los jobs: %s", e)
 
+    def cerrar_huerfanos(self) -> int:
+        """Un run que sigue en `Running` cuando el proceso arranca es de una ejecucion anterior que se corto (contenedor parado, reinicio): no puede
+        seguir corriendo. Se marca `Failed` con el motivo, junto con sus tasks. Solo lo llama el bucle permanente al arrancar. Devuelve cuantos cerro."""
+        n = 0
+        for reg in self.datos["jobs"].values():
+            for run in reg.get("runs", []):
+                if run.get("estado") == "Running" and not run.get("fin"):
+                    run.update(estado="Failed", fin=ahora_iso(), error="Interrupted: the agent was restarted while this run was in progress.")
+                    for fila in run.get("tareas", []):
+                        if fila.get("estado") in ("Running", "Pending"):
+                            fila.update(estado="Failed" if fila["estado"] == "Running" else "Skipped", fin=ahora_iso(),
+                                        error=fila.get("error") or "Interrupted: the agent was restarted.")
+                    n += 1
+        if n:
+            self.guardar()
+        return n
+
     def ultimo_disparo(self, clave: str) -> datetime | None:
         try:
             return datetime.fromisoformat(self.job(clave)["ultimo_disparo"])

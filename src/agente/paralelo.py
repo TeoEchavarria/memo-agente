@@ -128,12 +128,12 @@ def ejecutar(*, cfg, pol, sistema, t: dict, p, plan: dict, integracion: Path, ra
     return {"ok": not bloqueos, "bloqueos": bloqueos, "mensaje": "; ".join(bloqueos), **tot}
 
 
-def _resolver(cfg, pol, sistema, agente, integracion: Path, rama: str, usd: float, segundos: int, env, tot: dict) -> bool:
+def _resolver(cfg, pol, sistema, agente, integracion: Path, rama: str, usd: float, segundos: int, env, tot: dict, contexto: str = "") -> bool:
     """Agente resolutor: arregla los conflictos de un merge abierto. True si quedo todo resuelto y confirmado."""
     archivos = repos.conflictos(integracion)
     eventos.emitir("agente_inicia", f"Resolver agent: {len(archivos)} conflicted file(s)", recurso="agent-resolver")
     s = agente(cfg, pol, "A git merge left conflicts in: " + ", ".join(archivos) + ". Edit those files to keep the intent of both sides, "
-               "removing every conflict marker. Do not run git commands.", esquema=ESQUEMA_SUBTAREA, sistema=sistema, cwd=integracion,
+               "removing every conflict marker. Do not run git commands." + (f"\n{contexto}" if contexto else ""), esquema=ESQUEMA_SUBTAREA, sistema=sistema, cwd=integracion,
                usd_max=usd, timeout=segundos, env=env, mcp=None)
     tot["usd"] += s.usd
     tot["tokens"] += s.tokens

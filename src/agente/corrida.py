@@ -19,6 +19,7 @@ from .ejecutor import Salida, ejecutar
 from .esquemas import ESQUEMA_RESULTADO, ESQUEMA_TRIAJE
 
 log = logging.getLogger("agente.corrida")
+MAX_CORTES = 3          # veces que una tarea puede quedar cortada por el presupuesto de la corrida antes de preguntarte (cada una se reintenta sola)
 MAX_FALLOS = 2          # tras esto se le avisa a Teo en vez de reintentar para siempre
 
 
@@ -66,11 +67,13 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     if lim:                              # E4: ni se abre la corrida; se reintenta sola y retoma tras el reinicio
         _publicar_limite(cfg, api)
         log.info("corrida omitida: limite del plan hasta %s", lim["hasta"])
+        _marcar_reanudar(cfg, "limite del plan de Claude")
         return {"estado": "omitida", "motivo": f"{limite_plan.ETIQUETA} until {lim['hasta']}"}
     try:
         corrida = api.iniciar_corrida(disparador)
     except TopeAgotado as e:
         log.info("corrida omitida: %s", e)
+        _marcar_reanudar(cfg, str(e))
         return {"estado": "omitida", "motivo": str(e)}
     cid, usd_corrida = corrida["corrida_id"], float(corrida["usd_corrida"])
     sistema = (cfg.prompts_dir / "sistema.md").read_text(encoding="utf-8")
@@ -91,13 +94,16 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                 _publicar_limite(cfg, api)
                 estado, plan = "recortada", lim["hasta"]
                 log.info("limite del plan hasta %s: el resto de la cola espera al reinicio", plan)
+                _marcar_reanudar(cfg, "limite del plan de Claude")
                 break
             if not _tope_ok(api):
                 estado = "recortada"
                 log.info("tope alcanzado a mitad de corrida")
+                _marcar_reanudar(cfg, "tope alcanzado a mitad de corrida")
                 break
             if usd >= usd_corrida:
                 estado = "recortada"
+                _marcar_reanudar(cfg, "presupuesto de la corrida agotado: sigue la cola")        # lo que queda en cola continua solo, sin esperar al siguiente horario
                 break
             eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
             salto = salto_por_modo(cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
@@ -123,10 +129,25 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
             tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
             gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
             _anotar_coste(cfg, t, r, eq)
-            if r["error"] and str(r["error"]).startswith(limite_plan.ETIQUETA):
-                _publicar_limite(cfg, api)               # E4: no es un fallo de la tarea; se corta la cola hasta el reinicio
+            if hasattr(api, "anotar_gasto"):             # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
+                try:
+                    api.anotar_gasto(t["id"], r["usd"])
+                except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
+                    log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
+            if r["error"] and (str(r["error"]).startswith(limite_plan.ETIQUETA) or limite_plan.activo(cfg.workdir)):   # se acabo el cupo del plan: no es culpa de la tarea
+                _publicar_limite(cfg, api)               # E4: se avisa a la otra instancia; la cola sigue sola tras el reinicio (`reanudar.json`)
+                errores.append(f"{t['titulo'][:40]}: Claude plan limit reached; waiting for the reset")
                 estado, plan = "recortada", (limite_plan.activo(cfg.workdir) or {}).get("hasta") or "reset"
+                _marcar_reanudar(cfg, "limite del plan de Claude")
                 break
+            clave_corte = f"{t['id']}#corte"
+            if r["error"] and "error_max_budget_usd" in str(r["error"]) and fallos.get(clave_corte, 0) + 1 < MAX_CORTES:
+                fallos[clave_corte] = fallos.get(clave_corte, 0) + 1         # se acabo el presupuesto de la corrida a mitad de tarea: NO es un fallo ni una pregunta,
+                errores.append(f"{t['titulo'][:40]}: per-run budget used up; it continues in the next run ({fallos[clave_corte]}/{MAX_CORTES - 1})")
+                estado = "recortada"                                          # sigue en la siguiente corrida (que se pide sola); solo si se repite varias veces se te pregunta
+                _marcar_reanudar(cfg, "presupuesto de la corrida agotado a mitad de tarea")
+                continue
+            fallos.pop(clave_corte, None)
             if r["error"]:
                 errores.append(f"{t['titulo'][:40]}: {r['error']}")
                 fallos[t["id"]] = fallos.get(t["id"], 0) + 1
@@ -153,9 +174,8 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
                                tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
         except Exception as e:  # noqa: BLE001
             log.error("no pude cerrar la corrida %s: %s", cid, e)
-    if plan:                                             # E4: omitida = se reintenta sola; tras el reinicio retoma la cola
-        return {"estado": "omitida", "motivo": f"{limite_plan.ETIQUETA} until {plan}", "tareas": hechas, "errores": errores,
-                "tokens": tokens, "usd": round(usd, 4), "pausados": sorted(pausados)}
+    if estado == "ok" and hechas and not errores:
+        _encadenar(cfg, api)
     return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
             "pausados": sorted(pausados)}
 
@@ -274,6 +294,36 @@ def _anotar_coste(cfg: Config, t: dict, r: dict, equipo: str | None = None) -> N
         log.warning("no pude anotar el coste de %s: %s", t.get("id"), e)
 
 
+def _encadenar(cfg: Config, api) -> None:
+    """Modo autonomo: si una epica sigue teniendo una tarea por soltar, pide otra corrida enseguida (cada tarea parte de lo ya mergeado de la anterior). Con un
+    maximo de corridas seguidas por tanda; cualquier parada (pregunta, fallo, tope, entrega sin validar) hace que `autopilot_pendiente` sea falso y se corte."""
+    from . import autopilot, declaracion
+    ruta = cfg.workdir / "autopilot-cadena.json"
+    try:
+        hay = bool(getattr(api, "autopilot_pendiente", lambda: False)())
+        n = int(json.loads(ruta.read_text(encoding="utf-8")).get("n", 0)) if ruta.is_file() else 0
+        if not hay:
+            ruta.unlink(missing_ok=True)                    # tanda terminada: la siguiente empieza de cero
+            return
+        if n >= autopilot.MAX_ENCADENADAS:
+            log.warning("autopilot: %d corridas seguidas; se detiene hasta la siguiente corrida manual o programada", n)
+            ruta.unlink(missing_ok=True)
+            return
+        ruta.write_text(json.dumps({"n": n + 1}), encoding="utf-8")
+        _marcar_reanudar(cfg, f"autopilot: corrida encadenada {n + 1}")           # el agente no escribe en /ajustes: el bucle lee esta marca y corre
+        log.info("autopilot: queda trabajo en una epica, corrida encadenada %d", n + 1)
+    except Exception as e:  # noqa: BLE001 - encadenar es opcional: nunca debe romper la corrida
+        log.warning("autopilot: no pude encadenar: %s", e)
+
+
+def _marcar_reanudar(cfg: Config, motivo: str) -> None:
+    """Quedo trabajo en cola por un tope (tokens o plan de Claude): cuando se libere, el bucle pide solo una corrida (`programador.reanudar_si_libre`)."""
+    try:
+        (cfg.workdir / "reanudar.json").write_text(json.dumps({"motivo": motivo[:120]}), encoding="utf-8")
+    except OSError as e:
+        log.warning("no pude marcar la reanudacion: %s", e)
+
+
 def _tope_ok(api: MemoAPI) -> bool:
     """El servidor manda en el tope: se vuelve a preguntar entre tarea y tarea."""
     try:
@@ -376,13 +426,15 @@ def _token(cfg: Config, p) -> str:
     return secretos.token_proyecto(cfg.ajustes_dir, p.id) or os.environ.get("GITHUB_TOKEN", "")
 
 
-def preparar_checkout(cfg: Config, t: dict, sol) -> "Path | None":
+def preparar_checkout(cfg: Config, t: dict, sol, rama: str | None = None, desde: str | None = None) -> "Path | None":
     """Con proyecto: clon compartido + worktree propio de esta tarea en una rama `claude/...` (el agente nunca toca el clon)."""
     p = sol.vista or sol.proyecto                         # el proyecto reducido al repo elegido (`[proyecto][repo]`)
     repos.asegurar_clon(cfg.repos_dir, p, _token(cfg, p))
-    rama = "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
+    rama = rama or "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
     carpeta = "repo" if not p.carpeta or p.carpeta == p.id else f"repo-{p.alias}"
-    return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, reutilizar=True)
+    if desde:                                              # iteracion sobre un PR aun abierto: se continua en su rama (hay que traerla)
+        repos.git(["fetch", "origin", rama], repos.dir_proyecto(cfg.repos_dir, p), _token(cfg, p))
+    return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, desde=desde, reutilizar=True)
 
 
 def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max, sol=None) -> Salida:
@@ -410,11 +462,17 @@ def ejecutor_trabajo(cfg, pol, sistema, t, triaje, modo, usd_max, sol=None) -> S
 
 
 def _avisar_fallo(api: MemoAPI, t: dict, corrida_id: str, error: str) -> None:
-    """Tras varios fallos seguidos se lo dice a Teo (la tarea pasa a esperar su respuesta)."""
+    """Tras varios fallos seguidos se lo dice a Teo (la tarea pasa a esperar su respuesta). Un limite del plan de Claude NO es un fallo de la tarea."""
+    from .ejecutor import detectar_limite_plan
+    if detectar_limite_plan(error):
+        return
+    if "error_max_budget_usd" in error:
+        msg = (f"This task needs more budget than one run allows (it was cut {MAX_CORTES} times). Raise “US$ per run” in Usage → Agent limits and answer here "
+               "to retry, or tell me how to split it.")
+    else:
+        msg = f"No pude procesar esta tarea ({MAX_FALLOS} intentos). Último error: {error[:300]}\nReformúlala o dime cómo seguir."
     try:
-        api.resultado(t["id"], {"corrida_id": corrida_id, "estado": "espera_usuario", "avance": False,
-                                "mensaje": f"No pude procesar esta tarea ({MAX_FALLOS} intentos). Último error: {error[:300]}\n"
-                                           "Reformúlala o dime cómo seguir."})
+        api.resultado(t["id"], {"corrida_id": corrida_id, "estado": "espera_usuario", "avance": False, "mensaje": msg})
     except Exception as e:  # noqa: BLE001
         log.error("no pude avisar el fallo de %s: %s", t["id"], e)
 
