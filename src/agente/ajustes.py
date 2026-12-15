@@ -155,6 +155,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
     except (OSError, ValueError):
         pass
     ps = proyectos.cargar_proyectos(semillas, d)
+    eqm = equipos.cargar_equipos(d)
     for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista:
         info, items = _estado_fuente(f, sincronizar)
         out["sources"].append(info)
@@ -162,7 +163,11 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False) -> 
             out["memo"] = {"connected": True, "synced": info["synced"], "error": info["error"]}
         for t in items:
             sol = proyectos.resolver(str(t.get("titulo", "")), ps)
-            out["tasks"].append({"id": t.get("id"), "source": f.id, "title": sol.titulo[:140], "project": sol.proyecto.id if sol.proyecto else None,
+            # C2: dueño guardado en la sincronizacion; los validadores se calculan al vuelo (un cambio de rol aplica enseguida)
+            owner = t.get("owner")
+            validadores = equipos.dueno(t.get("asignados"), sol.proyecto, eqm, None).validadores if t.get("owner_origen") else []
+            out["tasks"].append({"owner": owner, "owner_name": eqm.personas[owner].nombre if owner in eqm.personas else None,
+                                 "owner_source": t.get("owner_origen"), "validators": validadores,"id": t.get("id"), "source": f.id, "title": sol.titulo[:140], "project": sol.proyecto.id if sol.proyecto else None,
                                  "repo": sol.vista.alias if sol.vista else None, "unknown_project": sol.error or None, "size": sol.talla if sol.proyecto else None,
                                  "state": t.get("estado"), "state_label": ESTADOS_TAREA.get(t.get("estado"), str(t.get("estado"))),
                                  "attempts": int(t.get("intentos") or 0), "failures": int(fallos.get(t.get("id"), 0)),

@@ -46,6 +46,7 @@ def _tarea(t: dict) -> dict:
     """Lo que ve el agente de la tarea. El hilo (preguntas y respuestas) va SIEMPRE, no solo en las tallas con hilo propio: sin el, la respuesta de
     quien contesta nunca llegaria al agente y la misma pregunta se haria en bucle."""
     return {"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion_propuesta": t.get("accion"),
+            **({"owner": t["owner"]} if t.get("owner") else {}),
             "hilo": [{"rol": m.get("rol"), "texto": str(m.get("texto", ""))[:1500]} for m in (t.get("hilo") or [])[-12:]]}
 
 

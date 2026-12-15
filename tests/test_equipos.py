@@ -92,3 +92,43 @@ def test_guardar_ida_y_vuelta_y_equipo_en_uso(tmp_path):
     with pytest.raises(ValueError, match="fime"):
         E.guardar(tmp_path, _con(equipos=lambda e: e[:1]), {"movil": ["fime"]})
     assert set(E.cargar_equipos(tmp_path).equipos) == {"plataforma", "movil"}
+
+
+# ------------------------------------------------------------------ dueño (C2): una prueba por fila de la tabla
+M = E.validar(EJEMPLO)
+FIME = P.Proyecto("fime", "a/c", equipos=("movil",))                    # lead: ana-dev; viewer: luis-qa
+
+
+def test_dueno_asignado_miembro():
+    assert E.dueno(["Ana-Dev"], FIME, M, "TeoEchavarria") == ("ana-dev", "assignee", ["ana-dev"], ["ana-dev"])
+    pl = P.Proyecto("x", "a/b", equipos=("plataforma",))
+    assert E.dueno(["ana-dev"], pl, M) == ("ana-dev", "assignee", ["ana-dev"], ["ana-dev", "teoechavarria"])
+
+
+def test_dueno_asignado_viewer_o_sin_equipo_en_el_proyecto():
+    assert E.dueno(["luis-qa"], FIME, M) == ("luis-qa", "assignee_fuera", ["luis-qa", "ana-dev"], ["ana-dev"])
+    assert E.dueno(["teoechavarria"], FIME, M) == ("teoechavarria", "assignee_fuera", ["teoechavarria", "ana-dev"], ["ana-dev"])
+
+
+def test_dueno_asignado_desconocido():
+    assert E.dueno(["extrano"], FIME, M) == ("extrano", "desconocido", ["extrano", "ana-dev"], ["ana-dev"])
+
+
+def test_dueno_varios_asignados():
+    d = E.dueno(["luis-qa", "teoechavarria", "ana-dev"], FIME, M)
+    assert d.owner == "luis-qa" and d.origen == "assignee_fuera"
+    assert d.notificar == ["luis-qa", "teoechavarria", "ana-dev"] and d.validadores == ["ana-dev"]
+
+
+def test_dueno_sin_asignado_con_equipos():
+    assert E.dueno([], FIME, M, "TeoEchavarria") == (None, "lead", ["ana-dev"], ["ana-dev"])
+
+
+def test_dueno_personal_sin_proyecto_o_con_equipo_borrado():
+    assert E.dueno([], P.Proyecto("memo", "a/d"), M, "TeoEchavarria") == ("teoechavarria", "personal", [], [])
+    assert E.dueno([], None, M, "TeoEchavarria") == ("teoechavarria", "personal", [], [])
+    assert E.dueno([], P.Proyecto("x", "a/b", equipos=("borrado",)), M, "u") == ("u", "personal", [], [])
+
+
+def test_dueno_ignora_logins_invalidos():
+    assert E.dueno(["@todos y mas", "ana-dev"], FIME, M).owner == "ana-dev"
