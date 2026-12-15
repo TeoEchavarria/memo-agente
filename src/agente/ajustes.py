@@ -368,6 +368,7 @@ def _prs(urls: list, ficha: dict) -> list[dict]:
     return out
 
 
+_CACHE_CHECKS: dict = {}      # url -> (cuando, checks)
 _CACHE_PR: dict = {}          # url -> (cuando, estado): GitHub se consulta a lo mas una vez por minuto por PR (lo ya mergeado/cerrado, por una hora)
 
 
@@ -387,6 +388,14 @@ def _estado_prs(d: Path, env: dict, proyecto: str, prs: list[dict]) -> None:
         info = entrega.info_pr(p["url"], tk) if tk else {"state": "", "base": "", "head": ""}
         p["state"], p["base"], p["head"] = info["state"], info["base"], info.get("head", "")
         _CACHE_PR[p["url"]] = (ahora, p["state"], p["base"], p["head"])
+    for p in prs:                                                   # comprobaciones de los PR abiertos: cache de 8 s mientras hay pendientes (se ve cuando terminan), 45 s si no
+        if p.get("state") not in ("open", "draft") or not tk:
+            continue
+        c = _CACHE_CHECKS.get(p["url"])
+        if not c or ahora - c[0] > (8 if c[1]["state"] == "pending" else 45):
+            c = (ahora, entrega.checks_pr(p["url"], tk))
+            _CACHE_CHECKS[p["url"]] = c
+        p["checks"] = c[1]
 
 
 def _etiqueta(url: str) -> str:
@@ -680,7 +689,9 @@ def ambientes_proyecto(d: Path, env: dict, semillas: Path, proyecto: str) -> dic
                     c = (ahora, entrega.adelantados(r.repo, b.nombre, cad[i - 1].nombre, tk))
                     _CACHE_AHEAD[clave] = c
                 ahead = c[1]
-            ramas.append({"name": b.nombre, "auto_merge": b.auto_merge, "ahead": ahead})
+            ultima = len(cad) > 1 and i == len(cad) - 1             # produccion: nunca recibe un merge automatico, haya lo que haya en los ajustes
+            ramas.append({"name": b.nombre, "auto_merge": b.auto_merge and not ultima, "ahead": ahead, "locked": ultima,
+                          "env": "dev" if i == 0 and len(cad) > 1 else "prod" if ultima else "" if len(cad) == 1 else "staging"})
         out.append({"alias": r.alias, "repo": r.repo, "branches": ramas})
     return {"environments": out}
 

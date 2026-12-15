@@ -233,7 +233,7 @@ def _anotar_merge(cfg, p, hilos, tid: str, prs: list) -> None:
             hilos.anadir(p.id, tid, "sistema", f"Merged PR #{n} into {entrada.nombre}.", "hito", resumen=f"Merged · PR #{n}")
         if fusiono:
             for i in range(1, len(cadena)):
-                if not cadena[i].auto_merge:
+                if not cadena[i].auto_merge or i == len(cadena) - 1:      # la ultima (produccion) nunca se promueve sola, aunque tenga auto_merge en los ajustes
                     break
                 a, b = cadena[i - 1].nombre, cadena[i].nombre
                 try:

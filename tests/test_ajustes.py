@@ -631,8 +631,9 @@ def test_la_cadena_de_ramas_es_libre_con_auto_merge_por_rama_y_promover_exige_tu
     pares = {}
     monkeypatch.setattr(ajustes.entrega, "adelantados", lambda repo, prod, dev, tk, c=None: pares.setdefault((dev, prod), len(pares) + 3))
     envs = c.get("/projects/fime/environments").json()["environments"]
-    assert envs == [{"alias": "fime", "repo": "u/fime", "branches": [{"name": "dev", "auto_merge": True, "ahead": None}, {"name": "staging", "auto_merge": False, "ahead": 3},
-                                                                       {"name": "main", "auto_merge": False, "ahead": 4}]}]
+    assert envs == [{"alias": "fime", "repo": "u/fime", "branches": [{"name": "dev", "auto_merge": True, "ahead": None, "locked": False, "env": "dev"},
+                                                                       {"name": "staging", "auto_merge": False, "ahead": 3, "locked": False, "env": "staging"},
+                                                                       {"name": "main", "auto_merge": False, "ahead": 4, "locked": True, "env": "prod"}]}]
     assert list(pares) == [("dev", "staging"), ("staging", "main")]                                                 # cada rama se compara con la anterior
     llamadas = []
     monkeypatch.setattr(ajustes.entrega, "promover", lambda repo, a, b, tk, *x, **k: llamadas.append((repo, a, b)) or {"number": 9, "url": "u", "merged": True})
@@ -780,3 +781,38 @@ def test_los_topes_del_agente_se_leen_y_se_cambian_desde_la_interfaz(srv):
     ok = c.put("/agent/limits", json={"tokens_hora": 900_000, "usd_corrida": 3}, headers=H).json()
     assert ok["config"]["tokens_hora"] == 900_000 and ok["config"]["usd_corrida"] == 3.0 and ok["config"]["tokens_dia"] == 1_500_000
     assert json.loads((d / "agente-config.json").read_text())["tokens_hora"] == 900_000                       # lo que lee el agente
+
+
+def test_la_rama_de_produccion_sale_bloqueada_y_sin_auto_merge_aunque_este_encendido_en_los_ajustes(srv, monkeypatch):
+    from agente import ajustes
+    c, d = srv()
+    cadena = [{"rama": "dev", "auto_merge": True}, {"rama": "main", "auto_merge": True}]          # alguien encendio el auto-merge de produccion
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": cadena}]}, headers=H)
+    monkeypatch.setattr(ajustes, "_CACHE_AHEAD", {})
+    monkeypatch.setattr(ajustes, "_token_github", lambda d, env, proyecto: "")
+    b = c.get("/projects/fime/environments").json()["environments"][0]["branches"]
+    assert [(x["name"], x["auto_merge"], x["locked"]) for x in b] == [("dev", True, False), ("main", False, True)]
+
+
+def test_checks_de_un_pr_pendientes_fallidos_y_ok(monkeypatch):
+    import httpx
+    from agente import entrega
+
+    def cliente(runs, estados=(), mergeable="clean"):
+        def h(req):
+            u = str(req.url)
+            if u.endswith("/pulls/9"):
+                return httpx.Response(200, json={"head": {"sha": "abc"}, "mergeable_state": mergeable})
+            if "/check-runs" in u:
+                return httpx.Response(200, json={"check_runs": runs})
+            return httpx.Response(200, json={"statuses": list(estados)})
+        return httpx.Client(transport=httpx.MockTransport(h))
+    url = "https://github.com/u/fime/pull/9"
+    ok = {"status": "completed", "conclusion": "success"}
+    assert entrega.checks_pr(url, "tk", cliente([ok, ok]))["state"] == "success"
+    assert entrega.checks_pr(url, "tk", cliente([ok, {"status": "in_progress"}]))["state"] == "pending"
+    assert entrega.checks_pr(url, "tk", cliente([ok, {"status": "completed", "conclusion": "failure"}]))["state"] == "failure"
+    assert entrega.checks_pr(url, "tk", cliente([], [{"state": "pending"}]))["pending"] == 1
+    assert entrega.checks_pr(url, "tk", cliente([]))["state"] == "none"                                    # sin checks: se deja mergear
+    assert entrega.checks_pr(url, "tk", cliente([ok], mergeable="dirty"))["conflicts"] is True
+    assert entrega.checks_pr(url, "", None)["state"] == "none"                                             # sin token no se sabe

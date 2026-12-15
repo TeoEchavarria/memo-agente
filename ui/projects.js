@@ -141,13 +141,22 @@ const stopTip = (s) => s.kind === "plan"
   : s.kind === "budget"
   ? `${s.reason.charAt(0).toUpperCase() + s.reason.slice(1)}: ${Number(s.used).toLocaleString("en-US")} of ${Number(s.cap).toLocaleString("en-US")} tokens.${s.resume_at ? ` It resumes by itself around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or raise the limit.` : " Raise the limit to continue."}`
   : s.reason;
-const stChip = (r) => (r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+const stChip = (r) => (prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> Checks running</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
   : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
 const needsYou = (r) => ["validate", "merge", "answer", "approve"].includes(r.state);
 const prLive = (p) => ({ merged: " · merged", draft: " · draft", closed: " · closed" }[p.state] || "");
 const openPrs = (r) => (r.prs || []).filter((p) => p.state !== "merged" && p.state !== "closed");
+/* Por que NO se puede mergear todavia (o null): las comprobaciones del PR corren, fallaron o hay conflictos. Se ve de inmediato en el boton. */
+const prGate = (r) => {
+  const cs = openPrs(r).map((q) => ({ q, c: q.checks })).filter((x) => x.c);
+  const run = cs.find((x) => x.c.state === "pending");
+  if (run) return { kind: "wait", text: `Waiting for checks · ${run.c.total - run.c.pending}/${run.c.total}`, tip: "The pull request's checks are still running. You can merge when they finish; this updates by itself." };
+  if (cs.some((x) => x.c.conflicts)) return { kind: "bad", text: "Merge conflicts", tip: "GitHub reports conflicts in this pull request. Resolve them there, then merge." };
+  if (cs.some((x) => x.c.state === "failure")) return { kind: "bad", text: "Checks failed", tip: "At least one check failed on this pull request. Open it to see which." };
+  return null;
+};
 
 function msgHtml(m) {
   return `<details class="msg"><summary><span class="who">${esc(whoOf(m.de))}</span><span class="t">${esc(m.resumen)}</span><span class="when">${esc(fmtAgo(parseFecha(m.t)))}</span></summary>
@@ -182,8 +191,9 @@ async function pageProject(id, query) {
   view.innerHTML = `<div class="pp-head"><h1>${esc(id)}</h1><span class="pp-meta" id="psub"></span><span class="muted small" id="note"></span><span class="sp"></span>
       <div class="seg" id="seg"><button type="button" data-tab="activity" class="on">Activity</button><button type="button" data-tab="threads">Threads</button><button type="button" data-tab="memory">Memory</button></div>
       <button class="btn small" id="refresh">${ICON.refresh}<span id="refresh-t">Refresh</span></button>${canWrite() ? `<button class="btn small" id="edit">Edit</button>` : ""}</div>
-    <div class="pp-env" id="envbar"></div>
-    <div class="pp-split" id="p-activity"><section class="act-col"><div class="act-bar"><div class="seg" id="actview" role="group" aria-label="Activity view"><button type="button" data-v="tree">Tree</button><button type="button" data-v="timeline">Timeline</button></div><span class="muted small" id="act-hint"></span></div><div class="act-main" id="act-main"></div></section><aside class="act-runs"><div class="pp-lh"><strong>Runs</strong></div><div id="act-runs"></div></aside></div>
+    <div class="pp-split" id="p-activity"><section class="act-col"><div class="act-bar"><div class="seg" id="actview" role="group" aria-label="Activity view"><button type="button" data-v="tree">Tree</button><button type="button" data-v="timeline">Timeline</button></div><span class="muted small" id="act-hint"></span></div><div class="act-main" id="act-main"></div></section><aside class="act-runs"><div class="side-card"><div class="pp-lh"><strong>Runs</strong></div><div id="act-runs"></div></div>
+      <div class="side-card"><div class="pp-lh"><strong>Environments</strong><span class="muted small" id="env-sub"></span></div><div class="env-panel" id="envbar"></div></div>
+      <div class="side-card"><div class="pp-lh"><strong>Active tickets</strong><span class="muted small" id="active-sub"></span></div><div id="active-panel">${loading}</div></div></aside></div>
     <div class="pp-cols" id="p-threads" hidden><aside class="pp-left"><div class="pp-lh"><strong id="lcount">Threads</strong><span class="lh-r"><label class="small muted"><input type="checkbox" id="closed"> Show closed</label>${teamsOn && ME.login ? `<label class="small muted mine-only"><input type="checkbox" id="mine-only" ${SCOPE === "mine" ? "checked" : ""}> Only my threads</label>` : ""}${canWrite() ? `<button type="button" class="btn small primary" id="newth-open">${ICON.plus || "+"} New</button>` : ""}</span></div>
       <div class="stf-row"><select id="stfilter" aria-label="Filter by status"><option value="">All statuses</option></select></div>
       <form class="newth" id="newth" hidden><input name="title" placeholder="What should the agent do?" maxlength="140" autocomplete="off" required>
@@ -216,15 +226,37 @@ async function pageProject(id, query) {
   const renderEnv = () => {
     if (gone()) return;
     const multi = ENVS.length > 1;
-    const trust = `<label class="switch mini ${canWrite() ? "" : "off"}" title="When the agent delivers a pull request and its checks pass, it counts as validated: you only write prompts. Branches without auto-merge still ask you."><input type="checkbox" id="autovalidate" ${p.auto_validate ? "checked" : ""} ${canWrite() ? "" : "disabled"}><span class="knob"></span><span>Auto-validate</span></label>`;
-    $("#envbar").innerHTML = trust + ENVS.map((e) => {
-      const chain = e.branches.map((b, i) => {
-        const link = i ? `<span class="flow-link"><span class="muted">→</span>${b.ahead == null ? "" : `<span class="muted small">${b.ahead ? b.ahead + (b.ahead === 1 ? " commit" : " commits") : "up to date"}</span>`}${PROMOTING === e.alias + ":" + b.name ? `<span class="req-sent busy"><span class="spin" aria-hidden="true"></span> Promoting…</span>` : canWrite() && b.ahead !== 0 ? `<button type="button" class="btn small" data-promote="${esc(e.alias)}" data-to="${esc(b.name)}" title="Merge ${esc(e.branches[i - 1].name)} into ${esc(b.name)}">Promote</button>` : ""}<span class="muted">→</span></span>` : "";
-        const tip = i ? `Changes promoted into ${b.name} ${b.auto_merge ? "merge by themselves" : "need your OK"}.` : `The agent's pull requests land here. ${b.auto_merge ? "After you validate a thread, its PR merges by itself." : "You merge each PR yourself."}`;
-        return `${link}<span class="branch ${b.auto_merge ? "auto" : ""}" title="${esc(tip)}"><span class="bn">${esc(b.name)}</span><label class="switch mini ${canWrite() ? "" : "off"}"><input type="checkbox" data-branch="${esc(e.alias)}" data-i="${i}" ${b.auto_merge ? "checked" : ""} ${canWrite() ? "" : "disabled"}><span class="knob"></span><span>auto-merge</span></label></span>`;
-      }).join("");
-      return `<span class="envrow">${multi ? `<span class="chip mono">${esc(e.alias)}</span>` : ""}${chain}</span>`;
-    }).join("");
+    const w = canWrite();
+    const trust = `<label class="env-trust switch mini ${w ? "" : "off"}" title="When the agent delivers a pull request and its checks pass, it counts as validated: you only write prompts. Branches without auto-merge still ask you."><input type="checkbox" id="autovalidate" ${p.auto_validate ? "checked" : ""} ${w ? "" : "disabled"}><span class="knob"></span><span><b>Auto-validate</b> <span class="muted small">PRs whose checks pass count as validated</span></span></label>`;
+    $("#env-sub").textContent = ENVS.length ? "branch flow" : "";
+    $("#envbar").innerHTML = trust + (ENVS.map((e) => `<div class="env-repo">${multi ? `<div class="env-repo-t"><span class="chip mono">${esc(e.alias)}</span></div>` : ""}${e.branches.map((b, i) => {
+      const prev = e.branches[i - 1], busy = PROMOTING === e.alias + ":" + b.name;
+      const label = b.env ? b.env.toUpperCase() : "";
+      const link = i ? `<div class="env-link"><span class="env-arrow">↓</span>${b.ahead == null ? "" : `<span class="muted small">${b.ahead ? `${b.ahead} ${b.ahead === 1 ? "commit" : "commits"} to promote` : "up to date"}</span>`}${
+        busy ? `<span class="req-sent busy"><span class="spin" aria-hidden="true"></span> Promoting…</span>`
+        : w ? `<button type="button" class="btn small" data-promote="${esc(e.alias)}" data-to="${esc(b.name)}" ${b.ahead === 0 ? "disabled title=\"Nothing to promote\"" : ""}>Promote ${esc(prev.name)} → ${esc(b.name)}</button>` : ""}</div>` : "";
+      const rule = b.locked ? `<span class="env-lock" title="Production never merges by itself, whatever the settings say: every promotion needs your authorization.">needs your authorization</span>`
+        : `<label class="switch mini ${w ? "" : "off"}" title="${i ? `Changes promoted into ${esc(b.name)} ${b.auto_merge ? "merge by themselves" : "need your OK"}.` : `The agent's pull requests land here. ${b.auto_merge ? "After you validate a thread, its PR merges by itself." : "You merge each PR yourself."}`}"><input type="checkbox" data-branch="${esc(e.alias)}" data-i="${i}" ${b.auto_merge ? "checked" : ""} ${w ? "" : "disabled"}><span class="knob"></span><span>auto-merge</span></label>`;
+      return `${link}<div class="env-row ${b.auto_merge ? "auto" : ""} ${b.locked ? "prod" : ""}"><div class="env-name">${label ? `<span class="env-tag ${esc(b.env)}">${esc(label)}</span>` : ""}<span class="mono">${esc(b.name)}</span></div>${rule}</div>`;
+    }).join("")}</div>`).join("") || '<div class="muted small">No branches yet.</div>');
+  };
+  let ACTIVE = null;
+  const loadActive = async () => {
+    try { ACTIVE = await S.get(`${base}/active`); } catch { ACTIVE = null; }
+    if (gone()) return;
+    const el = $("#active-panel");
+    if (!el) return;
+    if (!ACTIVE || !(ACTIVE.iterations || []).length) { el.innerHTML = empty("Nothing active", "Epics and tickets in progress show up here."); return; }
+    const ini = (o) => String(o || "?").replace(/[^a-z0-9]/gi, "").slice(0, 2).toUpperCase() || "?";
+    const owners = (xs) => (xs || []).length ? `<span class="avs">${xs.slice(0, 4).map((o) => `<span class="av" title="${esc(o)}">${esc(ini(o))}</span>`).join("")}${xs.length > 4 ? `<span class="muted small">+${xs.length - 4}</span>` : ""}</span>` : "";
+    const item = (x) => {
+      const pct = Math.round(100 * (x.progress || 0));
+      return `<div class="ac-i" ${x.id ? `data-go="${esc(x.id)}"` : ""} role="button" tabindex="0"><div class="ac-t">${x.kind === "epic" ? "" : '<span class="ac-dot"></span>'}<span>${esc(String(x.title || "").replace(/^\[[^\]]+\]\s*/, ""))}</span></div>
+        <div class="ac-m">${x.kind === "epic" ? `<span class="prog"><span class="bar"><span style="width:${pct}%"></span></span><span class="muted small">${x.done}/${x.total} · ${pct}%</span></span>` : `<span class="est">${esc(x.state || "")}</span>`}${owners(x.owners || (x.owner ? [x.owner] : []))}</div>
+        ${(x.children || []).length ? `<div class="ac-kids">${x.children.slice(0, 6).map((c) => `<div class="ac-k" data-go="${esc(c.id)}" role="button" tabindex="0"><span class="muted small">${esc(c.state || "")}</span> ${esc(String(c.title || "").replace(/^\[[^\]]+\]\s*/, ""))}</div>`).join("")}</div>` : ""}</div>`;
+    };
+    { const n = ACTIVE.iterations.reduce((s, g) => s + (g.items || []).length, 0); $("#active-sub").textContent = `${n} ${n === 1 ? "item" : "items"}`; }
+    el.innerHTML = ACTIVE.iterations.map((g) => `<div class="ac-g"><div class="ac-gt">${esc(g.iteration)}${g.current ? ' <span class="est ok">current</span>' : ""}</div>${(g.items || []).map(item).join("")}</div>`).join("");
   };
   const loadEnvs = async () => {
     try { ENVS = (await S.get(`${base}/environments`)).environments; } catch { ENVS = []; }
@@ -287,7 +319,8 @@ async function pageProject(id, query) {
     }
     const box = (ph, act) => `<div class="reply" ${r.state === "validate" && !REPLY.has(r.id) && !DRAFT[r.id] ? "hidden" : ""}><textarea rows="2" placeholder="${ph}" data-draft="${esc(r.id)}">${esc(DRAFT[r.id] || "")}</textarea><button class="btn primary small" data-act="${act}">${ICON.send} Send</button></div>`;
     if (r.state === "idle") return `<div class="acts"><button class="btn primary small" data-act="start">${ICON.send} Send to agent</button><span class="muted small">Moves it to Ready on the board.</span></div>`;
-    const mergeBtn = (primary) => openPrs(r).length ? `<button class="btn ${primary ? "primary " : ""}small" data-act="merge">${ICON.check} ${openPrs(r).length === 1 ? "Merge PR" + (openPrs(r)[0].number ? " #" + openPrs(r)[0].number : "") : "Merge " + openPrs(r).length + " PRs"}</button>` : "";
+    const gate = prGate(r);
+    const mergeBtn = (primary) => gate ? `<button class="btn small gated ${gate.kind}" disabled aria-disabled="true" title="${esc(gate.tip)}">${gate.kind === "wait" ? '<span class="spin" aria-hidden="true"></span>' : ICON.warn} ${esc(gate.text)}</button>` : openPrs(r).length ? `<button class="btn ${primary ? "primary " : ""}small" data-act="merge">${ICON.check} ${openPrs(r).length === 1 ? "Merge PR" + (openPrs(r)[0].number ? " #" + openPrs(r)[0].number : "") : "Merge " + openPrs(r).length + " PRs"}</button>` : "";
     if (r.state === "merge") return `<div class="acts">${mergeBtn(true)}</div>`;
     if (r.state === "validate") return `<div class="acts">${mergeBtn(true)}<button class="btn small${openPrs(r).length ? "" : " primary"}" data-act="validate">${ICON.check} ${openPrs(r).length ? "Validate only" : "Looks good"}</button><button class="btn small" data-act="changes-open">${ICON.pencil} Request changes</button></div>${box("What should change?", "changes")}`;
     if (r.state === "answer") return box("Your answer", "answer");
@@ -308,8 +341,14 @@ async function pageProject(id, query) {
         ${tabs.map((t) => `<div class="tp" data-p="${t.k}" ${cur === t.k ? "" : "hidden"}>${t.html}</div>`).join("")}` : ""}</div></article>`;
   };
 
+  let CHK = null;
+  const watchChecks = () => {                                                  // mientras un PR espera sus comprobaciones se mira cada 8 s: el boton se habilita solo al terminar
+    clearTimeout(CHK);
+    if (REQS.some((r) => { const g = prGate(r); return g && g.kind === "wait"; })) CHK = setTimeout(async () => { if (gone()) return; await load(false); draw(true); }, 8000);
+  };
   const draw = (force) => {
     if (gone()) return;
+    watchChecks();
     if (!force && document.activeElement && document.activeElement.matches && document.activeElement.matches(".pp-right textarea")) return;   // no pisar lo que se esta escribiendo
     const L = $("#left"), R = $("#right"), ls = L.scrollTop, rs = R.scrollTop;
     const raices = roots();
@@ -430,7 +469,7 @@ async function pageProject(id, query) {
     const ult = new Map();
     evs.forEach((e) => { if (e.ticket && !ult.has(e.ticket)) ult.set(e.ticket, e); });              // el mas reciente de cada ticket (vienen del mas nuevo al mas viejo)
     const enMarcha = (r) => r.state === "working" || r.state === "validate" || r.state === "merge" || r.state === "answer" || r.state === "approve";
-    const prRow = (p) => { const s = PRSTATE[p.state] || ["", ""]; return `<div class="tr-pr"><a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"} ${ICON.ext}</a>${s[0] ? `<span class="est ${s[1]}">${s[0]}</span>` : ""}${p.base ? `<span class="muted small">→ ${esc(p.base)}</span>` : ""}${p.head ? `<span class="muted small mono tr-head">${esc(p.head)}</span>` : ""}</div>`; };
+    const prRow = (p) => { const s = PRSTATE[p.state] || ["", ""]; return `<div class="tr-pr"><a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"} ${ICON.ext}</a>${s[0] ? `<span class="est ${s[1]}">${s[0]}</span>` : ""}${p.base ? `<span class="muted small">→ ${esc(p.base)}</span>` : ""}${p.checks && p.state !== "merged" ? (p.checks.state === "pending" ? `<span class="est run"><span class="spin" aria-hidden="true"></span> checks ${p.checks.total - p.checks.pending}/${p.checks.total}</span>` : p.checks.state === "failure" ? '<span class="est bad">checks failed</span>' : p.checks.state === "success" ? '<span class="est ok">checks passed</span>' : "") : ""}${p.head ? `<span class="muted small mono tr-head">${esc(p.head)}</span>` : ""}</div>`; };
     const node = (r) => {
       const ev = ult.get(r.id), done = r.state === "done", vivo = r.state === "working" && !r.stopped && /progress/i.test(r.native || "");
       const prs = (r.prs || []).map(prRow).join("");
@@ -644,6 +683,7 @@ async function pageProject(id, query) {
   $("#refresh").onclick = () => { load(true); if (CURTAB === "activity") pane.activity(); };
   $("#actview").onclick = (ev) => { const b = ev.target.closest("button"); if (!b) return; ACTVIEW = b.dataset.v; try { localStorage.setItem("memo.actview", ACTVIEW); } catch { /* da igual */ } $("#act-main").dataset.ready = ""; $("#act-main").dataset.prev = ""; pane.activity(); };
   await loadEnvs();
+  loadActive();
   if (gone()) return;
   await load(false);
   if (gone()) return;
@@ -659,7 +699,7 @@ async function pageProject(id, query) {
     draw(true);
     setTimeout(() => { const el = document.querySelector(".up"); if (el && el.scrollIntoView) el.scrollIntoView({ block: "start" }); }, 0);
   } else pane.activity();
-  schedule(() => { if (gone()) return; load(false); loadEnvs(); if (CURTAB === "activity") pane.activity(); });
+  schedule(() => { if (gone()) return; load(false); loadEnvs(); loadActive(); if (CURTAB === "activity") pane.activity(); });
 }
 
 /* Recent activity: what the agent reads from the CLAUDE list (through Memo), how many times each task was retried, and the latest runs.

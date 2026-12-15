@@ -123,6 +123,37 @@ def info_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> dic
     return {"state": estado, "base": (d.get("base") or {}).get("ref", ""), "head": (d.get("head") or {}).get("ref", "")}
 
 
+def checks_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> dict:
+    """Las comprobaciones del ultimo commit del PR, para saber de inmediato si se puede mergear:
+    {state: pending | success | failure | none, pending, failed, total, conflicts, blocked}. `none` = no hay checks ni se pudo saber (se deja mergear)."""
+    vacio = {"state": "none", "pending": 0, "failed": 0, "total": 0, "conflicts": False, "blocked": False}
+    ref = partir_url(url_pr)
+    if not ref or not token:
+        return vacio
+    c = cliente or httpx.Client(timeout=20)
+    try:
+        r = c.get(f"{API}/repos/{ref[0]}/pulls/{ref[1]}", headers=_h(token))
+        if r.status_code != 200:
+            return vacio
+        pr = r.json()
+        sha = (pr.get("head") or {}).get("sha", "")
+        runs, estados = [], []
+        if sha:
+            a = c.get(f"{API}/repos/{ref[0]}/commits/{sha}/check-runs", headers=_h(token), params={"per_page": 50})
+            runs = (a.json().get("check_runs") or []) if a.status_code == 200 else []
+            b = c.get(f"{API}/repos/{ref[0]}/commits/{sha}/status", headers=_h(token))
+            estados = (b.json().get("statuses") or []) if b.status_code == 200 else []
+    except (httpx.HTTPError, ValueError):
+        return vacio
+    pend = sum(1 for x in runs if x.get("status") != "completed") + sum(1 for x in estados if x.get("state") == "pending")
+    mal = sum(1 for x in runs if x.get("status") == "completed" and x.get("conclusion") in ("failure", "timed_out", "cancelled", "action_required")) \
+        + sum(1 for x in estados if x.get("state") in ("failure", "error"))
+    total = len(runs) + len(estados)
+    estado = "failure" if mal else "pending" if pend else "success" if total else "none"
+    return {"state": estado, "pending": pend, "failed": mal, "total": total, "conflicts": pr.get("mergeable_state") == "dirty",
+            "blocked": pr.get("mergeable_state") == "blocked"}
+
+
 def estado_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> str:
     """`open` | `draft` | `merged` | `closed`; vacio si no se puede saber."""
     return info_pr(url_pr, token, cliente)["state"]
