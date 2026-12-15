@@ -322,7 +322,8 @@ def test_actividad_junta_tareas_de_memo_reintentos_y_runs(srv):
     assert t["B2"]["project"] is None and "nada" in t["B2"]["unknown_project"] and t["C3"]["project"] is None
     assert a["last_trigger"] == "2026-12-11T08:00:00" and a["max_failures"] == 2
     assert a["runs"] == [{"id": "r1", "start": "2026-12-11T15:00:00+00:00", "state": "Failed", "trigger": "manual", "usd": 0.07,
-                          "projects": ["fime"], "last_event": "git push failed"}]
+                          "projects": ["fime"], "last_event": "git push failed",
+                          "owner": None, "owner_name": None, "owner_source": None}]
     assert c.get("/projects/activity?sync=1").json()["memo"]["synced"] is True and "sincronizar=true" in pedidas[-1]
     memo.shutdown()
 
