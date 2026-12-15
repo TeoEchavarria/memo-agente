@@ -687,3 +687,17 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .tm-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; } .tm-late { color: var(--warn); font-weight: 600; }
 .tm-more { justify-self: start; background: none; border: 0; color: var(--primary); cursor: pointer; padding: 2px 4px; font: inherit; font-size: 12px; }
 .tm-empty, .tm-bl { margin: 0; } .tm-note { margin-top: 18px; }
+
+/* Environments: origen de la configuracion (.memo-agente.yml), candados y pipelines */
+.cfg-bar { display: grid; gap: 6px; padding: 8px 10px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card-2); }
+.cfg-bar.off { border-style: dashed; } .cfg-t { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .cfg-t b { display: block; }
+.cfg-a { display: flex; gap: 6px; flex-wrap: wrap; }
+.cfg-err, .cfg-warn { margin: 4px 0 0; padding-left: 18px; font-size: 12px; } .cfg-err { color: var(--bad); } .cfg-warn { color: var(--warn); }
+.cfg-ed { width: 100%; min-height: 380px; font-size: 12.5px; line-height: 1.5; tab-size: 2; white-space: pre; }
+.cfg-val { margin-top: 8px; }
+.env-src { font-size: 10px; letter-spacing: .06em; font-weight: 700; padding: 0 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.env-pipes { flex-basis: 100%; display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.pipe { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); }
+.pipe.success { border-color: var(--ok); color: var(--ok); } .pipe.failure { border-color: var(--bad); color: var(--bad); } .pipe.running, .pipe.queued { border-color: var(--run); color: var(--run); }
+.pipe a { color: inherit; text-decoration: none; } .pipe a:hover { text-decoration: underline; }
+.linkish { background: none; border: 0; color: var(--primary); cursor: pointer; font: inherit; font-size: 12px; padding: 0; } .linkish:disabled { opacity: .5; cursor: default; }

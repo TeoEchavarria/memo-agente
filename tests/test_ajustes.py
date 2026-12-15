@@ -816,3 +816,74 @@ def test_checks_de_un_pr_pendientes_fallidos_y_ok(monkeypatch):
     assert entrega.checks_pr(url, "tk", cliente([]))["state"] == "none"                                    # sin checks: se deja mergear
     assert entrega.checks_pr(url, "tk", cliente([ok], mergeable="dirty"))["conflicts"] is True
     assert entrega.checks_pr(url, "", None)["state"] == "none"                                             # sin token no se sabe
+
+
+# ------------------------------------------------------------------ `.memo-agente.yml` (docs/ambientes.md)
+def _con_yaml(c, d, monkeypatch, texto=None):
+    from agente import configrepo
+    w = d / "work"
+    monkeypatch.setenv("WORKDIR", str(w))
+    c.put("/projects/fime", json={"repos": [{"repo": "u/fime", "ramas": [{"rama": "dev", "auto_merge": False}, {"rama": "main", "auto_merge": False}]}],
+                                  "config": {"repo": "fime", "path": ".memo-agente.yml"}}, headers=H)
+    res = configrepo.parsear(texto or "flujo:\n  - {ambiente: dev, rama: dev, auto_merge: true}\n  - {ambiente: prod, rama: main}\nrepos:\n  fime:\n    validar: ['pytest -q']\n", ("fime",))
+    assert res.ok, res.errores
+    configrepo.escribir_cache(w, "fime", {"estado": "ok", "sha": "abc1234ffff", "leido": "2026-12-15T10:00:00Z", "datos": res.datos, "texto": "x: 1\n"})
+    return w
+
+
+def test_la_lista_de_proyectos_trae_el_estado_del_archivo_y_lo_que_manda(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    p = c.get("/projects").json()["projects"][0]
+    assert p["config"] == {"repo": "fime", "path": ".memo-agente.yml"} and set(p["origen"]) >= {"flujo", "validar"}
+    assert p["config_status"]["estado"] == "ok" and p["config_status"]["sha"] == "abc1234" and p["config_status"]["branch"] == "dev"
+    assert [b["auto_merge"] for b in p["repos"][0]["ramas"]] == [True, False] and p["repos"][0]["validar"] == ["pytest -q"]      # lo que manda el YAML, ya resuelto
+
+
+def test_cambiar_desde_la_interfaz_lo_que_manda_el_yaml_se_rechaza_y_lo_demas_se_guarda(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    p = c.get("/projects").json()["projects"][0]
+    malo = json.loads(json.dumps(p))
+    malo["repos"][0]["ramas"][0]["auto_merge"] = False                  # el interruptor de dev: lo posee el YAML
+    r = c.put("/projects/fime", json=malo, headers=H)
+    assert r.status_code == 400 and "configuration file" in r.json()["detail"] and "flujo" in r.json()["detail"]
+    ok = json.loads(json.dumps(p))
+    ok["max_agentes"] = 4                                               # el YAML no lo define
+    assert c.put("/projects/fime", json=ok, headers=H).status_code == 200
+    crudo = json.loads((d / "proyectos.json").read_text())["proyectos"][0]
+    assert crudo["max_agentes"] == 4 and crudo["repos"][0]["ramas"][0]["auto_merge"] is False          # el JSON sigue siendo de los ajustes (no se horneo el YAML)
+
+
+def test_elegir_el_archivo_y_ver_su_detalle(srv, monkeypatch):
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    g = c.get("/projects/fime/config?text=1").json()
+    assert g["enabled"] and g["estado"] == "ok" and g["path"] == ".memo-agente.yml" and g["text"] == "x: 1\n" and g["repos"] == [{"alias": "fime", "repo": "u/fime"}]
+    assert c.put("/projects/fime/config-source", json={"repo": "fime", "path": "ops/agente.yml"}).status_code == 403              # exige la cabecera
+    assert c.put("/projects/fime/config-source", json={"repo": "nope", "path": "x.yml"}, headers=H).status_code == 400            # el repo debe ser del proyecto
+    assert c.put("/projects/fime/config-source", json={"repo": "fime", "path": "../x"}, headers=H).status_code == 400
+    r = c.put("/projects/fime/config-source", json={"repo": "fime", "path": "ops/agente.yml"}, headers=H)
+    assert r.status_code == 200 and r.json()["path"] == "ops/agente.yml"
+    off = c.put("/projects/fime/config-source", json={}, headers=H).json()
+    assert off["enabled"] is False and off["default_path"] == ".memo-agente.yml"
+    assert c.get("/projects/nada/config").status_code == 404
+
+
+def test_el_editor_valida_en_vivo_genera_la_plantilla_y_solo_propone_un_pr(srv, monkeypatch):
+    from agente import ajustes
+    c, d = srv()
+    _con_yaml(c, d, monkeypatch)
+    v = c.post("/projects/fime/config/validate", json={"text": "flujo:\n  - {rama: ../x}\n"}, headers=H)
+    assert v.status_code == 200 and v.json()["ok"] is False and any("invalid branch" in e for e in v.json()["errors"])
+    ok = c.post("/projects/fime/config/validate", json={"text": "flujo:\n  - {ambiente: dev, rama: dev, auto_merge: true}\n  - {ambiente: prod, rama: main}\n"}, headers=H).json()
+    assert ok["ok"] and ok["summary"]["fime"][0] == {"branch": "dev", "env": "dev", "auto_merge": True, "pipelines": 0} and "flujo" in ok["owns"]
+    assert "version: 1" in c.get("/projects/fime/config/template").json()["text"]
+    assert c.post("/projects/fime/config/propose", json={"text": "version: 1\n"}).status_code == 403                               # exige la cabecera
+    assert c.post("/projects/fime/config/propose", json={"text": "flujo: ["}, headers=H).status_code == 400                         # no abre un PR con un archivo roto
+    abiertos = []
+    monkeypatch.setattr(ajustes, "_token_github", lambda *a: "tk")
+    monkeypatch.setattr(ajustes.configrepo if hasattr(ajustes, "configrepo") else __import__("agente.configrepo", fromlist=["x"]), "proponer_pr",
+                        lambda repo, rama, ruta, texto, tk, titulo="", cliente=None: abiertos.append((repo, rama, ruta)) or {"url": "https://x/pull/1", "number": 1, "branch": "memo-config/x"})
+    r = c.post("/projects/fime/config/propose", json={"text": "version: 1\nflujo:\n  - {ambiente: dev, rama: dev}\n"}, headers=H)
+    assert r.status_code == 200 and r.json()["number"] == 1 and abiertos == [("u/fime", "dev", ".memo-agente.yml")]                   # contra la rama de entrada del repo elegido

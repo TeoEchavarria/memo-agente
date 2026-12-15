@@ -223,22 +223,97 @@ async function pageProject(id, query) {
   const BUSY = new Map();                                                   // solicitud -> lo que se esta haciendo ("Merging…"): la tarjeta lo muestra con un spinner
   const bodyOf = (q, patch) => ({ repos: q.repos.map((r) => ({ repo: r.repo, alias: r.alias, ramas: r.ramas, validar: r.validar })), talla: q.talla, talla_minima: q.talla_minima,
     max_agentes: q.max_agentes, ambientes: q.ambientes, memoria: q.memoria, auto_validate: q.auto_validate, ...patch });
+  /* Configuracion como codigo: el `.memo-agente.yml` del repo elegido MANDA sobre lo que se edita aqui (docs/ambientes.md). */
+  const owned = (campo) => (p.origen || []).includes(campo);
+  const cfgBar = () => {
+    if (!p.config) return `<div class="cfg-bar off"><div class="cfg-t"><b>Configuration file</b><span class="muted small">Define the flow, validations and pipelines in a YAML inside your repo (<code>.memo-agente.yml</code>). It wins over what you set here.</span></div>${canWrite() ? '<div class="cfg-a"><button type="button" class="btn small primary" data-cfg="source">Set up</button></div>' : ""}</div>`;
+    const c = p.config_status || {};
+    const st = { ok: ["ok", "Valid"], invalid: ["bad", "Has errors"], missing: ["warn", "File not found"], error: ["bad", "Cannot read"], pending: ["", "Reading…"] }[c.estado || "pending"] || ["", c.estado];
+    const file = c.full_repo ? `https://github.com/${c.full_repo}/blob/${encodeURIComponent(c.branch)}/${c.path}` : "";
+    return `<div class="cfg-bar"><div class="cfg-t"><span class="est ${st[0]}">${st[1]}</span> ${file ? `<a class="mono small" href="${esc(file)}" target="_blank" rel="noopener noreferrer">${esc(c.repo)}:${esc(c.path)}</a>` : `<span class="mono small">${esc(p.config.repo)}:${esc(p.config.path)}</span>`}
+        <span class="muted small">@ ${esc(c.branch || "")}${c.sha ? " · " + esc(c.sha) : ""}${c.leido ? " · synced " + esc(fmtAgo(parseFecha(c.leido))) : ""}</span></div>
+      ${(c.errores || []).length ? `<ul class="cfg-err">${c.errores.slice(0, 4).map((e) => `<li>${esc(e)}</li>`).join("")}</ul>${c.estado === "invalid" ? '<div class="muted small">Using the last valid version until this is fixed.</div>' : ""}` : ""}
+      ${c.estado === "missing" ? '<div class="muted small">The file does not exist on that branch yet: create it from your current settings.</div>' : ""}
+      <div class="cfg-a"><button type="button" class="btn small" data-cfg="refresh">${ICON.refresh || "↻"} Refresh</button>${canWrite() ? '<button type="button" class="btn small" data-cfg="edit">Edit config</button><button type="button" class="btn small" data-cfg="source">Change source</button>' : ""}</div></div>`;
+  };
+  const pipeChip = (x, e) => {
+    const icon = x.state === "running" || x.state === "queued" ? '<span class="spin" aria-hidden="true"></span>' : x.state === "success" ? ICON.check : x.state === "failure" ? "✗" : "•";
+    return `<span class="pipe ${esc(x.state)}" title="${esc(x.workflow)} on ${esc(x.branch)}: ${esc(x.state === "none" ? "never ran" : x.state)}${x.required ? " · required to promote" : ""}">${icon} ${x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.workflow)}</a>` : esc(x.workflow)}${x.al === "merge" ? '<span class="muted small"> · on merge</span>' : ""}${canWrite() && x.state !== "running" && x.state !== "queued" ? ` <button type="button" class="linkish" data-pipe="${esc(e.alias)}|${esc(x.workflow)}">run</button>` : ""}</span>`;
+  };
   const renderEnv = () => {
     if (gone()) return;
     const multi = ENVS.length > 1;
     const w = canWrite();
-    const trust = `<label class="env-trust switch mini ${w ? "" : "off"}" title="When the agent delivers a pull request and its checks pass, it counts as validated: you only write prompts. Branches without auto-merge still ask you."><input type="checkbox" id="autovalidate" ${p.auto_validate ? "checked" : ""} ${w ? "" : "disabled"}><span class="knob"></span><span><b>Auto-validate</b> <span class="muted small">PRs whose checks pass count as validated</span></span></label>`;
+    const yamlAv = owned("auto_validate") || owned("flujo");
+    const trust = `<label class="env-trust switch mini ${w && !yamlAv ? "" : "off"}" title="${yamlAv ? "Defined in the configuration file: edit the file to change it." : "When the agent delivers a pull request and its checks pass, it counts as validated: you only write prompts. Branches without auto-merge still ask you."}"><input type="checkbox" id="autovalidate" ${p.auto_validate ? "checked" : ""} ${w && !yamlAv ? "" : "disabled"}><span class="knob"></span><span><b>Auto-validate</b> ${yamlAv ? '<span class="env-src">YAML</span>' : '<span class="muted small">PRs whose checks pass count as validated</span>'}</span></label>`;
     $("#env-sub").textContent = ENVS.length ? "branch flow" : "";
-    $("#envbar").innerHTML = trust + (ENVS.map((e) => `<div class="env-repo">${multi ? `<div class="env-repo-t"><span class="chip mono">${esc(e.alias)}</span></div>` : ""}${e.branches.map((b, i) => {
+    $("#envbar").innerHTML = cfgBar() + trust + (ENVS.map((e) => `<div class="env-repo">${multi ? `<div class="env-repo-t"><span class="chip mono">${esc(e.alias)}</span></div>` : ""}${e.branches.map((b, i) => {
       const prev = e.branches[i - 1], busy = PROMOTING === e.alias + ":" + b.name;
       const label = b.env ? b.env.toUpperCase() : "";
-      const link = i ? `<div class="env-link"><span class="env-arrow">↓</span>${b.ahead == null ? "" : `<span class="muted small">${b.ahead ? `${b.ahead} ${b.ahead === 1 ? "commit" : "commits"} to promote` : "up to date"}</span>`}${
-        busy ? `<span class="req-sent busy"><span class="spin" aria-hidden="true"></span> Promoting…</span>`
-        : w ? `<button type="button" class="btn small" data-promote="${esc(e.alias)}" data-to="${esc(b.name)}" ${b.ahead === 0 ? "disabled title=\"Nothing to promote\"" : ""}>Promote ${esc(prev.name)} → ${esc(b.name)}</button>` : ""}</div>` : "";
+      const gate = b.gate;
+      const promote = !i ? "" : busy ? `<span class="req-sent busy"><span class="spin" aria-hidden="true"></span> Promoting…</span>`
+        : !w ? "" : gate ? `<button type="button" class="btn small gated ${gate.state === "running" || gate.state === "queued" ? "wait" : "bad"}" disabled aria-disabled="true" title="${esc(gate.reason)}">${gate.state === "running" || gate.state === "queued" ? '<span class="spin" aria-hidden="true"></span>' : ICON.warn} ${gate.state === "running" || gate.state === "queued" ? `Waiting for ${esc(gate.workflow)}` : esc(gate.reason)}</button>`
+        : `<button type="button" class="btn small" data-promote="${esc(e.alias)}" data-to="${esc(b.name)}" ${b.ahead === 0 ? "disabled title=\"Nothing to promote\"" : ""}>Promote ${esc(prev.name)} → ${esc(b.name)}</button>`;
+      const link = i ? `<div class="env-link"><span class="env-arrow">↓</span>${b.ahead == null ? "" : `<span class="muted small">${b.ahead ? `${b.ahead} ${b.ahead === 1 ? "commit" : "commits"} to promote` : "up to date"}</span>`}${promote}</div>` : "";
+      const lockFlow = owned("flujo");
       const rule = b.locked ? `<span class="env-lock" title="Production never merges by itself, whatever the settings say: every promotion needs your authorization.">needs your authorization</span>`
-        : `<label class="switch mini ${w ? "" : "off"}" title="${i ? `Changes promoted into ${esc(b.name)} ${b.auto_merge ? "merge by themselves" : "need your OK"}.` : `The agent's pull requests land here. ${b.auto_merge ? "After you validate a thread, its PR merges by itself." : "You merge each PR yourself."}`}"><input type="checkbox" data-branch="${esc(e.alias)}" data-i="${i}" ${b.auto_merge ? "checked" : ""} ${w ? "" : "disabled"}><span class="knob"></span><span>auto-merge</span></label>`;
-      return `${link}<div class="env-row ${b.auto_merge ? "auto" : ""} ${b.locked ? "prod" : ""}"><div class="env-name">${label ? `<span class="env-tag ${esc(b.env)}">${esc(label)}</span>` : ""}<span class="mono">${esc(b.name)}</span></div>${rule}</div>`;
+        : `<label class="switch mini ${w && !lockFlow ? "" : "off"}" title="${lockFlow ? "Defined in the configuration file: edit the file to change it." : i ? `Changes promoted into ${esc(b.name)} ${b.auto_merge ? "merge by themselves" : "need your OK"}.` : `The agent's pull requests land here. ${b.auto_merge ? "After you validate a thread, its PR merges by itself." : "You merge each PR yourself."}`}"><input type="checkbox" data-branch="${esc(e.alias)}" data-i="${i}" ${b.auto_merge ? "checked" : ""} ${w && !lockFlow ? "" : "disabled"}><span class="knob"></span><span>auto-merge</span></label>`;
+      return `${link}<div class="env-row ${b.auto_merge ? "auto" : ""} ${b.locked ? "prod" : ""}"><div class="env-name">${label ? `<span class="env-tag ${esc(b.env)}">${esc(label)}</span>` : ""}<span class="mono">${esc(b.name)}</span>${owned("flujo") ? '<span class="env-src" title="Defined in the configuration file">YAML</span>' : ""}</div>${rule}
+        ${(b.pipelines || []).length ? `<div class="env-pipes">${b.pipelines.map((x) => pipeChip(x, e)).join("")}</div>` : ""}</div>`;
     }).join("")}</div>`).join("") || '<div class="muted small">No branches yet.</div>');
+  };
+  const reloadProject = async () => { try { p = (await S.get("/projects")).projects.find((x) => x.id === id) || p; } catch { /* se queda con lo que tenia */ } };
+  let ENVPOLL = null;
+  const loadEnvs = async () => {
+    try { ENVS = (await S.get(`${base}/environments`)).environments; } catch { ENVS = []; }
+    if (gone()) return;
+    renderEnv();
+    clearTimeout(ENVPOLL);                                                   // mientras un workflow corre se mira cada 8 s: el boton de promover se habilita solo
+    if (ENVS.some((e) => e.branches.some((b) => (b.pipelines || []).some((x) => x.state === "running" || x.state === "queued")))) ENVPOLL = setTimeout(() => { if (!gone()) loadEnvs(); }, 8000);
+  };
+  /* Editor del archivo: valida mientras escribes y SOLO propone un PR (nunca escribe directo ni se fusiona solo). */
+  const cfgEditor = async () => {
+    let texto = "";
+    try {
+      const c = await S.get(`${base}/config?text=1`);
+      texto = c.text || "";
+      if (!texto) texto = (await S.get(`${base}/config/template`)).text;
+    } catch (e) { toast(e.message, "bad"); return; }
+    const dlg = openForm({ title: "Edit configuration file", xl: true, submit: "Propose change (opens a PR)", html: `<p class="muted small">This file drives the flow, validations and pipelines. Saving opens a pull request against <code>${esc((p.config_status || {}).branch || "the entry branch")}</code>; you review and merge it. It is never merged automatically.</p>
+        <textarea class="cfg-ed mono" id="cfg-text" spellcheck="false" rows="22">${esc(texto)}</textarea><div id="cfg-val" class="cfg-val muted small">Checking…</div>`,
+      onSubmit: async (f, close) => {
+        const r = await S.post(`${base}/config/propose`, { text: $("#cfg-text", f).value });
+        close();
+        toast(`Pull request #${r.number} opened. Merge it to apply the change.`);
+        if (r.url) window.open(r.url, "_blank", "noopener");
+      } });
+    const ta = $("#cfg-text", dlg.dlg), out = $("#cfg-val", dlg.dlg), btn = $("button[type=submit]", dlg.dlg);
+    let timer = null, seq = 0;
+    const validar = async () => {
+      const mi = ++seq;
+      try {
+        const r = await S.post(`${base}/config/validate`, { text: ta.value });
+        if (mi !== seq || !out.isConnected) return;
+        btn.disabled = !r.ok;
+        out.innerHTML = r.ok ? `<span class="est ok">Valid</span> ${esc(Object.entries(r.summary).map(([a, bs]) => `${a}: ${bs.map((x) => x.branch).join(" → ")}`).join(" · "))}${r.warnings.length ? `<ul class="cfg-warn">${r.warnings.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}`
+          : `<span class="est bad">Has errors</span><ul class="cfg-err">${r.errors.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+      } catch (e) { out.textContent = e.message; }
+    };
+    ta.addEventListener("input", () => { clearTimeout(timer); out.textContent = "Checking…"; timer = setTimeout(validar, 450); });
+    validar();
+  };
+  const cfgSource = () => {
+    const cur = p.config || { repo: p.repos[0].alias, path: ".memo-agente.yml" };
+    openForm({ title: "Configuration file", submit: "Use this file", html: `<p class="muted small">Pick which repository of the project holds <code>.memo-agente.yml</code>. It is read from that repository's entry branch.</p>
+        <label class="field">Repository<select name="repo">${p.repos.map((r) => `<option value="${esc(r.alias)}" ${r.alias === cur.repo ? "selected" : ""}>${esc(r.alias)} → ${esc(r.repo)}</option>`).join("")}</select></label>
+        <label class="field">File path<input name="path" value="${esc(cur.path)}" placeholder=".memo-agente.yml" autocomplete="off"></label>`,
+      extra: p.config ? [{ label: "Stop using a file", danger: true, onClick: async (f, close) => { await S.put(`${base}/config-source`, {}); await reloadProject(); renderEnv(); close(); toast("The configuration file is no longer used."); } }] : [],
+      onSubmit: async (f, close) => {
+        const r = await S.put(`${base}/config-source`, { repo: f.elements.repo.value, path: f.elements.path.value.trim() || ".memo-agente.yml" });
+        await reloadProject(); await loadEnvs(); close();
+        toast(r.estado === "missing" ? "No file there yet: create it from your current settings." : "Configuration file set.");
+        if (r.estado === "missing" || r.estado === "pending") cfgEditor();
+      } });
   };
   let ACTIVE = null;
   const loadActive = async () => {
@@ -257,11 +332,6 @@ async function pageProject(id, query) {
     };
     { const n = ACTIVE.iterations.reduce((s, g) => s + (g.items || []).length, 0); $("#active-sub").textContent = `${n} ${n === 1 ? "item" : "items"}`; }
     el.innerHTML = ACTIVE.iterations.map((g) => `<div class="ac-g"><div class="ac-gt">${esc(g.iteration)}${g.current ? ' <span class="est ok">current</span>' : ""}</div>${(g.items || []).map(item).join("")}</div>`).join("");
-  };
-  const loadEnvs = async () => {
-    try { ENVS = (await S.get(`${base}/environments`)).environments; } catch { ENVS = []; }
-    if (gone()) return;
-    renderEnv();
   };
   const DET = {}, DETK = {}, SENT = new Set(), MK = new Map(), TAB = {}, DRAFT = {}, REPLY = new Set();
   const byId = (rid) => REQS.find((x) => x.id === rid);
@@ -552,6 +622,21 @@ async function pageProject(id, query) {
   view.addEventListener("click", (ev) => {
     const pr = ev.target.closest("[data-promote]");
     if (pr) { promoteFlow(pr.dataset.promote, pr.dataset.to); return; }
+    const cfg = ev.target.closest("[data-cfg]");
+    if (cfg) {
+      const k = cfg.dataset.cfg;
+      if (k === "edit") cfgEditor();
+      else if (k === "source") cfgSource();
+      else if (k === "refresh") { cfg.disabled = true; cfg.classList.add("busy"); S.get(`${base}/config?sync=1`).then(async () => { await reloadProject(); await loadEnvs(); toast("Configuration read from GitHub."); }).catch((e) => toast(e.message, "bad")).finally(() => { cfg.disabled = false; cfg.classList.remove("busy"); }); }
+      return;
+    }
+    const pipe = ev.target.closest("[data-pipe]");
+    if (pipe) {
+      const [alias, wf] = pipe.dataset.pipe.split("|");
+      pipe.disabled = true;
+      S.post(`${base}/pipelines/run`, { repo: alias, workflow: wf }).then(async () => { toast(`${wf} started.`); await loadEnvs(); }).catch((e) => { toast(e.message, "bad"); pipe.disabled = false; });
+      return;
+    }
     const seg = ev.target.closest("#seg button");
     if (seg) { setTab(seg.dataset.tab); return; }
     const sum = ev.target.closest(".bub > summary");                          // se recuerda lo que abres a mano, no lo que abre el dibujo

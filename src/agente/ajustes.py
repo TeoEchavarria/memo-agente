@@ -175,13 +175,117 @@ def login_github(env: dict, code: str, redirect_uri: str) -> str:
     return login
 
 
+_CONFIG_VIVO: dict = {}        # proyecto -> (cuando, cache): lo que un Refresh leyo en vivo (la interfaz no puede escribir en /work)
+
+
+def _workdir(env: dict | None) -> Path:
+    return Path((env or {}).get("WORKDIR") or os.environ.get("WORKDIR") or "/work")
+
+
+def estado_config(d: Path, env: dict | None, p) -> dict | None:
+    """Lo que se sabe del `.memo-agente.yml` de un proyecto (cache del agente, o lo ultimo leido en vivo si es mas nuevo). None si no lo usa."""
+    from . import configrepo
+    o = configrepo.origen_de(p)
+    if o is None:
+        return None
+    repo, rama, ruta, _al = o
+    c = configrepo.leer_cache(_workdir(env), p.id) or {}
+    v = _CONFIG_VIVO.get(p.id)
+    if v and (time.time() - v[0] < 900) and str(v[1].get("leido", "")) >= str(c.get("leido", "")):
+        c = v[1]
+    return {"repo": p.config_repo, "full_repo": repo, "path": ruta, "branch": rama, "estado": c.get("estado") or "pending", "sha": (c.get("sha") or "")[:7], "leido": c.get("leido"),
+            "errores": list(c.get("errores") or []), "avisos": list(c.get("avisos") or []), "origen": list(p.origen), "tiene_texto": bool(c.get("texto"))}
+
+
+def config_proyecto(d: Path, env: dict, semillas: Path, pid: str, sincronizar: bool = False, con_texto: bool = False) -> dict:
+    """Detalle del archivo de configuracion de un proyecto; con `sincronizar` lo lee de GitHub ahora (sin escribir: el volumen es de solo lectura)."""
+    from . import configrepo
+    p = proyectos.cargar_proyectos(semillas, d, _workdir(env)).get(pid)
+    if p is None:
+        raise Falta("Project not found.")
+    o = configrepo.origen_de(p)
+    if o is None:
+        return {"enabled": False, "repos": [{"alias": r.alias, "repo": r.repo} for r in p.repos], "default_path": proyectos.RUTA_YAML}
+    if sincronizar:
+        repo, rama, ruta, aliases = o
+        r = configrepo.bajar(_workdir(env), pid, repo, rama, ruta, aliases, _token_github(d, env, pid), guardar=False)
+        _CONFIG_VIVO[pid] = (time.time(), r)
+        _pedir_sync(d)                                           # y que el agente la guarde: la interfaz no puede escribir en /work
+    out = {"enabled": True, **(estado_config(d, env, p) or {}), "repos": [{"alias": r.alias, "repo": r.repo} for r in p.repos], "default_path": proyectos.RUTA_YAML}
+    if con_texto:
+        v = _CONFIG_VIVO.get(pid)
+        out["text"] = ((v[1] if v else None) or configrepo.leer_cache(_workdir(env), pid) or {}).get("texto", "")
+    return out
+
+
+def validar_config(d: Path, env: dict, semillas: Path, pid: str, cuerpo: dict) -> dict:
+    """Valida un `.memo-agente.yml` sin guardarlo (el editor lo llama mientras escribes): errores con linea, avisos y un resumen de lo que dejaria."""
+    from . import configrepo
+    p = proyectos.cargar_proyectos(semillas, d, _workdir(env), sin_yaml=True).get(pid)
+    if p is None:
+        raise Falta("Project not found.")
+    texto = (cuerpo or {}).get("text")
+    if not isinstance(texto, str):
+        raise ValueError("Send the file as {text}.")
+    r = configrepo.parsear(texto, tuple(x.alias for x in p.repos))
+    resumen = {a: [{"branch": b["rama"], "env": b["ambiente"], "auto_merge": b["auto_merge"], "pipelines": len(b["pipelines"])} for b in v.get("ramas", [])]
+               for a, v in (r.datos.get("repos") or {}).items()} if r.ok else {}
+    return {"ok": r.ok, "errors": r.errores, "warnings": r.avisos, "summary": resumen, "owns": r.datos.get("origen", []) if r.ok else []}
+
+
+def plantilla_config(d: Path, env: dict, semillas: Path, pid: str) -> dict:
+    from . import configrepo
+    p = proyectos.cargar_proyectos(semillas, d, _workdir(env), sin_yaml=True).get(pid)
+    if p is None:
+        raise Falta("Project not found.")
+    return {"text": configrepo.plantilla_desde(p)}
+
+
+def proponer_config(d: Path, env: dict, semillas: Path, pid: str, cuerpo: dict) -> dict:
+    """Abre un PR que crea o actualiza el `.memo-agente.yml` con el texto dado (validado antes). Nunca escribe directo ni se fusiona solo."""
+    from . import configrepo
+    p = proyectos.cargar_proyectos(semillas, d, _workdir(env)).get(pid)
+    if p is None:
+        raise Falta("Project not found.")
+    o = configrepo.origen_de(p)
+    if o is None:
+        raise ValueError("Choose the repository and file that hold the configuration first.")
+    repo, rama, ruta, aliases = o
+    texto = (cuerpo or {}).get("text")
+    if not isinstance(texto, str):
+        raise ValueError("Send the file as {text}.")
+    r = configrepo.parsear(texto, aliases)
+    if not r.ok:
+        raise ValueError("The file has errors: " + "; ".join(r.errores[:3]))
+    try:
+        pr = configrepo.proponer_pr(repo, rama, ruta, texto, _token_github(d, env, pid), str((cuerpo or {}).get("title") or ""))
+    except repos.ErrorGit as e:
+        raise ValueError(str(e)) from None
+    log.info("config PR opened for %s: %s", pid, pr["url"])
+    return {"ok": True, **pr}
+
+
+def fijar_origen_config(d: Path, env: dict, semillas: Path, pid: str, cuerpo: dict) -> dict:
+    """Elige que repo y que archivo trae la configuracion del proyecto (`{repo: alias, path}`); `{}` lo desactiva. Es un ajuste de la interfaz (no del YAML)."""
+    p = proyectos.cargar_proyectos(semillas, d, _workdir(env), sin_yaml=True).get(pid)
+    if p is None:
+        raise Falta("Project not found.")
+    base = proyectos._a_dict(p)
+    repo = str((cuerpo or {}).get("repo") or "").strip()
+    base["config"] = {"repo": repo, "path": str((cuerpo or {}).get("path") or proyectos.RUTA_YAML).strip()} if repo else {}
+    proyectos.guardar(semillas, d, pid, base)
+    _CONFIG_VIVO.pop(pid, None)
+    log.info("config source of %s set to %s", pid, repo or "(none)")
+    return config_proyecto(d, env, semillas, pid, sincronizar=bool(repo))
+
+
 def lista_proyectos(d: Path, semillas: Path, env: dict | None = None, scope: str | None = None) -> dict:
-    ps = proyectos.cargar_proyectos(semillas, d)
+    ps = proyectos.cargar_proyectos(semillas, d, _workdir(env))
     tallas = proyectos.cargar_tallas(semillas)
     m, error = equipos.leer(d)
     sc = _scope(m, scope)
     login = yo_actual(d, env or {}, semillas, m) if sc == equipos.MIO else ""
-    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id)),
+    return {"projects": [{**proyectos._a_dict(p), "token": bool(secretos.token_proyecto(d, p.id)), "config_status": estado_config(d, env, p),
                           "teams": [{"id": e, "name": m.equipos[e].nombre} for e in p.equipos if e in m.equipos]}  # ids borrados a mano: se ignoran
                          for p in ps.values() if equipos.en_ambito(sc, login, p, None, m)],
             "scope": sc, "total": len(ps),
@@ -691,9 +795,74 @@ def ambientes_proyecto(d: Path, env: dict, semillas: Path, proyecto: str) -> dic
                 ahead = c[1]
             ultima = len(cad) > 1 and i == len(cad) - 1             # produccion: nunca recibe un merge automatico, haya lo que haya en los ajustes
             ramas.append({"name": b.nombre, "auto_merge": b.auto_merge and not ultima, "ahead": ahead, "locked": ultima,
-                          "env": "dev" if i == 0 and len(cad) > 1 else "prod" if ultima else "" if len(cad) == 1 else "staging"})
+                          "env": b.ambiente or ("dev" if i == 0 and len(cad) > 1 else "prod" if ultima else "" if len(cad) == 1 else "staging"),
+                          **_pipelines_de(r, cad, i, tk)})
         out.append({"alias": r.alias, "repo": r.repo, "branches": ramas})
     return {"environments": out}
+
+
+_CACHE_WF: dict = {}           # (repo, workflow, rama) -> (cuando, run)
+_CACHE_REQ: dict = {}          # (repo, workflow, rama) -> (cuando, (ok, motivo))
+
+
+def _run_workflow(repo: str, wf: str, rama: str, tk: str) -> dict:
+    clave, ahora = (repo, wf, rama), time.time()
+    c = _CACHE_WF.get(clave)
+    if not c or ahora - c[0] > (8 if c[1]["state"] in ("queued", "running") else 45):         # mientras corre se mira cada 8 s: se ve cuando termina
+        c = (ahora, entrega.estado_workflow(repo, wf, rama, tk))
+        _CACHE_WF[clave] = c
+    return c[1]
+
+
+def _requisito(repo: str, wf: str, rama: str, tk: str) -> tuple[bool, str]:
+    clave, ahora = (repo, wf, rama), time.time()
+    c = _CACHE_REQ.get(clave)
+    if not c or ahora - c[0] > 8:
+        ok, motivo, _ = entrega.requisito_ok(repo, wf, rama, tk)
+        c = (ahora, (ok, motivo))
+        _CACHE_REQ[clave] = c
+    return c[1]
+
+
+def _pipelines_de(r, cad, i: int, tk: str) -> dict:
+    """Los workflows de un ambiente con su ultimo resultado y, si alguno es requisito para promover hasta aqui, si se cumple (`gate`). Vacio si el ambiente no tiene pipelines."""
+    if not cad[i].pipelines:
+        return {}
+    lista, gate = [], None
+    for pp in cad[i].pipelines:
+        origen = cad[i - 1].nombre if (pp.get("al") == "promover" and i) else cad[i].nombre       # un requisito para promover se mide sobre la rama de origen
+        run = _run_workflow(r.repo, pp["workflow"], origen, tk) if tk else {"state": "none", "url": ""}
+        lista.append({"workflow": pp["workflow"], "al": pp.get("al"), "required": bool(pp.get("requerido")), "branch": origen, "state": run["state"], "url": run["url"]})
+        if gate is None and tk and i and pp.get("al") == "promover" and pp.get("requerido"):
+            ok, motivo = _requisito(r.repo, pp["workflow"], origen, tk)
+            if not ok:
+                gate = {"workflow": pp["workflow"], "reason": motivo, "state": run["state"]}
+    return {"pipelines": lista, **({"gate": gate} if gate else {})}
+
+
+def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
+    """Lanza a mano un workflow que ESTA en la configuracion del proyecto (nunca uno cualquiera): `{repo, workflow}`."""
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:
+        raise Falta("Project not found.")
+    r = p.repo_por(str(cuerpo.get("repo") or p.alias_principal))
+    if r is None:
+        raise Falta("Repository not found in this project.")
+    wf = str(cuerpo.get("workflow") or "")
+    cad = r.cadena
+    for i, b in enumerate(cad):
+        for pp in b.pipelines:
+            if pp["workflow"] == wf:
+                ref = pp.get("ref") or (cad[i - 1].nombre if (pp.get("al") == "promover" and i) else b.nombre)
+                try:
+                    entrega.lanzar_workflow(r.repo, wf, ref, pp.get("inputs"), _token_github(d, env, proyecto))
+                except repos.ErrorGit as e:
+                    raise ValueError(str(e)) from None
+                for c in (_CACHE_WF, _CACHE_REQ):
+                    c.pop((r.repo, wf, ref), None)
+                log.info("workflow %s started on %s@%s", wf, r.repo, ref)
+                return {"ok": True, "workflow": wf, "ref": ref}
+    raise ValueError("That workflow is not in the project's configuration.")
 
 
 def promover_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
@@ -712,8 +881,14 @@ def promover_proyecto(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo:
     i = next((k for k, b in enumerate(cad) if b.nombre == destino and k > 0), None)
     if i is None:
         raise ValueError(f"{destino} is not a branch you can promote to in this flow.")
+    tk = _token_github(d, env, proyecto)
+    for pp in cad[i].pipelines:                                      # los workflows requeridos para entrar a este ambiente deben haber pasado sobre el ULTIMO commit
+        if pp.get("al") == "promover" and pp.get("requerido"):
+            ok, motivo, _ = entrega.requisito_ok(r.repo, pp["workflow"], cad[i - 1].nombre, tk)
+            if not ok:
+                raise ValueError(f"Required pipeline: {motivo}. Run it from the Environments panel, then promote.")
     try:
-        res = entrega.promover(r.repo, cad[i - 1].nombre, destino, _token_github(d, env, proyecto))
+        res = entrega.promover(r.repo, cad[i - 1].nombre, destino, tk)
     except repos.ErrorGit as e:
         raise ValueError(str(e)) from None
     _CACHE_AHEAD.pop((r.repo, cad[i - 1].nombre, destino), None)
@@ -1246,6 +1421,22 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/epics/([A-Za-z0-9_-]{1,64})/autopilot", ruta)
             if m and metodo == "PUT":
                 return 200, fijar_autopilot(d, env, semillas, m.group(1), m.group(2), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/config/(validate|template|propose)", ruta)
+            if m and m.group(2) == "validate" and metodo == "POST":
+                return 200, validar_config(d, env, semillas, m.group(1), self._cuerpo())
+            if m and m.group(2) == "template" and metodo == "GET":
+                return 200, plantilla_config(d, env, semillas, m.group(1))
+            if m and m.group(2) == "propose" and metodo == "POST":
+                return 200, proponer_config(d, env, semillas, m.group(1), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/pipelines/run", ruta)
+            if m and metodo == "POST":
+                return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/config(?:-(source))?", ruta)
+            if m and not m.group(2) and metodo == "GET":
+                q = parse_qs(urlsplit(self.path).query)
+                return 200, config_proyecto(d, env, semillas, m.group(1), q.get("sync", ["0"])[0] == "1", q.get("text", ["0"])[0] == "1")
+            if m and m.group(2) and metodo == "PUT":
+                return 200, fijar_origen_config(d, env, semillas, m.group(1), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/events", ruta)
             if m and metodo == "GET":
                 return 200, eventos_proyecto(d, env, semillas, m.group(1))
@@ -1297,6 +1488,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 faltan = [e for e in pedidos if e not in equipos.cargar_equipos(d).equipos]
                 if faltan:
                     raise ValueError(f"Unknown team: {', '.join(map(str, faltan))}.")
+                mal = proyectos.choca_con_yaml(semillas, d, m.group(1), c, _workdir(env))
+                if mal:                                                  # el YAML manda: esos campos se cambian editando el archivo
+                    raise ValueError(f"Defined in the configuration file ({', '.join(mal)}). Edit the file instead (Environments → Edit config).")
                 proyectos.guardar(semillas, d, m.group(1), c)
                 tk = c.get("token")
                 if isinstance(tk, str) and tk.strip():

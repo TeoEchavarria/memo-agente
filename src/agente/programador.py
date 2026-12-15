@@ -211,6 +211,17 @@ def _sincronizar_fuentes(cfg: Config) -> None:
             f.sincronizar()
         except Exception as e:  # noqa: BLE001 - el error ya queda en la fuente; las demas siguen
             log.warning("no pude sincronizar %s: %s", getattr(f, "id", "?"), e)
+    _sincronizar_config(cfg)
+
+
+def _sincronizar_config(cfg: Config) -> None:
+    """Pone al dia lo que manda el `.memo-agente.yml` de cada proyecto (cache en /work/config-repo). Con ETag casi no cuesta; un fallo queda en la cache, no tumba la vuelta."""
+    from . import configrepo, flujo, proyectos
+    try:
+        ps = proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir, cfg.workdir)
+        configrepo.sincronizar(cfg.workdir, ps, lambda p: flujo._token(cfg, p))
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude sincronizar la configuracion de los proyectos: %s", e)
 
 
 def _pedido_nuevo(cfg: Config, estado) -> bool:

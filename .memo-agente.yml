@@ -1,0 +1,17 @@
+# memo-agente · configuración de este proyecto (referencia: docs/ambientes.md).
+# Este archivo MANDA sobre lo que se edite en la interfaz y el agente no puede modificarlo.
+version: 1
+proyecto:
+  talla_minima: xs
+flujo:
+  - ambiente: dev
+    rama: dev
+    auto_merge: true
+    auto_validate: true
+  - ambiente: prod
+    rama: main
+    autorizacion: persona
+repos:
+  memo-agente:
+    validar:
+      - env PYTHONPATH=src python -m pytest tests -q -p no:cacheprovider

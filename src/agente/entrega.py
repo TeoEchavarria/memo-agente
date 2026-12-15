@@ -154,6 +154,69 @@ def checks_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> d
             "blocked": pr.get("mergeable_state") == "blocked"}
 
 
+# ------------------------------------------------------------------ workflows de GitHub Actions (pipelines por ambiente, docs/ambientes.md)
+def lanzar_workflow(repo: str, workflow: str, ref: str, inputs: dict | None, token: str, cliente: httpx.Client | None = None) -> None:
+    """Lanza un workflow con `workflow_dispatch` sobre la rama `ref`. Lanza ErrorGit con un motivo que se entiende (sin permiso, sin `workflow_dispatch`...)."""
+    if not token:
+        raise repos.ErrorGit("There is no GitHub token to start the workflow.")
+    try:
+        r = (cliente or httpx.Client(timeout=20)).post(f"{API}/repos/{repo}/actions/workflows/{workflow}/dispatches", headers=_h(token),
+                                                       json={"ref": ref, **({"inputs": dict(inputs)} if inputs else {})})
+    except httpx.HTTPError as e:
+        raise repos.ErrorGit(f"Could not reach GitHub: {type(e).__name__}.") from None
+    if r.status_code == 204:
+        return
+    motivo = {403: "the token cannot run workflows (it needs the `workflow` scope and write access to the repository)",
+              404: f"{workflow} was not found on {ref}, or it has no `workflow_dispatch` trigger",
+              422: "GitHub rejected the branch or the inputs"}.get(r.status_code, f"GitHub answered {r.status_code}")
+    raise repos.ErrorGit(f"Could not start {workflow}: {motivo}.")
+
+
+def estado_workflow(repo: str, workflow: str, rama: str, token: str, cliente: httpx.Client | None = None) -> dict:
+    """El ultimo run de `workflow` en `rama`: {state: none | queued | running | success | failure, url, sha, id}. `none` = nunca corrio (o no se pudo saber)."""
+    vacio = {"state": "none", "url": "", "sha": "", "id": 0}
+    if not token:
+        return vacio
+    try:
+        r = (cliente or httpx.Client(timeout=20)).get(f"{API}/repos/{repo}/actions/workflows/{workflow}/runs", headers=_h(token), params={"branch": rama, "per_page": 1})
+    except httpx.HTTPError:
+        return vacio
+    if r.status_code != 200 or not (r.json().get("workflow_runs") or []):
+        return vacio
+    x = r.json()["workflow_runs"][0]
+    if x.get("status") != "completed":
+        estado = "running" if x.get("status") == "in_progress" else "queued"
+    else:
+        estado = "success" if x.get("conclusion") == "success" else "failure"
+    return {"state": estado, "url": x.get("html_url", ""), "sha": x.get("head_sha", ""), "id": x.get("id", 0)}
+
+
+def cabeza_de_rama(repo: str, rama: str, token: str, cliente: httpx.Client | None = None) -> str:
+    """El sha del ultimo commit de una rama ("" si no se sabe)."""
+    if not token:
+        return ""
+    try:
+        r = (cliente or httpx.Client(timeout=20)).get(f"{API}/repos/{repo}/git/ref/heads/{rama}", headers=_h(token))
+    except httpx.HTTPError:
+        return ""
+    return (r.json().get("object") or {}).get("sha", "") if r.status_code == 200 else ""
+
+
+def requisito_ok(repo: str, workflow: str, rama: str, token: str, cliente: httpx.Client | None = None) -> tuple[bool, str, dict]:
+    """¿Paso `workflow` sobre el ULTIMO commit de `rama`? (ok, motivo, run). Un run viejo (de otro commit) no vale: hay que volver a correrlo."""
+    run = estado_workflow(repo, workflow, rama, token, cliente)
+    if run["state"] == "none":
+        return False, f"{workflow} has not run on {rama} yet", run
+    if run["state"] in ("queued", "running"):
+        return False, f"{workflow} is still running on {rama}", run
+    if run["state"] == "failure":
+        return False, f"{workflow} failed on {rama}", run
+    cabeza = cabeza_de_rama(repo, rama, token, cliente)
+    if cabeza and run["sha"] and cabeza != run["sha"]:
+        return False, f"{workflow} passed on an older commit of {rama}: run it again", run
+    return True, "", run
+
+
 def estado_pr(url_pr: str, token: str, cliente: httpx.Client | None = None) -> str:
     """`open` | `draft` | `merged` | `closed`; vacio si no se puede saber."""
     return info_pr(url_pr, token, cliente)["state"]

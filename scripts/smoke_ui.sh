@@ -32,6 +32,11 @@ espera GET  /api/settings/teams                 200
 espera PUT  /api/settings/teams                 403   # sin la cabecera X-Requested-With
 espera GET  /api/settings/sources               200
 espera GET  /api/settings/agent/limits          200
+espera GET  /api/settings/projects/web/config   404   # el detalle del .memo-agente.yml de un proyecto (aqui no existe)
+espera PUT  /api/settings/projects/web/config-source 403   # elegir el archivo de configuracion sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/config/propose 403   # abrir el PR del archivo de configuracion sin la cabecera
+espera POST /api/settings/projects/web/config/validate 403
+espera POST /api/settings/projects/web/pipelines/run 403   # lanzar un workflow de CI sin la cabecera
 espera PUT  /api/settings/agent/limits          403   # cambiar los topes de gasto del agente sin la cabecera X-Requested-With
 espera GET  /api/settings/projects/web/requests 200
 espera GET  /api/settings/projects/web/events   200

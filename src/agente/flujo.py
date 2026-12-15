@@ -232,18 +232,46 @@ def _anotar_merge(cfg, p, hilos, tid: str, prs: list) -> None:
         if estado == "merged" and f"Merged · PR #{n}" not in ya:
             hilos.anadir(p.id, tid, "sistema", f"Merged PR #{n} into {entrada.nombre}.", "hito", resumen=f"Merged · PR #{n}")
         if fusiono:
+            _desplegar(p, hilos, tid, ref[0], cadena[0], tk)                  # los workflows `al: merge` del ambiente de entrada (p. ej. un despliegue)
             for i in range(1, len(cadena)):
                 if not cadena[i].auto_merge or i == len(cadena) - 1:      # la ultima (produccion) nunca se promueve sola, aunque tenga auto_merge en los ajustes
                     break
                 a, b = cadena[i - 1].nombre, cadena[i].nombre
+                pend = _requisitos_pendientes(ref[0], cadena[i], a, tk)
+                if pend:                                                   # un workflow requerido aun no paso sobre el ultimo commit: no se promueve sola, se te dice por que
+                    hilos.anadir(p.id, tid, "sistema", f"Not promoted {a} → {b}: {pend} Promote it from the interface when it passes.", "aviso", resumen=f"Waiting for pipeline · {a} → {b}")
+                    break
                 try:
                     r = entrega.promover(ref[0], a, b, tk)
                     hilos.anadir(p.id, tid, "sistema", f"Promoted {a} to {b} (PR #{r['number']}).", "hito", resumen=f"Promoted · {a} → {b}")
+                    _desplegar(p, hilos, tid, ref[0], cadena[i], tk)
                 except repos.ErrorGit as e:
                     if "Nothing to promote" in str(e):
                         continue
                     hilos.anadir(p.id, tid, "sistema", f"Auto-promotion {a} to {b} failed: {e} Promote it from the interface.", "aviso", resumen=f"Promotion failed · {a} → {b}")
                     break
+
+
+def _requisitos_pendientes(repo: str, rama_destino, origen: str, tk: str) -> str:
+    """Motivo si un workflow requerido para ENTRAR a `rama_destino` (al: promover) no paso sobre el ultimo commit de `origen`; "" si se cumple."""
+    for pp in rama_destino.pipelines:
+        if pp.get("al") == "promover" and pp.get("requerido"):
+            ok, motivo, _ = entrega.requisito_ok(repo, pp["workflow"], origen, tk)
+            if not ok:
+                return motivo[0].upper() + motivo[1:] + "."
+    return ""
+
+
+def _desplegar(p, hilos, tid: str, repo: str, rama, tk: str) -> None:
+    """Tras fusionar/promover a un ambiente, lanza sus workflows `al: merge` (despliegue). Un fallo se dice en el hilo; nunca impide cerrarlo."""
+    for pp in rama.pipelines:
+        if pp.get("al") != "merge":
+            continue
+        try:
+            entrega.lanzar_workflow(repo, pp["workflow"], pp.get("ref") or rama.nombre, pp.get("inputs"), tk)
+            hilos.anadir(p.id, tid, "sistema", f"Started {pp['workflow']} on {rama.nombre}.", "hito", resumen=f"Pipeline · {pp['workflow']} on {rama.nombre}")
+        except repos.ErrorGit as e:
+            hilos.anadir(p.id, tid, "sistema", str(e), "aviso", resumen=f"Pipeline failed to start · {pp['workflow']}")
 
 
 def cerrar_validada(cfg, t: dict) -> bool:
