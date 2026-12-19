@@ -31,6 +31,17 @@ server {
         proxy_connect_timeout 5s;
         proxy_read_timeout 60s;
     }
+    # reporte de bug con hasta dos capturas (base64): 6 MB, solo POST
+    location = /api/settings/bugs/report {
+        client_max_body_size 6m;
+        limit_except POST { deny all; }
+        rewrite ^ /bugs/report break;
+        proxy_pass $aj;
+        proxy_set_header Host $http_host;
+        proxy_set_header Origin $http_origin;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+    }
     location /api/settings/ {
         client_max_body_size 100k;
         limit_except GET PUT POST PATCH DELETE { deny all; }

@@ -32,6 +32,7 @@ make logs
 - `src/agente/programador.py`: `bucle_jobs` decide qué job toca (cron del `schedule`, horarios de Memo, *Run now*).
 - `src/agente/estado.py`: escribe `/work/conexiones.json` (solo booleanos) para el panel Connections.
 - `src/agente/catalogo.py`: Catalog (catálogo → esquema → volúmenes con archivos y tablas sobre un CSV/JSON). Los volúmenes son `/Volumes/<c>/<s>/<v>`, compartidos con el agente; el esquema `agent` (memoria, espacio) es de sistema y de solo lectura.
+- `src/agente/bugs.py`: reporte de bugs desde la interfaz (botón arriba a la derecha, `ui/bugs.js`, `ui/capture.js`): parecido con los issues abiertos (embedding por hashing, sin dependencias), evidencia en la rama `bug-evidence`, issue nuevo o comentario + 👍. Repo destino: `BUGS_REPO`. Rutas: `/api/settings/bugs/{config,similar,report}`.
 - `src/agente/entrada.py`: entrada del job de Google Tasks; su script vive en `/Workspace/memo-agente/system/` y corre con las credenciales del worker (los demás scripts, con entorno limpio).
 - `ui/`: interfaz en inglés (HTML + JS puro en scripts por página, sin build). `nginx/`: lista blanca de rutas; el token de Memo lo pone `ajustes`, nunca el navegador.
 - Horarios y tope de consumo viven en Memo (pantalla Claude → Ajustes), no aquí.
