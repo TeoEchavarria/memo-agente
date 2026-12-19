@@ -38,6 +38,7 @@ PERMISOS: list[tuple[frozenset, re.Pattern, str, str]] = [(frozenset(m.split()),
     ("POST", r"/catalog/mkdir", "G", "catalogo_editar"),
     ("DELETE", r"/catalog/file", "G", "catalogo_borrar"),
     ("POST", r"/query", "G", "consultar"),
+    ("POST", r"/bugs/(similar|report)", "G", "reportar"),      # cualquiera con acceso puede reportar un bug
     ("PUT", r"/teams", "G", "equipos"),
     ("GET", r"/.*", "G", "leer"),                     # todas las demas GET (las de /google/* casan antes)
 ]]

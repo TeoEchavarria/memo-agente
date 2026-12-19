@@ -724,3 +724,36 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .icon-btn:hover { background: var(--hover); color: var(--text); border-color: var(--line); } .icon-btn.danger:hover { color: var(--bad); border-color: var(--bad); } .icon-btn svg { width: 15px; height: 15px; }
 .btn.danger { border-color: var(--bad); color: var(--bad); } .btn.danger:not(:disabled):hover { background: var(--bad); color: #fff; }
 .newth .ngh { gap: 8px; flex-wrap: wrap; }
+
+/* ---------- reporte de bugs: boton discreto arriba a la derecha y panel lateral ---------- */
+.top .bug-btn { color: var(--muted); opacity: .75; }
+.top .bug-btn:hover, .top .bug-btn[aria-expanded="true"] { opacity: 1; color: var(--text); }
+.bug-drawer { position: fixed; top: 48px; right: 0; bottom: 0; width: min(440px, 100vw); z-index: 35; background: var(--card); border-left: 1px solid var(--line); box-shadow: -12px 0 30px rgba(0, 0, 0, .4); display: flex; flex-direction: column; transform: translateX(100%); transition: transform .18s ease; }
+.bug-drawer[hidden] { display: none; }
+.bug-drawer.open { transform: none; }
+.bug-drawer > header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+.bug-drawer > header h2 { margin: 0; font-size: 15px; }
+#bug-body { overflow: auto; padding: 14px 16px 18px; flex: 1; }
+.bug-drawer .field { margin: 0 0 12px; }
+.bug-drawer .field > textarea { width: 100%; margin-top: 5px; }
+.bug-slot { border: 1px dashed var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 0 0 12px; display: flex; flex-direction: column; gap: 6px; }
+.bug-slot:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+.bug-shot { display: flex; gap: 10px; align-items: flex-start; }
+.bug-shot img { max-width: 100%; max-height: 150px; border: 1px solid var(--line); border-radius: 4px; }
+.bug-pick { align-self: flex-start; cursor: pointer; }
+.bug-fs { border: 1px solid var(--line-soft); border-radius: var(--radius); margin: 0 0 12px; padding: 8px 12px 10px; }
+.bug-fs legend { padding: 0 6px; font-weight: 500; }
+.bug-opt { display: block; padding: 2px 0; }
+.bug-reqs { max-height: 180px; overflow: auto; margin: 6px 0; border: 1px solid var(--line-soft); border-radius: 4px; }
+.bug-req { display: flex; gap: 6px; align-items: baseline; padding: 3px 8px; font-size: 12.5px; }
+.bug-req span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bug-req em { font-style: normal; color: var(--muted); }
+.bug-req.bad em { color: var(--bad); }
+.bug-warn, .bug-public { background: var(--warn-bg); color: var(--warn); padding: 8px 10px; border-radius: var(--radius); font-size: 13px; margin: 0 0 12px; }
+.bug-drawer .form-error { margin: 0 0 10px; }
+.bug-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.bug-actions .grow { flex: 1; }
+.bug-matches { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 10px; }
+.bug-match { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; }
+.bug-step h3 { margin: 0 0 6px; font-size: 15px; }
+@media (prefers-reduced-motion: reduce) { .bug-drawer { transition: none; } }

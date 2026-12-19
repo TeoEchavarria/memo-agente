@@ -45,6 +45,7 @@ services:
       MEMO_TOKEN: ${MEMO_TOKEN:-}
       UI_HOSTS: ${UI_HOSTS:-}
       UI_SOLO_LECTURA: ${UI_SOLO_LECTURA:-}
+      BUGS_REPO: ${BUGS_REPO:-}            # owner/name donde caen los reportes de bug de la interfaz
       WORKDIR: /work
     volumes:
       - ajustes:/ajustes

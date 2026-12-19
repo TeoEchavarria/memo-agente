@@ -22,13 +22,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import autopilot, catalogo as CT, consulta, declaracion, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
+from . import autopilot, bugs, catalogo as CT, consulta, declaracion, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
 from . import jobs as J
 from . import github
 from .hilos import Hilos
 
 log = logging.getLogger("ajustes")
 MAX_CUERPO = 96 * 1024
+MAX_CUERPO_BUGS = 6 * 1024 * 1024          # un reporte de bug lleva hasta dos capturas en base64
 RUTA_MEMO = re.compile(r"[A-Za-z0-9_\-./]*")
 CABECERA = ("X-Requested-With", "memo-agente")
 RAIZ = Path(__file__).resolve().parents[2]
@@ -541,6 +542,69 @@ def _prs(urls: list, ficha: dict) -> list[dict]:
             n = u.rstrip("/").rsplit("/", 1)[-1]
             out.append({"url": u, "number": int(n) if n.isdigit() else None, "alias": p.get("alias") or ""})
     return out
+
+
+_CACHE_BUGS: dict = {}        # repo -> (cuando, issues abiertos): el parecido no pide a GitHub mas de una vez por minuto
+
+
+def config_bugs(d: Path, env: dict) -> dict:
+    """Donde caen los reportes: repo (`BUGS_REPO`) y token (el de GitHub guardado o de .env). Solo booleanos hacia la interfaz."""
+    repo = (env.get("BUGS_REPO", "") or bugs.REPO_POR_DEFECTO).strip()
+    tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
+    return {"repo": repo if bugs.repo_valido(repo) else "", "token": "" if secretos.es_ejemplo(tk) else tk}
+
+
+def _destino_bugs(d: Path, env: dict) -> tuple[str, str]:
+    c = config_bugs(d, env)
+    if not c["repo"]:
+        raise ValueError("BUGS_REPO must look like owner/name.")
+    if not c["token"]:
+        raise ValueError("Connect GitHub first (Connections) so bug reports can be filed.")
+    return c["repo"], c["token"]
+
+
+def _manejar_bugs(fn):
+    try:
+        return fn()
+    except bugs.ErrorBugs as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        log.exception("GitHub no respondio al reporte de bug")
+        raise ValueError("GitHub did not answer. Try again in a moment.") from None
+
+
+def bugs_parecidos(d: Path, env: dict, cuerpo: dict) -> dict:
+    repo, tk = _destino_bugs(d, env)
+    reporte = _reporte_bugs(cuerpo)
+    c = _CACHE_BUGS.get(repo)
+    if not c or time.time() - c[0] > 60:
+        c = (time.time(), _manejar_bugs(lambda: bugs.abiertos(repo, tk)))
+        _CACHE_BUGS[repo] = c
+    return {"repo": repo, "matches": bugs.parecidos(reporte, c[1])}
+
+
+def bugs_enviar(d: Path, env: dict, cuerpo: dict) -> dict:
+    repo, tk = _destino_bugs(d, env)
+    reporte = _reporte_bugs(cuerpo)
+    entorno = {k: cuerpo.get(k) for k in ("browser", "viewport")}
+    modo = cuerpo.get("mode")
+    if modo == "join":
+        n = cuerpo.get("issue")
+        if not isinstance(n, int) or n < 1:
+            raise ValueError("Pick the issue to join.")
+        r = _manejar_bugs(lambda: bugs.sumarse(repo, tk, n, reporte))
+    elif modo == "new":
+        r = _manejar_bugs(lambda: bugs.crear(repo, tk, reporte, entorno))
+    else:
+        raise ValueError("mode must be new or join.")
+    _CACHE_BUGS.pop(repo, None)
+    return r
+
+
+def _reporte_bugs(cuerpo: dict) -> dict:
+    return {"title": str(cuerpo.get("title") or "")[:200], "found": str(cuerpo.get("found") or ""), "expected": str(cuerpo.get("expected") or ""),
+            "page": str(cuerpo.get("page") or "")[:200], "requests": bugs.limpiar_peticiones(cuerpo.get("requests")),
+            "screenshot": cuerpo.get("screenshot") or "", "path_screenshot": cuerpo.get("path_screenshot") or ""}
 
 
 _CACHE_CHECKS: dict = {}      # url -> (cuando, checks)
@@ -1502,7 +1566,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             origen = self.headers.get("Origin")
             return origen is None or urlsplit(origen).netloc.lower() == h
 
-        def _cuerpo(self, opcional: bool = False) -> dict:
+        def _cuerpo(self, opcional: bool = False, maximo: int = MAX_CUERPO) -> dict:
             if opcional and not int(self.headers.get("Content-Length", "0") or 0):
                 return {}
             if "application/json" not in self.headers.get("Content-Type", ""):
@@ -1511,8 +1575,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 n = 0
-            if not 0 < n <= MAX_CUERPO:
-                raise ValueError("The body must be JSON of at most 96 KB.")
+            if not 0 < n <= maximo:
+                raise ValueError(f"The body must be JSON of at most {maximo // 1024} KB.")
             try:
                 datos = json.loads(self.rfile.read(n))
             except ValueError:
@@ -1632,6 +1696,13 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/team" and metodo == "GET":
                 scope, days, sync = self._qs("scope", "days", "sync")
                 return 200, equipo_vista(d, env, semillas, scope, days, sync == "1")
+            if ruta == "/bugs/config" and metodo == "GET":
+                c = config_bugs(d, env)
+                return 200, {"repo": c["repo"], "connected": bool(c["token"])}
+            if ruta == "/bugs/similar" and metodo == "POST":
+                return 200, bugs_parecidos(d, env, self._cuerpo())
+            if ruta == "/bugs/report" and metodo == "POST":
+                return 200, bugs_enviar(d, env, self._cuerpo(maximo=MAX_CUERPO_BUGS))
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):

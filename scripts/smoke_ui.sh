@@ -61,6 +61,11 @@ espera GET  /api/settings/auth/login            400   # sin GITHUB_OAUTH_CLIENT_
 espera GET  /api/settings/auth/callback         302   # sin code ni state: vuelve con login=error
 espera POST /api/settings/auth/logout           403   # sin la cabecera X-Requested-With
 espera POST /api/settings/projects/web/promote  403   # sin la cabecera X-Requested-With
+espera GET  /api/settings/bugs/config           200   # reporte de bugs: solo dice repo y si hay token
+espera POST /api/settings/bugs/similar          403   # sin la cabecera X-Requested-With
+espera POST /api/settings/bugs/report           403   # sin la cabecera X-Requested-With
+espera GET  /api/settings/bugs/report           403   # solo POST (limit_except)
+espera GET  /capture.js                         200
 got=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$B/api/settings/connections")
 if [ "$got" = "403" ]; then echo "ok    Host ajeno -> 403"; else echo "FALLA Host ajeno -> $got (esperaba 403)"; fallos=$((fallos+1)); fi
 got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'X-Requested-With: memo-agente' -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{"token":"x"}' "$B/api/settings/connections/github")
