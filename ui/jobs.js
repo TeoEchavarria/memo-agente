@@ -141,7 +141,8 @@ async function pageJob(key, tab, query) {
         ${w ? `<span class="split"><button class="btn primary" id="run" ${job.errors.length ? "disabled" : ""}>Run now</button><button class="btn primary" id="run-more" aria-label="More run options" ${job.errors.length ? "disabled" : ""}>${ICON.caret}</button></span>` : ""}</div></div>
       ${job.errors.map((m) => `<div class="errbox">${esc(m)}</div>`).join("")}${job.warnings.map((m) => `<div class="warnbox">${esc(m)}</div>`).join("")}
       <div class="tabs" role="tablist"><a href="#/jobs/${esc(key)}" ${tab === "runs" ? 'aria-current="page"' : ""}>Runs</a><a href="#/jobs/${esc(key)}/tasks" ${tab === "tasks" ? 'aria-current="page"' : ""}>Tasks</a></div>
-      <div class="job-layout"><div id="tab"></div><aside class="side" id="side"></aside></div>`;
+      <div class="job-layout"><div id="tab"></div>${cvSplitBar("job-split")}<aside class="side" id="side"></aside></div>`;
+    cvSplit($("#job-split"), { key: "memo.job.side", start: 360 }, () => fit());                 // before the drawing, so it already fits the saved width
     drawSide($("#side"), st);
     (tab === "runs" ? drawRuns : drawTasks)($("#tab"));
     $("#more").onclick = (ev) => openMenu(ev.currentTarget, [
@@ -183,12 +184,13 @@ async function pageJob(key, tab, query) {
   const w = canWrite;
 
   /* ----- Tasks tab ----- */
-  let zoom = 0, z = 1;                                    // 0 = fit
+  let zoom = 0, z = 1, fit = () => {};                    // zoom 0 = fit; `fit` paints the drawing again when the panel changes width
   const drawTasks = (box) => {
     const fresh = sel === "__new__", t = job.tasks.find((x) => x.key === sel);
     box.innerHTML = `<div class="cv-panel"><div class="cv-top"><span class="muted">${job.tasks.length ? "Choose a task to see and change it." : ""}</span><span class="grow"></span>${w() ? `<button class="btn small" id="add-task" type="button">${ICON.plus} Add task</button>` : ""}</div>
       ${job.tasks.length ? cvFrame("canvas") : empty("This job has no tasks", "Add the first one.")}</div>`;
     const canvas = $("#canvas"), paint = () => { z = cvPaint(canvas, taskGraph(job.tasks, { sel, ran: byKey(st0()) }), zoom); };
+    fit = canvas ? paint : () => {};
     if (canvas) { paint(); canvas.onclick = (ev) => {
       const n = ev.target.closest("[data-task]"), zb = ev.target.closest("[data-z]");
       if (zb) { zoom = cvStep(z, zb.dataset.z); paint(); } else if (n) { sel = n.dataset.task; drawTasks($("#tab")); }

@@ -88,26 +88,6 @@ function flowLayout(g, m, open, editing) {
   return { box, edges, rows, w: left + right, h: Math.max(0, y - gy), ox: left };
 }
 
-/* The bar between the map and the panel: drag, arrow keys, or double-click to go back. The width is remembered in this browser. */
-const SIDE = { key: "memo.flow.side", min: 280, start: 340 };
-function flowSplit(bar, repaint) {
-  const cols = bar.parentElement, most = () => Math.max(SIDE.min, Math.round((cols.clientWidth || 1600) * 0.6));      // 0 = drawn while hidden: keep the saved width
-  let w = SIDE.start;
-  const put = (n) => { w = Math.round(Math.max(SIDE.min, Math.min(most(), n))); cols.style.setProperty("--side", w + "px"); bar.setAttribute("aria-valuenow", w); bar.setAttribute("aria-valuemin", SIDE.min); bar.setAttribute("aria-valuemax", most()); };
-  const keep = () => { try { localStorage.setItem(SIDE.key, w); } catch { /* sin storage */ } };
-  const set = (n) => { put(n); repaint(); keep(); };
-  try { put(Number(localStorage.getItem(SIDE.key)) || SIDE.start); } catch { put(SIDE.start); }
-  bar.onpointerdown = (e) => {
-    if (e.button) return;
-    e.preventDefault(); bar.focus(); bar.setPointerCapture(e.pointerId); bar.classList.add("on");
-    const x = e.clientX, from = w;
-    bar.onpointermove = (m) => { put(from + x - m.clientX); repaint(); };
-    bar.onlostpointercapture = () => { bar.onpointermove = bar.onlostpointercapture = null; bar.classList.remove("on"); keep(); };
-  };
-  bar.ondblclick = () => set(SIDE.start);
-  bar.onkeydown = (e) => { const d = { ArrowLeft: 24, ArrowRight: -24 }[e.key]; if (d) { e.preventDefault(); set(w + d); } };
-}
-
 /* The drawing. `mark(id)` -> css classes, `badge(step)` -> the state badge. In edit mode every arrow has a + to put a step there. */
 function flowDraw(m, { open, sel, mark = () => "", badge = () => "", editing = false }) {
   const l = flowLayout(m, m, open, editing), P = 30, W = l.w + P * 2, H = l.h + P * 2 + 34;
@@ -239,8 +219,8 @@ function flowsPanel(host, id, { gone, onTicket }) {
       return;
     }
     if (F.sel && !flowFind(general(), F.sel)) F.sel = null;
-    if (!$("#fl-canvas", host)) host.innerHTML = `<div class="fl-cols"><div class="fl-main"><div class="fl-bar" id="fl-bar"></div>${cvFrame("fl-canvas")}</div><div class="fl-split" id="fl-split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="fl-side" aria-label="Panel width" title="Drag to resize. Double-click to reset."></div><aside class="fl-side" id="fl-side"></aside></div>`;
-    if (!$("#fl-split", host).onpointerdown) flowSplit($("#fl-split", host), canvas);
+    if (!$("#fl-canvas", host)) host.innerHTML = `<div class="fl-cols"><div class="fl-main"><div class="fl-bar" id="fl-bar"></div>${cvFrame("fl-canvas")}</div>${cvSplitBar("fl-split")}<aside class="fl-side" id="fl-side"></aside></div>`;
+    if (!$("#fl-split", host).onpointerdown) cvSplit($("#fl-split", host), { key: "memo.flow.side", start: 340 }, canvas);
     const pend = F.data.runs.filter((r) => r.state === "open" && r.changes.length).length;
     $("#fl-bar", host).innerHTML = F.edit ? `<strong>Editing</strong><span class="muted small">Nothing changes until you choose what to do with it.</span><span class="grow"></span>`
       : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
