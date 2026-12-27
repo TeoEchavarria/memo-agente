@@ -452,7 +452,7 @@ h2.after { margin: 24px 0 10px; }
   .two { grid-template-columns: 1fr; }
   .top .who span, .top .brand small, .top .scope > span { display: none; }
   .top .agent-id { display: none !important; }
-  .top .scope select { max-width: 84px; } .top:has(.scope:not([hidden])) .brand strong { display: none; }
+  .top .scope select { max-width: 84px; } .top:has(.scope:not([hidden])) .brand { font-size: 0; }
   .budget .row { grid-template-columns: 1fr; gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { .nav { transition: none; } }
