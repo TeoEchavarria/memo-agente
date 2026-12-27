@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -100,7 +101,7 @@ def marcar_limite_plan(workdir, hasta: datetime, agente: str | None = None, orig
     ruta = _ruta(workdir)
     try:
         ruta.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ruta.with_suffix(f".{os.getpid()}.tmp")
+        tmp = ruta.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(d), encoding="utf-8")
         os.replace(tmp, ruta)
         log.warning("plan limit until %s (%s, %s)", d["hasta"], agente, origen)

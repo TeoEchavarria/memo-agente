@@ -69,7 +69,7 @@ def estado_epica(hijas: list[dict], conf: dict | None, max_fallos: int = 2) -> d
     cap = float(conf.get("tope_usd", TOPE_DEFECTO))
     gastado = round(sum(float(h.get("gasto") or 0) for h in hijas), 4)
     base = {"active": bool(conf.get("activo")), "cap": cap, "spent": gastado, "status": "idle", "reason": "", "libre": False, "siguiente": None}
-    pendientes = sorted((h for h in hijas if h.get("fuera")), key=lambda h: (h.get("num", 10 ** 9), str(h.get("id"))))
+    pendientes = sorted((h for h in hijas if h.get("fuera")), key=lambda h: (bool(h.get("despues")), h.get("num", 10 ** 9), str(h.get("id"))))      # `despues`: depende de otra que falta
     if not base["active"]:
         return base
     if hijas and all(h.get("estado") in CERRADAS for h in hijas):

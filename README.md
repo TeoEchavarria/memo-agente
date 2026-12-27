@@ -123,4 +123,5 @@ Apache-2.0 (ver `LICENSE`). Usa nginx, implementa el formato de los Databricks A
 
 Una tarea puede apuntar a un proyecto de GitHub, con uno o varios repos: `[proyecto][repo] #m Cambiar el footer`. La talla (`#xs|#s|#m|#l`) decide cuanto proceso recibe, el agente trabaja en un worktree propio y entrega un PR en borrador (nunca mergea). Ver [docs/proyectos.md](docs/proyectos.md).
 Cada proyecto tiene un mapa simple de su lógica (pestaña *Flows*) que el agente actualiza al terminar cada tarea y que puedes corregir: ver [docs/flows.md](docs/flows.md).
+También puedes pedirle el trabajo desde Claude Code («usa memo: …»): cada ticket va en su propia sesión, dos a la vez, y los que dependen de otro esperan. Ver [docs/claude-code.md](docs/claude-code.md).
 Las tareas pueden llegar de Google Tasks (directo o via Memo), GitHub Projects o Azure DevOps: ver [docs/fuentes.md](docs/fuentes.md).
