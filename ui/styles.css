@@ -739,6 +739,7 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .bug-slot { border: 1px dashed var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 0 0 12px; display: flex; flex-direction: column; gap: 6px; }
 .bug-slot:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
 .bug-shot { display: flex; gap: 10px; align-items: flex-start; }
+.bug-shot[hidden] { display: none; }
 .bug-shot img { max-width: 100%; max-height: 150px; border: 1px solid var(--line); border-radius: 4px; }
 .bug-pick { align-self: flex-start; cursor: pointer; }
 .bug-fs { border: 1px solid var(--line-soft); border-radius: var(--radius); margin: 0 0 12px; padding: 8px 12px 10px; }
@@ -751,6 +752,12 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .bug-req.bad em { color: var(--bad); }
 .bug-warn, .bug-public { background: var(--warn-bg); color: var(--warn); padding: 8px 10px; border-radius: var(--radius); font-size: 13px; margin: 0 0 12px; }
 .bug-drawer .form-error { margin: 0 0 10px; }
+.bug-chip { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 8px 10px; margin: 0 0 8px; border: 1px solid var(--primary); border-radius: var(--radius); font-size: 13px; }
+.bug-chip a { flex: 1; min-width: 140px; }
+.bug-more { margin: 0 0 12px; }
+.bug-more > summary { cursor: pointer; color: var(--link); padding: 4px 0; margin-bottom: 8px; list-style: none; }
+.bug-more > summary::-webkit-details-marker { display: none; }
+.bug-more .bug-fs .btn { margin-top: 6px; }
 .bug-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
 .bug-actions .grow { flex: 1; }
 .bug-matches { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 10px; }

@@ -28,6 +28,8 @@ RAMA_EVIDENCIA = "bug-evidence"          # las capturas se guardan aqui: GitHub 
 MAX_IMAGEN = 2_000_000                   # bytes ya decodificados
 MAX_PETICIONES = 100
 MAX_TEXTO = 4000
+MAX_ERRORES = 20
+CERCA = 0.6
 DIM = 1 << 12
 UMBRAL = 0.30                            # por debajo, no se ofrece como parecido
 MAX_PARECIDOS = 5
@@ -191,19 +193,47 @@ def parecidos(reporte: dict, issues: list[dict]) -> list[dict]:
         if misma:
             razones.append("same screen")
         out.append({"number": i["number"], "title": i.get("title", ""), "url": i.get("html_url", ""), "score": round(min(score, 1.0), 2),
+                    "close": score >= CERCA or texto >= CERCA,              # probablemente el mismo: el texto solo pesa 0.6 del puntaje
                     "reasons": razones, "votes": int((i.get("reactions") or {}).get("+1", 0)), "comments": int(i.get("comments", 0))})
     out.sort(key=lambda x: (-x["score"], -x["votes"]))
     return out[:MAX_PARECIDOS]
 
 
 # ------------------------------------------------------------------ texto del issue (puro)
+_CORREO = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_LARGO = re.compile(r"(?i)\b(?:bearer|token|key|secret|password)\b[\s:=\"']+\S{6,}|\b[A-Za-z0-9_-]{32,}\b")
+
+
+def _sin_secretos(t: str) -> str:
+    from .validacion import SECRETOS
+    for rx, _ in SECRETOS:
+        t = rx.sub("[hidden]", t)
+    return t
+
+
+def limpiar_errores(crudos) -> list[dict]:
+    """Errores de la pagina que pueden salir hacia GitHub: mensaje sin correos, tokens ni direcciones, y `archivo:linea`."""
+    out = []
+    for e in (crudos if isinstance(crudos, list) else [])[-MAX_ERRORES:]:
+        if not isinstance(e, dict) or not str(e.get("message") or "").strip():
+            continue
+        m = " ".join(str(e["message"]).split())[:300]
+        m = re.sub(r"https?://\S+", "[url]", m)
+        m = _LARGO.sub("[hidden]", _CORREO.sub("[email]", _sin_secretos(m)))
+        at = str(e.get("at") or "")
+        veces = e.get("times")
+        out.append({"message": m.replace("`", "'"), "at": at if re.fullmatch(r"[\w.-]{1,60}:\d{1,6}", at) else "",
+                    "times": veces if isinstance(veces, int) and 1 <= veces < 100_000 else 1})
+    return out
+
+
 def _sin_menciones(t: str) -> str:
     """Un `@usuario` en el texto avisaria a esa persona: se rompe con un espacio de ancho cero."""
     return re.sub(r"@(?=\w)", "@\u200b", t)
 
 
 def _recortar(t, n=MAX_TEXTO) -> str:
-    return _sin_menciones(str(t or "").replace("\r", "").strip())[:n]
+    return _sin_menciones(_sin_secretos(str(t or "").replace("\r", "").strip()))[:n]
 
 
 def titulo_de(reporte: dict) -> str:
@@ -225,14 +255,23 @@ def tabla_peticiones(peticiones: list[dict]) -> str:
     return "\n".join(filas)
 
 
+def _lista_errores(errores: list[dict]) -> str:
+    return "\n".join(f"- `{e['message']}`" + (f" ({e['at']})" if e["at"] else "") + (f" ×{e['times']}" if e["times"] > 1 else "") for e in errores)
+
+
 def cuerpo_issue(reporte: dict, peticiones: list[dict], urls: dict[str, str], entorno: dict) -> str:
-    p = [f"## What I found\n{_recortar(reporte.get('found'))}", f"## What I expected\n{_recortar(reporte.get('expected'))}"]
+    p = [f"## What I found\n{_recortar(reporte.get('found'))}"]
+    if str(reporte.get("expected") or "").strip():
+        p.append(f"## What I expected\n{_recortar(reporte.get('expected'))}")
     if urls.get("shot"):
         p.append(f"## Screenshot\n![screenshot]({urls['shot']})")
     if urls.get("path"):
         p.append(f"## How I got here\n![how I got here]({urls['path']})")
     p.append(f"## Where\nScreen `{str(reporte.get('page', ''))[:80].replace('`', '')}` · {_recortar(entorno.get('browser'), 120).replace('`', '')}"
-             f" · viewport {_recortar(entorno.get('viewport'), 20)}")
+             f" · viewport {_recortar(entorno.get('viewport'), 20)}" + (f" · version `{entorno['version']}`" if entorno.get("version") else ""))
+    errores = limpiar_errores(reporte.get("errors"))
+    if errores:
+        p.append(f"## Errors on the page\n{_lista_errores(errores)}")
     p.append(f"<details><summary>Requests ({len(peticiones)})</summary>\n\n{tabla_peticiones(peticiones)}\n\n</details>")
     p.append("_Reported from the memo-agente workspace._")
     meta = {"page": pantalla(reporte.get("page", "")), "fails": sorted({firma_peticion(x) for x in peticiones if falla(x)})}
@@ -249,6 +288,9 @@ def cuerpo_comentario(reporte: dict, peticiones: list[dict], urls: dict[str, str
     if urls.get("path"):
         p.append(f"How I got here:\n\n![how I got here]({urls['path']})")
     p.append(f"Screen `{str(reporte.get('page', ''))[:80].replace('`', '')}`")
+    errores = limpiar_errores(reporte.get("errors"))
+    if errores:
+        p.append(f"Errors on the page:\n{_lista_errores(errores)}")
     if peticiones:
         p.append(f"<details><summary>Requests ({len(peticiones)})</summary>\n\n{tabla_peticiones(peticiones)}\n\n</details>")
     return "\n\n".join(p)
@@ -334,19 +376,18 @@ def _evidencia(repo: str, tk: str, reporte: dict, c: httpx.Client) -> dict[str, 
 
 
 def validar(reporte: dict) -> None:
-    """Falla (ErrorBugs) antes de tocar la red: texto obligatorio e imagenes validas."""
+    """Falla (ErrorBugs) antes de tocar la red: basta una frase de que paso; las imagenes, si vienen, validas."""
     if not str(reporte.get("found", "")).strip():
         raise ErrorBugs("Tell us what you found.")
-    if not str(reporte.get("expected", "")).strip():
-        raise ErrorBugs("Tell us what you expected instead.")
     for campo in ("screenshot", "path_screenshot"):
         if reporte.get(campo):
             decodificar_imagen(reporte[campo])
 
 
-def crear(repo: str, tk: str, reporte: dict, entorno: dict, c: httpx.Client | None = None) -> dict:
+def crear(repo: str, tk: str, reporte: dict, entorno: dict, c: httpx.Client | None = None, proyecto: str = "") -> dict:
+    """`proyecto`: el que tiene este repo; el titulo lleva `[proyecto] #s` para que el agente sepa donde trabajarlo cuando lo pases a Ready."""
     validar(reporte)
-    titulo = titulo_de(reporte)
+    titulo = (f"[{proyecto}] #s " if proyecto else "") + titulo_de(reporte)
     c = c or httpx.Client(timeout=30)
     peticiones = limpiar_peticiones(reporte.get("requests"))
     urls = _evidencia(repo, tk, reporte, c)

@@ -89,8 +89,7 @@ def test_imagenes_solo_png_jpeg_webp_reales_y_chicas():
 def test_sin_texto_no_hay_reporte():
     with pytest.raises(bugs.ErrorBugs):
         bugs.validar({"found": "  ", "expected": "x"})
-    with pytest.raises(bugs.ErrorBugs):
-        bugs.validar({"found": "x", "expected": ""})
+    bugs.validar({"found": "x", "expected": ""})                    # una sola frase basta
 
 
 # ---------------------------------------------------------------- GitHub falso
@@ -181,7 +180,7 @@ def srv(tmp_path):
 
 def test_config_solo_dice_repo_y_si_hay_token(srv):
     r = srv.get("/bugs/config").json()
-    assert r == {"repo": "o/r", "connected": True} and "ghp_real" not in json.dumps(r)
+    assert r == {"repo": "o/r", "connected": True, "version": ""} and "ghp_real" not in json.dumps(r)
 
 
 def test_escribir_exige_la_cabecera(srv):
@@ -190,8 +189,8 @@ def test_escribir_exige_la_cabecera(srv):
 
 
 def test_enviar_valida_antes_de_tocar_la_red(srv):
-    r = srv.post("/bugs/report", headers=H, json={"mode": "new", "found": "x"})
-    assert r.status_code == 400 and "expected" in r.json()["detail"]
+    r = srv.post("/bugs/report", headers=H, json={"mode": "new", "found": "  "})
+    assert r.status_code == 400 and "found" in r.json()["detail"]
     assert srv.post("/bugs/report", headers=H, json={"mode": "otro", "found": "x", "expected": "y"}).status_code == 400
     assert srv.post("/bugs/report", headers=H, json={"mode": "join", "found": "x", "expected": "y"}).status_code == 400
 
@@ -227,3 +226,50 @@ def test_cualquier_rol_puede_reportar():
     assert permisos.regla("POST", "/bugs/similar") == ("G", "reportar", None) and permisos.regla("POST", "/bugs/report")[1] == "reportar"
     from agente import equipos
     assert equipos.puede("viewer", "reportar")
+
+
+# ---------------------------------------------------------------- reporte de una frase
+def test_el_issue_de_una_frase_lleva_proyecto_errores_y_version():
+    gh = GH()
+    r = bugs.crear("o/r", "tk", {"found": "Save does nothing", "page": "#/jobs", "errors": [{"message": "TypeError: x is undefined", "at": "jobs.js:12", "times": 3}]},
+                   {"browser": "UA", "version": "abc1234"}, gh.cliente, proyecto="memo-agente")
+    assert r["title"] == "[memo-agente] #s Save does nothing"
+    cuerpo = next(c for m, p, c in gh.llamadas if m == "POST" and p == "/repos/o/r/issues")["body"]
+    assert "What I expected" not in cuerpo and "version `abc1234`" in cuerpo
+    assert "- `TypeError: x is undefined` (jobs.js:12) ×3" in cuerpo
+
+
+def test_los_errores_salen_sin_correos_tokens_ni_direcciones():
+    e = bugs.limpiar_errores([
+        {"message": "Failed for ana@example.com at https://host/x?token=1", "at": "a.js:1"},
+        {"message": "bearer abcdefghijkl rejected", "at": "../../etc/passwd"},
+        {"message": "id " + "a1" * 20}, {"message": ""}, "no", {"message": "x" * 900, "times": "9"}])
+    assert [x["message"] for x in e[:3]] == ["Failed for [email] at [url]", "[hidden] rejected", "id [hidden]"]
+    assert [x["at"] for x in e] == ["a.js:1", "", "", ""] and len(e) == 4 and e[3]["times"] == 1
+    assert len(bugs.limpiar_errores([{"message": f"e{i}"} for i in range(50)])) == bugs.MAX_ERRORES
+    assert bugs.limpiar_errores("x") == []
+
+
+def test_un_token_pegado_en_el_texto_no_llega_al_issue():
+    gh = GH()
+    tk = "ghp_" + "a1B2" * 9
+    bugs.crear("o/r", "tk", {"found": "fails with " + tk}, {}, gh.cliente)
+    nuevo = next(c for m, p, c in gh.llamadas if m == "POST" and p == "/repos/o/r/issues")
+    assert tk not in json.dumps(nuevo)
+
+
+def test_el_titulo_nombra_el_proyecto_que_tiene_el_repo(srv, tmp_path, monkeypatch):
+    from agente import proyectos
+    monkeypatch.setattr(ajustes.proyectos, "cargar_proyectos", lambda *a, **k: {"web": proyectos.Proyecto("web", "O/R")})
+    from pathlib import Path
+    assert ajustes._proyecto_de_repo(tmp_path, Path("."), "o/r") == "web" and ajustes._proyecto_de_repo(tmp_path, Path("."), "o/otro") == ""
+
+
+def test_la_version_solo_si_parece_un_commit():
+    assert ajustes.version({"MEMO_VERSION": "abc1234"}) == "abc1234" and ajustes.version({"MEMO_VERSION": "a b`"}) == "" and ajustes.version({}) == ""
+
+
+def test_el_mismo_texto_se_ofrece_como_el_mismo_bug():
+    otros = [issue(8, "Jobs list is slow"), issue(9, "Catalog upload fails")]
+    r = bugs.parecidos({"found": "Save does nothing on the jobs page"}, [issue(7, "Save does nothing on jobs page", "Save does nothing on jobs page"), *otros])
+    assert r[0]["number"] == 7 and r[0]["close"] is True and not any(x["close"] for x in r[1:])

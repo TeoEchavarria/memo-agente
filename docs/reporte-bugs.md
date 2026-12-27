@@ -2,15 +2,26 @@
 
 Botón discreto (icono de bicho) arriba a la derecha → panel lateral.
 
-## Qué pide
-- **Qué encontraste** y **qué esperabas** (obligatorios) y un título opcional.
-- **Captura del problema** y **captura de cómo llegaste ahí**: se elige un archivo o se pega (Ctrl/⌘+V) con el recuadro seleccionado. Se reducen a 1600 px en el navegador; máximo 2 MB cada una.
-- **Peticiones** que hizo la página (las últimas 60): todas · solo las que fallaron · ninguna · elegir una a una. Solo viajan método, ruta (sin query), estado y duración. Nunca cabeceras, cuerpos ni tokens.
+## En tres pasos
+1. **`Alt+B`** (o el botón). El foco ya está en el único campo obligatorio: qué pasó.
+2. Escribe **una frase**. Si quieres, pega una captura en cualquier parte del panel.
+3. **Enter**. Se crea el issue con el título `[proyecto] #s …` y la etiqueta `bug-report`.
 
-## Qué pasa al enviar
-1. «Check for similar reports» compara con los issues **abiertos** del repo (`BUGS_REPO`, por defecto este proyecto). **Todavía no se envió nada.**
-2. Si hay parecidos: «It's the same» publica un comentario con tu caso y un 👍 al issue (así sube en votos); «None of these» crea uno nuevo. Sin parecidos: «Create issue».
-3. El issue nuevo lleva la etiqueta `bug-report`, las capturas enlazadas y un comentario HTML (`memo-bug`) con la pantalla y las peticiones fallidas, que sirve para detectar duplicados después.
+El panel dice siempre qué se va a adjuntar: la pantalla, las peticiones **que fallaron**, los errores de la página y las capturas.
+
+## Parecidos mientras escribes
+Tras 600 ms sin teclear compara con los issues **abiertos** del repo (`BUGS_REPO`, por defecto este proyecto).
+- Muy parecido (puntaje ≥ 0,6, o texto parecido en un 60 % o más): aparece «Is it #123?». Un clic publica un comentario con tu caso y un 👍; hay 4 segundos para deshacerlo, y cerrar el panel también lo cancela.
+- Parecido (≥ 0,30): solo un enlace.
+- Si pulsas Enter antes de que termine la comparación, se compara primero. Con uno muy parecido se detiene **una vez** para que elijas; el siguiente Enter crea el reporte nuevo.
+
+## Detalles opcionales («+ details»)
+- Qué esperabas, título propio y una segunda captura de cómo llegaste ahí. Se reducen a 1600 px en el navegador; máximo 2 MB cada una.
+- **Peticiones** (las últimas 60): todas · solo las que fallaron (por defecto) · ninguna · elegir una a una. Solo viajan método, ruta (sin query), estado y duración. Nunca cabeceras, cuerpos ni tokens.
+- **Errores de la página** (los últimos 20): mensaje recortado a 300 caracteres y `archivo:línea`. Nunca los objetos. El servidor oculta correos, direcciones y textos con forma de token. Se pueden quitar.
+- La **versión** es el commit con el que se construyó la imagen: la pone `make` (`VERSION`); con `docker compose` a secas queda vacía.
+
+El issue lleva además un comentario HTML (`memo-bug`) con la pantalla y las peticiones fallidas, que sirve para detectar duplicados después.
 
 ## Cómo se decide el parecido (`src/agente/bugs.py`)
 Embedding barato y gratuito, sin modelo ni dependencias: palabras + pares de palabras + 4-gramas de caracteres (toleran erratas y plurales), con hashing a 4096 dimensiones, pesos IDF sobre los issues abiertos y coseno. Puntaje = 0,6 texto + 0,3 peticiones fallidas en común + 0,1 misma pantalla; por debajo de 0,30 no se ofrece. Una petición fallida idéntica en la misma pantalla basta por sí sola. Es **léxico**: no entiende sinónimos («se queda en blanco» ≠ «no carga» si no comparten palabras); si hace falta, el siguiente paso es un modelo de embeddings local.
