@@ -718,7 +718,7 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .tm-bud { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 10px 12px; display: grid; gap: 8px; } .tm-bud.bad { border-color: var(--bad); }
 .tm-bud-h { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .tm-cap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; } .tm-cap input { width: 84px; }
-.tm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; align-items: start; }
+.tm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(380px, 100%), 1fr)); gap: 12px; align-items: start; }
 .tm-card { border: 1px solid var(--line); border-top: 3px solid var(--line); border-radius: 10px; background: var(--card); padding: 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 .tm-card.blocked { border-top-color: var(--bad); } .tm-card.amber { border-top-color: var(--warn); } .tm-un { border-style: dashed; margin-top: 12px; }
 .tm-card header { display: flex; align-items: center; gap: 10px; } .tm-who { display: grid; flex: 1 1 auto; min-width: 0; } .tm-who b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -736,6 +736,7 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .tm-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; } .tm-late { color: var(--warn); font-weight: 600; }
 .tm-more { justify-self: start; background: none; border: 0; color: var(--primary); cursor: pointer; padding: 2px 4px; font: inherit; font-size: 12px; }
 .tm-empty, .tm-bl { margin: 0; } .tm-note { margin-top: 18px; }
+@media (max-width: 520px) { .tm-task { flex-wrap: wrap; } .tm-tt { flex-basis: calc(100% - 24px); } .tm-meta { margin-left: 16px; } }
 
 /* Environments: origen de la configuracion (.memo-agente.yml), candados y pipelines */
 .cfg-bar { display: grid; gap: 6px; padding: 8px 10px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card-2); }
