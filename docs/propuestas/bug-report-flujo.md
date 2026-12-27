@@ -1,6 +1,6 @@
 # B1 · Reporte de bugs: flujo mínimo de captura
 
-> Propuesta, sin código. Parte de la Épica B. Fuera de alcance: implementación e integración con VS Code (A2).
+> Implementada (ver `docs/reporte-bugs.md`); el atajo quedó en `Alt+B` porque `Ctrl+Shift+B` choca con Chrome. Parte de la Épica B. Fuera de alcance: implementación e integración con VS Code (A2).
 
 ## Problema
 Hoy hay dos caminos y los dos piden demasiado:

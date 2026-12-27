@@ -583,10 +583,20 @@ def bugs_parecidos(d: Path, env: dict, cuerpo: dict) -> dict:
     return {"repo": repo, "matches": bugs.parecidos(reporte, c[1])}
 
 
-def bugs_enviar(d: Path, env: dict, cuerpo: dict) -> dict:
+def _proyecto_de_repo(d: Path, semillas: Path, repo: str) -> str:
+    return next((pid for pid, p in proyectos.cargar_proyectos(semillas, d).items() if p.repo.lower() == repo.lower()), "")
+
+
+def version(env: dict) -> str:
+    """Commit con el que se construyo la imagen (`make ui`), o vacio."""
+    v = (env.get("MEMO_VERSION") or "").strip()
+    return v if re.fullmatch(r"[0-9A-Za-z._-]{1,40}", v) else ""
+
+
+def bugs_enviar(d: Path, env: dict, cuerpo: dict, semillas: Path = RAIZ / "config") -> dict:
     repo, tk = _destino_bugs(d, env)
     reporte = _reporte_bugs(cuerpo)
-    entorno = {k: cuerpo.get(k) for k in ("browser", "viewport")}
+    entorno = {**{k: cuerpo.get(k) for k in ("browser", "viewport")}, "version": version(env)}
     modo = cuerpo.get("mode")
     if modo == "join":
         n = cuerpo.get("issue")
@@ -594,7 +604,7 @@ def bugs_enviar(d: Path, env: dict, cuerpo: dict) -> dict:
             raise ValueError("Pick the issue to join.")
         r = _manejar_bugs(lambda: bugs.sumarse(repo, tk, n, reporte))
     elif modo == "new":
-        r = _manejar_bugs(lambda: bugs.crear(repo, tk, reporte, entorno))
+        r = _manejar_bugs(lambda: bugs.crear(repo, tk, reporte, entorno, proyecto=_proyecto_de_repo(d, semillas, repo)))
     else:
         raise ValueError("mode must be new or join.")
     _CACHE_BUGS.pop(repo, None)
@@ -604,6 +614,7 @@ def bugs_enviar(d: Path, env: dict, cuerpo: dict) -> dict:
 def _reporte_bugs(cuerpo: dict) -> dict:
     return {"title": str(cuerpo.get("title") or "")[:200], "found": str(cuerpo.get("found") or ""), "expected": str(cuerpo.get("expected") or ""),
             "page": str(cuerpo.get("page") or "")[:200], "requests": bugs.limpiar_peticiones(cuerpo.get("requests")),
+            "errors": bugs.limpiar_errores(cuerpo.get("errors")),
             "screenshot": cuerpo.get("screenshot") or "", "path_screenshot": cuerpo.get("path_screenshot") or ""}
 
 
@@ -1723,11 +1734,11 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, equipo_vista(d, env, semillas, scope, days, sync == "1")
             if ruta == "/bugs/config" and metodo == "GET":
                 c = config_bugs(d, env)
-                return 200, {"repo": c["repo"], "connected": bool(c["token"])}
+                return 200, {"repo": c["repo"], "connected": bool(c["token"]), "version": version(env)}
             if ruta == "/bugs/similar" and metodo == "POST":
                 return 200, bugs_parecidos(d, env, self._cuerpo())
             if ruta == "/bugs/report" and metodo == "POST":
-                return 200, bugs_enviar(d, env, self._cuerpo(maximo=MAX_CUERPO_BUGS))
+                return 200, bugs_enviar(d, env, self._cuerpo(maximo=MAX_CUERPO_BUGS), semillas)
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):
