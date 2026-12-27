@@ -22,7 +22,7 @@ Pestaña **Flows** de cada proyecto. Es la lógica interna del código traducida
 - **Amarillo**: lo tocó la iteración elegida. **Punteado amarillo**: lo que sigue justo después.
 - **Rojo**: las comprobaciones fallaron mientras se cambiaba ese paso.
 - **Verde a trazos**: lo trae un PR abierto; todavía no está en el programa. Al fusionarse pasa al mapa; si el PR se cierra, se descarta.
-- **May be outdated**: ese código cambió por fuera del agente. Se quita al actualizarlo una iteración, con *Redraw* o con *Break down again*.
+- **May be outdated** (en el lienzo, «Outdated?»): ese código cambió por fuera del agente. Se quita al actualizarlo una iteración, con *Redraw* o con *Break down again*.
 
 ## Cómo funciona
 1. **Qué pasos tocó un cambio lo decide git**, no el modelo: se cruza el diff con las anclas de cada paso (repo, archivo y función). Lo que no pertenece a ningún paso sale como «Changes outside the map».

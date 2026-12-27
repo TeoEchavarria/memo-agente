@@ -21,6 +21,12 @@ Ideas, sin copiar código ni recursos; el lienzo y el trazado (`ui/flows.js`) so
 - **ELK / grafos compuestos** (https://reactflow.dev/examples/layout/elkjs): un paso abierto es un contenedor que toma el tamaño de lo que tiene dentro, en su sitio.
 - **Mermaid** (sintaxis `flowchart`): se escribe como texto en los tickets, porque GitHub lo dibuja solo. No se incluye la librería.
 
+### El lienzo y las pantallas de Jobs
+Se miraron capturas de la documentación pública de Microsoft Learn (2026-12-26). Todo lo dibujado es propio (`ui/canvas.js`, `ui/styles.css`): ni iconos, ni logos, ni código suyo.
+- **Azure Logic Apps** (diseñador e historial de ejecuciones, https://learn.microsoft.com/azure/logic-apps/view-workflow-status-run-history): tarjeta con icono de color según el tipo,
+  insignia de estado con duración en la esquina, flechas en ángulo recto, **+** sobre la flecha para insertar un paso y panel lateral con el detalle de lo elegido.
+- **Databricks Jobs** (https://learn.microsoft.com/azure/databricks/jobs/monitor): detalle de un run en *Graph · Timeline · List*, y la matriz de runs (barra de duración arriba, un cuadro por task debajo, lo fallido rayado).
+
 ## Formatos que se implementan (sin copiar código)
 - **Databricks Asset Bundles** (jobs): esquema público de `resources.jobs` (`tasks`, `task_key`, `depends_on`, `run_if`, `schedule`,
   `run_job_task`, `condition_task`…), documentado en https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources y

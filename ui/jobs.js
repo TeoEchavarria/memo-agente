@@ -4,7 +4,6 @@
 
 const SUB = (s) => (s || "").replace(/^\/Workspace\//, "");
 const jobTrigger = (j) => (j.schedule.source === "memo" ? "Memo schedule" : j.schedule.source === "cron" ? (j.paused ? "Paused · " : "") + cronText(j.schedule.cron) : "None");
-const KIND_ICON = { agent: ICON.agent, script: ICON.script, run_job: ICON.jobs, condition: ICON.cond, wheel: ICON.agent, unsupported: ICON.warn };
 const KIND_LABEL = { agent: "Agent prompt", script: "Python script", run_job: "Run job", condition: "If/else condition", wheel: "Google Tasks pipeline", unsupported: "Not supported" };
 const RUN_IF_TEXT = { ALL_DONE: "If all dependencies finished", AT_LEAST_ONE_SUCCESS: "If at least one succeeded", NONE_FAILED: "If none failed", AT_LEAST_ONE_FAILED: "If at least one failed", ALL_FAILED: "If all failed" };
 const OPS = { EQUAL_TO: "==", NOT_EQUAL: "!=", GREATER_THAN: ">", GREATER_THAN_OR_EQUAL: ">=", LESS_THAN: "<", LESS_THAN_OR_EQUAL: "<=" };
@@ -142,9 +141,10 @@ async function pageJob(key, tab, query) {
         ${w ? `<span class="split"><button class="btn primary" id="run" ${job.errors.length ? "disabled" : ""}>Run now</button><button class="btn primary" id="run-more" aria-label="More run options" ${job.errors.length ? "disabled" : ""}>${ICON.caret}</button></span>` : ""}</div></div>
       ${job.errors.map((m) => `<div class="errbox">${esc(m)}</div>`).join("")}${job.warnings.map((m) => `<div class="warnbox">${esc(m)}</div>`).join("")}
       <div class="tabs" role="tablist"><a href="#/jobs/${esc(key)}" ${tab === "runs" ? 'aria-current="page"' : ""}>Runs</a><a href="#/jobs/${esc(key)}/tasks" ${tab === "tasks" ? 'aria-current="page"' : ""}>Tasks</a></div>
-      <div class="job-layout"><div id="tab"></div><aside class="side" id="side"></aside></div>`;
-    (tab === "runs" ? drawRuns : drawTasks)($("#tab"));
+      <div class="job-layout"><div id="tab"></div>${cvSplitBar("job-split")}<aside class="side" id="side"></aside></div>`;
+    cvSplit($("#job-split"), { key: "memo.job.side", start: 360 }, () => fit());                 // before the drawing, so it already fits the saved width
     drawSide($("#side"), st);
+    (tab === "runs" ? drawRuns : drawTasks)($("#tab"));
     $("#more").onclick = (ev) => openMenu(ev.currentTarget, [
       ...(w ? [{ label: "Clone", icon: ICON.copy, onClick: async () => { try { const n = await S.post(`/jobs/${encodeURIComponent(key)}/clone`); toast("Job cloned (paused)"); location.hash = "#/jobs/" + n.key; } catch (e) { toast(e.message, "bad"); } } }] : []),
       { label: w ? "Edit as YAML" : "View YAML", icon: ICON.script, onClick: () => yamlDialog(key, reload) },
@@ -162,42 +162,51 @@ async function pageJob(key, tab, query) {
     const last = runs.slice(0, 20).reverse();
     const keys = [...new Set([...job.tasks.map((t) => t.key), ...last.flatMap((r) => (r.tareas || []).map((t) => t.key))])];
     const durs = last.map((r) => runDuration(r) || 0), max = Math.max(...durs, 1);
-    const cls = (st) => STATUS_KIND[st] || "idle";
-    const cols = `130px repeat(${Math.max(last.length, 1)}, minmax(14px, 1fr))`;
+    const cls = (st) => STATUS_KIND[st] || "idle", every = Math.ceil(last.length / 6);
+    const tell = (r, i) => `<b>${esc(fmtTime(Date.parse(r.inicio)))}</b>${runStatus(r.estado)}<span>${fmtDur(durs[i])}</span><span>${fmtUsd(r.usd)}</span>${(r.tareas || []).filter((t) => cls(t.estado) !== "ok").slice(0, 3).map((t) => `<span class="muted">${esc(t.key)}: ${esc(t.estado)}</span>`).join("")}`;
+    const key0 = '<span class="muted">Point at a run to see its detail; choose it to open it.</span>';
     box.innerHTML = `<h2 class="section-title">Runs</h2>
-      ${last.length ? `<div class="runs-chart"><div class="rc-grid" style="grid-template-columns:${cols}">
-        <div class="rc-axis">Run total duration<br><span class="num">${fmtDur(max)}</span></div>
-        ${last.map((r, i) => `<div class="rc-bar" title="${esc(fmtTime(Date.parse(r.inicio)))} · ${fmtDur(durs[i])} · ${esc(r.estado)}"><i class="${cls(r.estado)}" style="height:${Math.max(4, (durs[i] / max) * 100)}%"></i></div>`).join("")}
-        ${keys.map((k) => `<div class="rc-label" title="${esc(k)}">${esc(k)}</div>${last.map((r) => { const t = (r.tareas || []).find((x) => x.key === k); return `<div class="rc-sq ${t ? cls(t.estado) : "none"}" title="${esc(k)}: ${esc(t ? t.estado : "not run")}"></div>`; }).join("")}`).join("")}
-        <div></div>${last.map((r, i) => `<div class="rc-days">${i % Math.ceil(last.length / 6) === 0 ? esc(new Date(r.inicio).toLocaleDateString("en-US", { month: "short", day: "numeric" })) : ""}</div>`).join("")}
-      </div></div>` : ""}
+      ${last.length ? `<div class="rc"><div class="rc-tip" id="rc-tip" aria-live="polite">${key0}</div><div class="rc-body">
+        <div class="rc-labels"><div class="rc-axis"><span class="num">${fmtDur(max)}</span><span class="num">${fmtDur(max / 2)}</span></div>${keys.map((k) => `<div class="rc-label" title="${esc(k)}">${esc(k)}</div>`).join("")}</div>
+        <div class="rc-cols">${last.map((r, i) => `<a class="rc-col" data-i="${i}" href="#/runs/${esc(key)}/${esc(r.id)}" aria-label="Run of ${esc(fmtTime(Date.parse(r.inicio)))}: ${esc(r.estado)}, ${fmtDur(durs[i])}">
+          <span class="rc-bar"><i class="${cls(r.estado)}" style="height:${Math.max(4, (durs[i] / max) * 100)}%"></i></span>${keys.map((k) => { const t = (r.tareas || []).find((x) => x.key === k); return `<span class="rc-sq ${t ? cls(t.estado) : "none"}"></span>`; }).join("")}
+          <span class="rc-day">${i % every === 0 ? esc(new Date(r.inicio).toLocaleDateString("en-US", { month: "short", day: "numeric" })) : ""}</span></a>`).join("")}</div></div>
+        <div class="rc-key">${[["ok", "Succeeded"], ["bad", "Failed"], ["run", "Running"], ["idle", "Skipped or canceled"]].map(([c, l]) => `<span><i class="rc-sq ${c}"></i>${l}</span>`).join("")}</div></div>` : ""}
       <div class="panel runs-table">${runs.length ? `<div class="table-wrap"><table><thead><tr><th>Start time</th><th>Run ID</th><th>Launched</th><th class="r">Duration</th><th>Status</th><th>Error code</th><th>Run parameters</th></tr></thead><tbody>${runs.map((r) =>
         `<tr class="click" data-href="#/runs/${esc(key)}/${esc(r.id)}"><td class="num"><a href="#/runs/${esc(key)}/${esc(r.id)}">${esc(fmtTime(Date.parse(r.inicio)))}</a></td><td class="mono">${esc(r.id)}</td><td>${esc(triggerLabel(r.disparador))}</td>
          <td class="r num">${fmtDur(runDuration(r))}</td><td>${runStatus(r.estado)}</td><td class="muted">${r.estado === "Failed" ? "FAILED" : ""}</td>
          <td>${Object.entries(r.parametros || {}).map(([k, v]) => `<span class="chip">${esc(k)}: ${esc(v)}</span>`).join("") || '<span class="muted">—</span>'}</td></tr>`).join("")}</tbody></table></div>`
         : empty("No runs yet", job.errors.length ? "Fix the job's errors, then run it." : w() ? "Choose <b>Run now</b> to start the first one." : "Runs appear here when the job starts.")}</div>`;
+    const tip = $("#rc-tip"), show = (ev) => { const c = ev.target.closest(".rc-col"); tip.innerHTML = c ? tell(last[c.dataset.i], c.dataset.i) : key0; };
+    if (tip) { const cols = $(".rc-cols", box); cols.onmouseover = show; cols.addEventListener("focusin", show); cols.onmouseleave = show; }
     box.onclick = (ev) => { const tr = ev.target.closest("tr[data-href]"); if (tr && !ev.target.closest("a")) location.hash = tr.dataset.href; };
   };
   const w = canWrite;
 
   /* ----- Tasks tab ----- */
-  let zoom = 1;
+  let zoom = 0, z = 1, fit = () => {};                    // zoom 0 = fit; `fit` paints the drawing again when the panel changes width
   const drawTasks = (box) => {
-    if (sel === null && job.tasks.length) sel = job.tasks[0].key;
-    box.innerHTML = `<div class="canvas-wrap"><div class="canvas" id="canvas">${job.tasks.length ? "" : '<div class="empty">This job has no tasks. Add the first one.</div>'}</div>
-        <div class="zoom"><button type="button" id="z-fit" aria-label="Fit to screen" title="Fit">${ICON.fit}</button><button type="button" id="z-in" aria-label="Zoom in">${ICON.zin}</button><button type="button" id="z-out" aria-label="Zoom out">${ICON.zout}</button></div>
-        ${w() ? `<button class="btn primary add-task" id="add-task" type="button">${ICON.plus} Add task</button>` : ""}</div>
-      <div class="task-form" id="tform"></div>`;
-    const canvas = $("#canvas");
-    if (job.tasks.length) { canvas.appendChild(buildGraph(job, st0(), sel, zoom, (k) => { sel = k; drawTasks($("#tab")); }, taskActions)); }
-    const apply = () => { const g = $(".graph", canvas); if (g) g.style.transform = `scale(${zoom})`; };
-    $("#z-in").onclick = () => { zoom = Math.min(1.6, zoom + 0.15); drawTasks($("#tab")); };
-    $("#z-out").onclick = () => { zoom = Math.max(0.5, zoom - 0.15); drawTasks($("#tab")); };
-    $("#z-fit").onclick = () => { zoom = 1; drawTasks($("#tab")); };
-    apply();
-    const add = $("#add-task");
+    const fresh = sel === "__new__", t = job.tasks.find((x) => x.key === sel);
+    box.innerHTML = `<div class="cv-panel"><div class="cv-top"><span class="muted">${job.tasks.length ? "Choose a task to see and change it." : ""}</span><span class="grow"></span>${w() ? `<button class="btn small" id="add-task" type="button">${ICON.plus} Add task</button>` : ""}</div>
+      ${job.tasks.length ? cvFrame("canvas") : empty("This job has no tasks", "Add the first one.")}</div>`;
+    const canvas = $("#canvas"), paint = () => { z = cvPaint(canvas, taskGraph(job.tasks, { sel, ran: byKey(st0()) }), zoom); };
+    fit = canvas ? paint : () => {};
+    if (canvas) { paint(); canvas.onclick = (ev) => {
+      const n = ev.target.closest("[data-task]"), zb = ev.target.closest("[data-z]");
+      if (zb) { zoom = cvStep(z, zb.dataset.z); paint(); } else if (n) { sel = n.dataset.task; drawTasks($("#tab")); }
+    }; }
+    const add = $("#add-task"), side = $("#side"), done = () => { sel = null; drawTasks($("#tab")); };
     if (add) add.onclick = () => { sel = "__new__"; drawTasks($("#tab")); };
-    renderTaskForm($("#tform"), job, sel === "__new__" ? null : sel, { reload, cancel: () => { sel = job.tasks[0]?.key ?? null; drawTasks($("#tab")); }, saved: (k) => { sel = k; } });
+    if (!t && !fresh) { drawSide(side, (state.jobs || {})[key] || {}); return; }
+    const [tone, icon] = TASK_LOOK[t ? t.kind : "agent"] || TASK_LOOK.unsupported;
+    side.innerHTML = `<div class="side-card task-panel"><div class="fl-head">${cvIcon(tone, t ? icon : ICON.plus)}<span><strong>${esc(t ? t.key : "New task")}</strong><small>${esc(t ? KIND_LABEL[t.kind] || t.type : "Choose its type below")}</small></span><button type="button" class="icon-btn" id="t-close" aria-label="Close">${ICON.cross}</button></div>
+      ${t && w() ? `<div class="task-acts"><button class="btn small" data-a="run">${ICON.play} Run</button><button class="btn small" data-a="clone">${ICON.copy} Clone</button><button class="btn small" data-a="toggle">${ICON.ban} ${t.disabled ? "Enable" : "Disable"}</button><button class="btn small danger" data-a="del">${ICON.trash} Delete</button></div>` : ""}
+      <div class="task-form" id="tform">${loading}</div></div>`;
+    $("#t-close").onclick = done;
+    const acts = $(".task-acts", side);
+    if (acts) acts.onclick = (ev) => { const b = ev.target.closest("[data-a]"); if (b) taskActions[b.dataset.a](sel); };
+    renderTaskForm($("#tform"), job, fresh ? null : sel, { reload, cancel: done, saved: (k) => { sel = k; } });
+    if (innerWidth < 1100) side.scrollIntoView({ block: "start" });
   };
   const st0 = () => (((state.jobs || {})[key] || {}).runs || [])[0];
   const taskActions = {
@@ -263,60 +272,46 @@ async function pageJob(key, tab, query) {
   };
 
   draw();
-  schedule(async () => { if (document.querySelector("dialog[open]")) return; try { await load(); if (tab === "runs") draw(); else { drawSide($("#side"), st0() || {}); } } catch { /* sigue con lo ultimo */ } });
+  schedule(async () => { if (document.querySelector("dialog[open]")) return; try { await load(); if (tab === "runs") draw(); else if (!sel) drawTasks($("#tab")); } catch { /* sigue con lo ultimo */ } });
 }
 
-/* ================= graph ================= */
-const NW = 230, NH = 72, NHC = 88, GX = 72, GY = 26, PAD = 28, TOP = 44;
+/* ================= graph: left to right, one column per level ================= */
+const TASK_LOOK = { agent: ["blue", ICON.agent], script: ["teal", ICON.script], run_job: ["indigo", ICON.jobs], condition: ["violet", ICON.cond], wheel: ["blue", ICON.agent], unsupported: ["slate", ICON.warn] };
+const TG = { W: 216, H: 56, GX: 64, GY: 44, PAD: 30 };
 function nodeSub(t) {
-  if (t.kind === "agent") return [ICON.volume, SUB(t.notebook_path) || "No file"];
-  if (t.kind === "script") return [ICON.script, SUB(t.python_file) || "No file"];
-  if (t.kind === "run_job") return [ICON.jobs, "Run job: " + (t.target_job || "?")];
-  if (t.kind === "wheel") return [ICON.bolt, "Google Tasks pipeline"];
-  if (t.kind === "condition") return [ICON.cond, ""];
-  return [ICON.warn, t.type + " (not supported)"];
+  if (t.kind === "agent") return SUB(t.notebook_path) || "No file";
+  if (t.kind === "script") return SUB(t.python_file) || "No file";
+  if (t.kind === "run_job") return "Run job: " + (t.target_job || "?");
+  if (t.kind === "condition" && t.condition) return `${t.condition.left} ${OPS[String(t.condition.op).toUpperCase()] || t.condition.op} ${t.condition.right}`;
+  return KIND_LABEL[t.kind] || t.type;
 }
-function buildGraph(job, lastRun, sel, zoom, onSelect, acts) {
-  const cols = {};
-  job.tasks.forEach((t) => (cols[t.level] = cols[t.level] || []).push(t));
-  const pos = {};
-  Object.entries(cols).forEach(([lv, ts]) => { let y = PAD + TOP; ts.forEach((t) => { const h = t.kind === "condition" ? NHC : NH; pos[t.key] = { x: PAD + lv * (NW + GX), y, h }; y += h + GY; }); });
-  const W = PAD * 2 + (Math.max(...Object.keys(cols).map(Number)) + 1) * (NW + GX) - GX;
-  const H = Math.max(...Object.values(pos).map((p) => p.y + p.h)) + PAD;
-  const last = Object.fromEntries(((lastRun && lastRun.tareas) || []).map((t) => [t.key, t.estado]));
-  let edges = "";
-  job.tasks.forEach((t) => t.depends_on.forEach((d) => {
+const stateBadge = (st, text) => cvBadge(STATUS_KIND[st] || "idle", text || st);
+const taskSecs = (t) => (t.inicio && t.fin ? (Date.parse(t.fin) - Date.parse(t.inicio)) / 1000 : null);
+/* `ran`: task key -> its result in a run; each card shows how long it took and how it ended. */
+function taskGraph(tasks, { sel = null, ran = {} } = {}) {
+  const cols = [], pos = {};
+  tasks.forEach((t) => (cols[t.level || 0] = cols[t.level || 0] || []).push(t));
+  const tall = Math.max(...cols.map((c) => c.length)), rows = TG.PAD * 2 + tall * TG.H + (tall - 1) * TG.GY, W = TG.PAD * 2 + cols.length * TG.W + (cols.length - 1) * TG.GX;
+  cols.forEach((c, i) => { let y = (rows - c.length * TG.H - (c.length - 1) * TG.GY) / 2; c.forEach((t) => { pos[t.key] = { x: TG.PAD + i * (TG.W + TG.GX), y }; y += TG.H + TG.GY; }); });
+  let svg = "", html = "", H = rows;
+  tasks.forEach((t) => (t.depends_on || []).forEach((d) => {
     const a = pos[d.task_key], b = pos[t.key];
     if (!a || !b) return;
-    const src = job.tasks.find((x) => x.key === d.task_key);
-    const y1 = a.y + (src && src.kind === "condition" ? (d.outcome === "false" ? a.h - 18 : a.h - 36) : a.h / 2), x1 = a.x + NW, x2 = b.x, y2 = b.y + b.h / 2, mx = (x1 + x2) / 2;
-    edges += `<path d="M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2 - 7} ${y2}" class="edge"/><path d="M${x2 - 8} ${y2 - 4}l7 4-7 4z" class="arrow"/>`;
+    const x1 = a.x + TG.W, y1 = a.y + TG.H / 2, y2 = b.y + TG.H / 2, far = b.x - x1 > TG.GX + 1, bus = b.x - TG.GX / 2;
+    let dip = 0;
+    if (far) { dip = H; H += 14; }                         // it skips a column: it goes under everything, in its own lane
+    svg += cvArrow(far ? [[x1, y1], [x1 + TG.GX / 2, y1], [x1 + TG.GX / 2, dip], [bus, dip], [bus, y2], [b.x, y2]] : y1 === y2 ? [[x1, y1], [b.x, y2]] : [[x1, y1], [bus, y1], [bus, y2], [b.x, y2]]);
+    if (d.outcome) html += cvLabel(b.x - TG.GX / 4 - 2, y2 - 15, d.outcome === "true" ? "True" : "False");
   }));
-  const g = document.createElement("div");
-  g.className = "graph";
-  g.style.cssText = `width:${W}px;height:${H}px;transform:scale(${zoom})`;
-  g.innerHTML = `<svg width="${W}" height="${H}" aria-hidden="true">${edges}</svg>` + job.tasks.map((t) => {
-    const p = pos[t.key], [ic, sub] = nodeSub(t), ls = last[t.key];
-    const cond = t.kind === "condition" && t.condition ? `<small class="mono" style="color:var(--text)">${esc(t.condition.left)} ${esc(OPS[String(t.condition.op).toUpperCase()] || t.condition.op)} ${esc(t.condition.right)}</small>` : `<small>${ic}<span>${esc(sub)}</span></small>`;
-    return `<button type="button" class="node-task ${t.key === sel ? "sel" : ""} ${t.disabled ? "off" : ""} ${t.kind === "unsupported" ? "unsupported" : ""}" data-task="${esc(t.key)}" style="left:${p.x}px;top:${p.y}px;width:${NW}px;height:${p.h}px">
-      ${t.run_if !== "ALL_SUCCESS" && RUN_IF_TEXT[t.run_if] ? `<span class="cap">${RUN_IF_TEXT[t.run_if]}</span>` : ""}
-      <b>${esc(t.key)}</b>${cond}${t.kind !== "condition" ? `<small>${ICON.bolt}<span>Local worker</span></small>` : ""}
-      ${t.kind === "condition" ? `<span class="port" style="top:${p.h - 41}px"></span><span class="port-l" style="top:${p.h - 44}px">True</span><span class="port" style="top:${p.h - 23}px"></span><span class="port-l" style="top:${p.h - 26}px">False</span>` : ""}
-      ${ls ? `<i class="dot ${STATUS_KIND[ls] || "idle"}" title="${esc(ls)} in the last run"></i>` : ""}</button>`;
-  }).join("");
-  const s = sel && pos[sel];
-  if (s) {
-    const t = job.tasks.find((x) => x.key === sel);
-    const bar = document.createElement("div");
-    bar.className = "node-bar";
-    bar.style.cssText = `left:${s.x + 6}px;top:${s.y - 44}px`;
-    bar.innerHTML = canWrite() ? `<button data-a="run" title="Run task" aria-label="Run task">${ICON.play}</button><button data-a="clone" title="Clone task" aria-label="Clone task">${ICON.copy}</button><button data-a="toggle" title="${t.disabled ? "Enable" : "Disable"} task" aria-label="Toggle task">${ICON.ban}</button><button data-a="del" title="Delete task" aria-label="Delete task">${ICON.trash}</button>` : "";
-    if (bar.innerHTML) g.appendChild(bar);
-    bar.addEventListener("click", (ev) => { const b = ev.target.closest("button"); if (b) acts[b.dataset.a](sel); });
-  }
-  g.addEventListener("click", (ev) => { const n = ev.target.closest("[data-task]"); if (n) onSelect(n.dataset.task); });
-  return g;
+  tasks.forEach((t) => {
+    const [tone, icon] = TASK_LOOK[t.kind] || TASK_LOOK.unsupported, p = pos[t.key], r = ran[t.key];
+    if ((t.depends_on || []).length && RUN_IF_TEXT[t.run_if]) html += `<span class="cv-cap" style="left:${p.x}px;top:${p.y + TG.H + 4}px;width:${TG.W}px">${RUN_IF_TEXT[t.run_if]}</span>`;
+    html += cvCard({ id: t.key, attr: "task", x: p.x, y: p.y, w: TG.W, h: TG.H, tone, icon, title: t.key, sub: nodeSub(t), sel: t.key === sel, cls: t.disabled ? "off" : r && STATUS_KIND[r.estado] === "bad" ? "failed" : "",
+      badge: t.disabled ? cvBadge("idle", "Disabled") : r ? stateBadge(r.estado, taskSecs(r) !== null ? fmtDur(taskSecs(r)) : r.estado) : "", hint: r ? `${t.key}: ${r.estado}` : `${t.key} · ${KIND_LABEL[t.kind] || t.type}` });
+  });
+  return { W, H, svg, html, middle: true };
 }
+const byKey = (run) => Object.fromEntries(((run && run.tareas) || []).map((t) => [t.key, t]));
 
 /* ================= task form ================= */
 function diffDict(oldD, newD) { const out = { ...newD }; Object.keys(oldD || {}).forEach((k) => { if (!(k in newD)) out[k] = null; }); return out; }

@@ -46,9 +46,10 @@ function flowDescribe(a, b, ops) {
 }
 
 /* ================= layout: top to bottom, one row per level; a broken-down step is a box sized by what it holds ================= */
-const FL = { W: 212, H: 56, GX: 36, GY: 46, PAD: 18, HEAD: 38, LANE: 20 };
-function flowLayout(g, m, open) {
-  const ids = g.steps.map((s) => s.id), out = Object.fromEntries(ids.map((i) => [i, []])), into = Object.fromEntries(ids.map((i) => [i, []]));
+const FLOW_LOOK = { start: ["blue", ICON.play], step: ["teal", ICON.step], decision: ["violet", ICON.cond], data: ["indigo", ICON.db], external: ["pink", ICON.cloud], end: ["slate", ICON.flag] };
+const FL = { W: 256, H: 56, GX: 32, GY: 58, PAD: 20, HEAD: 52, LANE: 20 };
+function flowLayout(g, m, open, editing) {
+  const gy = FL.GY + (editing ? 14 : 0), ids = g.steps.map((s) => s.id), out = Object.fromEntries(ids.map((i) => [i, []])), into = Object.fromEntries(ids.map((i) => [i, []]));
   g.edges.forEach((e) => { if (out[e.from] && into[e.to]) { out[e.from].push(e.to); into[e.to].push(e.from); } });
   const state = {}, back = new Set(), topo = [];
   const walk = (i) => { state[i] = 1; out[i].forEach((j) => { if (state[j] === 1) back.add(i + ">" + j); else if (!state[j]) walk(j); }); state[i] = 2; topo.unshift(i); };
@@ -61,62 +62,53 @@ function flowLayout(g, m, open) {
   const box = {};
   g.steps.forEach((s) => {
     const inner = open.has(s.id) && m.detail && m.detail[s.id];
-    if (inner) { const l = flowLayout(inner, { detail: {} }, new Set()); box[s.id] = { w: Math.max(FL.W, l.w + FL.PAD * 2), h: l.h + FL.HEAD + FL.PAD, inner: l }; } else box[s.id] = { w: FL.W, h: FL.H };
+    if (inner) { const l = flowLayout(inner, { detail: {} }, new Set(), editing); box[s.id] = { w: Math.max(FL.W, l.w + FL.PAD * 2), h: l.h + FL.HEAD + 14 + FL.PAD, inner: l }; } else box[s.id] = { w: FL.W, h: FL.H };
   });
   let y = 0, half = 0;
   rows.forEach((row) => {
     const w = row.reduce((t, i) => t + box[i].w, 0) + FL.GX * (row.length - 1), h = Math.max(...row.map((i) => box[i].h));
     let x = -w / 2;
-    row.forEach((i) => { Object.assign(box[i], { x, y: y + (h - box[i].h) / 2 }); x += box[i].w + FL.GX; });
-    y += h + FL.GY; half = Math.max(half, w / 2);
+    row.forEach((i) => { Object.assign(box[i], { x, y }); x += box[i].w + FL.GX; });
+    y += h + gy; half = Math.max(half, w / 2);
   });
   /* arrows that go back up or skip a level run along the side, each in its own lane */
-  const lanes = { l: 0, r: 0 }, off = { l: 14, r: 14 }, mid = (i) => box[i].x + box[i].w / 2;
-  const sideOf = (e) => (mid(e.from) < -1 && mid(e.to) < 1 ? -1 : 1), near = (e) => rank[e.to] === rank[e.from] + 1;
-  g.edges.forEach((e) => { if (e.label && box[e.from] && box[e.to] && !near(e)) { const s = sideOf(e), k = s < 0 ? "l" : "r", b = box[e.from]; off[k] = Math.max(off[k], e.label.length * 6.6 + 18 - (half - (s > 0 ? b.x + b.w : -b.x))); } });   // room for its label before the lane
+  const lanes = { l: 0, r: 0 }, off = { l: 16, r: 16 }, mid = (i) => box[i].x + box[i].w / 2, near = (e) => rank[e.to] === rank[e.from] + 1;
+  const sideOf = (e) => (mid(e.from) < -1 && mid(e.to) < 1 ? -1 : 1);
+  g.edges.forEach((e) => { if (e.label && box[e.from] && box[e.to] && !near(e)) { const s = sideOf(e), k = s < 0 ? "l" : "r", b = box[e.from]; off[k] = Math.max(off[k], e.label.length * 6.6 + 40 - (half - (s > 0 ? b.x + b.w : -b.x))); } });   // room for its label before the lane
   const edges = g.edges.filter((e) => box[e.from] && box[e.to]).map((e) => {
-    const a = box[e.from], b = box[e.to], ax = a.x + a.w / 2, bx = b.x + b.w / 2;
-    if (near(e)) { const y1 = a.y + a.h, y2 = b.y, my = (y1 + y2) / 2; return { e, d: `M${ax} ${y1} C${ax} ${my} ${bx} ${my} ${bx} ${y2 - 7}`, tip: `M${bx - 4} ${y2 - 8}h8l-4 7z`, lx: (ax + bx) / 2 + (Math.abs(ax - bx) < 4 ? 8 : 0), ly: my + 4, anchor: Math.abs(ax - bx) < 4 ? "start" : "middle" }; }
-    const s = sideOf(e), lane = s * (half + off[s < 0 ? "l" : "r"] + (s < 0 ? lanes.l++ : lanes.r++) * FL.LANE);
-    const x1 = s > 0 ? a.x + a.w : a.x, x2 = s > 0 ? b.x + b.w : b.x, y1 = a.y + a.h / 2, y2 = b.y + b.h / 2, v = y2 > y1 ? 1 : -1, r = 8;
-    return { e, d: `M${x1} ${y1} H${lane - s * r} Q${lane} ${y1} ${lane} ${y1 + v * r} V${y2 - v * r} Q${lane} ${y2} ${lane - s * r} ${y2} H${x2 + s * 7}`, tip: `M${x2 + s * 8} ${y2 - 4}v8l${-s * 7} -4z`, lx: x1 + s * 8, ly: y1 - 6, anchor: s > 0 ? "start" : "end" };
+    const a = box[e.from], b = box[e.to], ax = mid(e.from), bx = mid(e.to);
+    if (near(e)) {
+      const y1 = a.y + a.h, y2 = b.y, bus = y2 - gy + 14, bent = Math.abs(ax - bx) > 1;
+      return { e, pts: bent ? [[ax, y1], [ax, bus], [bx, bus], [bx, y2]] : [[ax, y1], [bx, y2]], lab: [bx, y2 - gy + (bent ? 30 : 24)], plus: [bx, y2 - (e.label ? 20 : gy / 2)] };
+    }
+    const s = sideOf(e), k = s < 0 ? "l" : "r", lane = s * (half + off[k] + lanes[k]++ * FL.LANE), x1 = s > 0 ? a.x + a.w : a.x, x2 = s > 0 ? b.x + b.w : b.x, y1 = a.y + FL.H / 2, y2 = b.y + FL.H / 2;
+    return { e, pts: [[x1, y1], [lane, y1], [lane, y2], [x2, y2]], lab: [(x1 + lane) / 2, y1], plus: [lane, (y1 + y2) / 2] };
   });
   const left = half + (lanes.l ? off.l + lanes.l * FL.LANE : 0), right = half + (lanes.r ? off.r + lanes.r * FL.LANE : 0);
-  return { box, edges, rows, w: left + right, h: Math.max(0, y - FL.GY), ox: left };
+  return { box, edges, rows, w: left + right, h: Math.max(0, y - gy), ox: left };
 }
 
-function flowShape(kind, w, h) {
-  if (kind === "start" || kind === "end") return `<rect width="${w}" height="${h}" rx="${h / 2}"/>`;
-  if (kind === "decision") return `<path d="M16 0H${w - 16}L${w} ${h / 2}L${w - 16} ${h}H16L0 ${h / 2}z"/>`;
-  if (kind === "data") return `<path d="M0 8C0 -2.6 ${w} -2.6 ${w} 8V${h - 8}C${w} ${h + 2.6} 0 ${h + 2.6} 0 ${h - 8}z"/><path class="in" d="M0 8C0 18.6 ${w} 18.6 ${w} 8"/>`;
-  if (kind === "external") return `<rect width="${w}" height="${h}" rx="4"/><path class="in" d="M8 0V${h}M${w - 8} 0V${h}"/>`;
-  return `<rect width="${w}" height="${h}" rx="6"/>`;
-}
-
-/* The drawing. `mark(id)` -> css classes, `tags(step)` -> small labels. Every step is a real button, so it works with the keyboard and a screen reader. */
-function flowDraw(m, { open, sel, mark = () => "", tags = () => "" }) {
-  const l = flowLayout(m, m, open), P = 26, W = l.w + P * 2, H = l.h + P * 2;
+/* The drawing. `mark(id)` -> css classes, `badge(step)` -> the state badge. In edit mode every arrow has a + to put a step there. */
+function flowDraw(m, { open, sel, mark = () => "", badge = () => "", editing = false }) {
+  const l = flowLayout(m, m, open, editing), P = 30, W = l.w + P * 2, H = l.h + P * 2 + 34;
   let svg = "", html = "";
   const paint = (g, lay, ox, oy) => {
-    lay.edges.forEach(({ e, d, tip, lx, ly, anchor }) => { svg += `<g class="fe ${esc(e.change || "")}" transform="translate(${ox} ${oy})"><path class="edge" d="${d}"/><path class="arrow" d="${tip}"/>${e.label ? `<text class="edge-label" x="${lx}" y="${ly}" text-anchor="${anchor}">${esc(e.label)}</text>` : ""}</g>`; });
+    lay.edges.forEach(({ e, pts, lab, plus }) => {
+      svg += cvArrow(pts.map(([x, y]) => [x + ox, y + oy]), e.change || "");
+      html += cvLabel(ox + lab[0], oy + lab[1], e.label, e.change || "") + (editing ? `<button type="button" class="cv-plus" data-insert="${esc(e.from)}|${esc(e.to)}" title="Add a step here" aria-label="Add a step between ${esc(flowName(m, e.from))} and ${esc(flowName(m, e.to))}" style="left:${ox + plus[0]}px;top:${oy + plus[1]}px">${ICON.plus}</button>` : "");
+    });
     lay.rows.flat().forEach((id) => {
-      const s = g.steps.find((x) => x.id === id), b = lay.box[id], x = ox + b.x, y = oy + b.y;
-      const cls = `${mark(id)} ${s.change || ""} ${id === sel ? "sel" : ""}`;
-      if (b.inner) {
-        svg += `<g class="fs box ${cls}" transform="translate(${x} ${y})"><rect width="${b.w}" height="${b.h}" rx="8"/></g>`;
-        html += `<button type="button" class="fn head" data-step="${esc(id)}" aria-pressed="${id === sel}" style="left:${x}px;top:${y}px;width:${b.w - 34}px;height:${FL.HEAD - 4}px"><b>${esc(s.name)}</b>${tags(s)}</button>
-          <button type="button" class="fn-fold" data-fold="${esc(id)}" title="Collapse" aria-label="Collapse ${esc(s.name)}" style="left:${x + b.w - 32}px;top:${y + 6}px">−</button>`;
-        paint(m.detail[id], b.inner, x + (b.w - b.inner.w) / 2 + b.inner.ox, y + FL.HEAD);
-        return;
-      }
-      const has = m.detail && m.detail[id];
-      svg += `<g class="fs ${esc(s.kind)} ${cls}" transform="translate(${x} ${y})">${flowShape(s.kind, b.w, b.h)}</g>`;
-      html += `<button type="button" class="fn" data-step="${esc(id)}" aria-pressed="${id === sel}" title="${esc(s.note || s.name)}" style="left:${x}px;top:${y}px;width:${b.w}px;height:${b.h}px"><b>${esc(s.name)}</b><span class="ft">${tags(s)}</span></button>
-        ${has ? `<button type="button" class="fn-fold" data-fold="${esc(id)}" title="Show the ${has.steps.length} steps inside" aria-label="Open ${esc(s.name)}" style="left:${x + b.w - 24}px;top:${y + b.h - 13}px">+</button>` : ""}`;
+      const s = g.steps.find((x) => x.id === id), b = lay.box[id], x = ox + b.x, y = oy + b.y, [tone, icon] = FLOW_LOOK[s.kind] || FLOW_LOOK.step;
+      const cls = `${mark(id)} ${s.change || ""}`, has = m.detail && m.detail[id];
+      const card = { id, x, y, w: b.w, h: b.inner ? FL.HEAD : b.h, tone, icon, title: s.name, sub: s.note || FLOW_KIND[s.kind], badge: badge(s), cls, sel: id === sel, hint: s.note || s.name };
+      if (b.inner) html += `<div class="cv-group ${cls} ${id === sel ? "sel" : ""}" style="--tone:var(--t-${tone});left:${x}px;top:${y}px;width:${b.w}px;height:${b.h}px"></div>` + cvCard({ ...card, cls: "head " + cls });
+      else html += cvCard(card);
+      if (has) html += `<button type="button" class="cv-fold" data-fold="${esc(id)}" aria-expanded="${!!b.inner}" title="${b.inner ? "Collapse" : `Show the ${has.steps.length} steps inside`}" aria-label="${b.inner ? "Collapse" : "Open"} ${esc(s.name)}" style="left:${x + b.w - 32}px;top:${y + (b.inner ? FL.HEAD : FL.H) / 2 - 12}px">${b.inner ? ICON.zout : ICON.caret}</button>`;
+      if (b.inner) paint(m.detail[id], b.inner, x + (b.w - b.inner.w) / 2 + b.inner.ox, y + FL.HEAD + 14);
     });
   };
   paint(m, l, P + l.ox, P);
-  return { W, H, html: `<svg width="${W}" height="${H}" aria-hidden="true">${svg}</svg>${html}` };
+  return { W, H, svg, html };
 }
 
 /* ================= the tab ================= */
@@ -166,7 +158,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
     const x = step();
     if (!x) return "";
     const s = x.s, has = F.data.detail[s.id], stale = F.data.stale.includes(s.id), touched = F.data.runs.filter((r) => r.touched.includes(s.id)).slice(0, 5);
-    return `<div class="side-card"><div class="pp-lh"><strong>${esc(s.name)}</strong><button type="button" class="btn icon small" data-unsel aria-label="Close">×</button></div><div class="fl-step">
+    return `<div class="side-card">${head(s)}<div class="fl-step">
       <p>${s.note ? esc(s.note) : '<span class="muted">No description.</span>'}</p>
       ${s.change ? `<p class="fl-warn">${{ new: "New in an open pull request: it is not in the program yet.", changed: `An open pull request changes this step${s.was ? ` (now “${esc(s.was)}”)` : ""}.`, removed: "An open pull request removes this step." }[s.change]}</p>` : ""}
       ${stale ? `<p class="fl-warn">${ICON.warn} May be outdated: this code changed outside the agent.</p>` : ""}
@@ -179,15 +171,17 @@ function flowsPanel(host, id, { gone, onTicket }) {
   /* ---- editing ---- */
   const ops = () => flowDiff(F.base, F.edit);
   const newId = (name, parent) => { const pre = parent ? parent + "." : "", root = slug(name).slice(0, 36) || "step"; let i = pre + root, n = 2; while (flowFind(F.edit, i) || flowFind(F.base, i)) i = `${pre}${root}-${n++}`; return i; };
+  const nameIt = (i) => { F.sel = i; draw(); const n = $('[data-ed="name"]', host); if (n) { n.focus(); n.select(); } };
+  const head = (s, label) => { const [tone, icon] = FLOW_LOOK[s.kind] || FLOW_LOOK.step; return `<div class="fl-head">${cvIcon(tone, icon)}<span><strong>${esc(s.name)}</strong><small>${esc(label || FLOW_KIND[s.kind])}</small></span><button type="button" class="icon-btn" data-unsel aria-label="Close">${ICON.cross}</button></div>`; };
   const editCard = () => {
     const x = step();
     if (!x) return `<div class="side-card"><div class="pp-lh"><strong>Edit the flow</strong></div><div class="muted small">Pick a step to rename it, connect it differently, add one after it or remove it.</div></div>`;
     const s = x.s, outs = x.g.edges.filter((e) => e.from === s.id), rest = x.g.steps.filter((q) => q.id !== s.id && !outs.some((e) => e.to === q.id));
-    return `<div class="side-card"><div class="pp-lh"><strong>Edit step</strong><button type="button" class="btn icon small" data-unsel aria-label="Close">×</button></div><div class="fl-step">
+    return `<div class="side-card">${head(s, "Edit step")}<div class="fl-step">
       <label class="field">Name<input data-ed="name" value="${esc(s.name)}" maxlength="48" autocomplete="off"></label>
       <label class="field">What it does<textarea data-ed="note" rows="2" maxlength="220">${esc(s.note || "")}</textarea></label>
       <label class="field">Type<select data-ed="kind">${Object.entries(FLOW_KIND).map(([k, v]) => `<option value="${k}" ${k === s.kind ? "selected" : ""}>${v}</option>`).join("")}</select></label>
-      <div class="field"><span>Goes to</span>${outs.map((e) => `<div class="fl-out"><span>${esc(flowName(F.edit, e.to))}</span><input data-label="${esc(e.to)}" value="${esc(e.label || "")}" maxlength="30" placeholder="when… (optional)" aria-label="Condition to go to ${esc(flowName(F.edit, e.to))}" autocomplete="off"><button type="button" class="btn icon small" data-cut="${esc(e.to)}" aria-label="Disconnect ${esc(flowName(F.edit, e.to))}">×</button></div>`).join("") || '<span class="hint">Nowhere: the chain ends here.</span>'}
+      <div class="field"><span>Goes to</span>${outs.map((e) => `<div class="fl-out"><span>${esc(flowName(F.edit, e.to))}</span><input data-label="${esc(e.to)}" value="${esc(e.label || "")}" maxlength="30" placeholder="when… (optional)" aria-label="Condition to go to ${esc(flowName(F.edit, e.to))}" autocomplete="off"><button type="button" class="icon-btn" data-cut="${esc(e.to)}" aria-label="Disconnect ${esc(flowName(F.edit, e.to))}">${ICON.cross}</button></div>`).join("") || '<span class="hint">Nowhere: the chain ends here.</span>'}
         ${rest.length ? `<select data-connect aria-label="Connect to another step"><option value="">Connect to…</option>${rest.map((q) => `<option value="${esc(q.id)}">${esc(q.name)}</option>`).join("")}</select>` : ""}</div>
       <div class="fl-acts"><button type="button" class="btn small" data-after>${ICON.plus} Add a step after</button><button type="button" class="btn small danger" data-rm>Remove step</button></div></div></div>`;
   };
@@ -208,18 +202,12 @@ function flowsPanel(host, id, { gone, onTicket }) {
 
   /* ---- drawing the tab ---- */
   const canvas = () => {
-    const r = F.edit ? null : run(), m = general();
-    const mark = (i) => [r && r.touched.includes(i) ? (r.state === "failed" ? "failed" : "touched") : "", r && r.next.includes(i) ? "next" : "", !F.edit && F.data.stale.includes(i) ? "stale" : ""].join(" ");
-    const tags = (s) => [s.change ? { new: "New", changed: "Changing", removed: "Going away" }[s.change] : "", r && r.state === "failed" && r.touched.includes(s.id) ? "!Failed" : "", !F.edit && F.data.stale.includes(s.id) ? "May be outdated" : "",
-      drawing() === "expand" && F.data.job && F.data.job.step === s.id ? '<span class="spin" aria-hidden="true"></span> Breaking down' : ""].filter(Boolean).map((t) => (t[0] === "!" ? `<i class="bad">${t.slice(1)}</i>` : `<i>${t}</i>`)).join("");
-    const d = flowDraw(m, { open: F.open, sel: F.sel, mark, tags });
-    const box = $("#fl-canvas", host), keep = [box.scrollLeft, box.scrollTop];
-    if (!F.zoom) F.zoom = Math.max(0.55, Math.min(1, (box.clientWidth - 8) / d.W || 1));
-    const g = $("#fl-graph", host);
-    g.style.cssText = `width:${d.W}px;height:${d.H}px;transform:scale(${F.zoom});margin-left:${Math.max(0, (box.clientWidth - d.W * F.zoom) / 2)}px`;
-    $("#fl-size", host).style.cssText = `width:${d.W * F.zoom}px;height:${d.H * F.zoom}px`;
-    g.innerHTML = d.html;
-    [box.scrollLeft, box.scrollTop] = keep;
+    const r = F.edit ? null : run(), m = general(), stale = (i) => !F.edit && F.data.stale.includes(i);
+    const mark = (i) => [r && r.touched.includes(i) ? (r.state === "failed" ? "failed" : "touched") : "", r && r.next.includes(i) ? "next" : "", stale(i) ? "stale" : ""].join(" ");
+    const badge = (s) => { const hit = r && r.touched.includes(s.id);
+      return drawing() === "expand" && F.data.job && F.data.job.step === s.id ? cvBadge("run", "Working") : hit && r.state === "failed" ? cvBadge("bad", "Failed") : s.change ? cvBadge(s.change === "removed" ? "idle" : "new", { new: "New", changed: "Changing", removed: "Going away" }[s.change])
+        : hit ? cvBadge("touch", "Touched") : stale(s.id) ? cvBadge("warn", "Outdated?") : ""; };
+    F.z = cvPaint($("#fl-canvas", host), flowDraw(m, { open: F.open, sel: F.sel, mark, badge, editing: !!F.edit }), F.zoom);
   };
   const side = () => { $("#fl-side", host).innerHTML = F.edit ? changesCard() + editCard() : (F.sel ? stepCard() + runCard() : runCard()) + infoCard(); };
   const draw = () => {
@@ -231,11 +219,11 @@ function flowsPanel(host, id, { gone, onTicket }) {
       return;
     }
     if (F.sel && !flowFind(general(), F.sel)) F.sel = null;
-    if (!$("#fl-canvas", host)) host.innerHTML = `<div class="fl-cols"><div class="canvas-wrap fl-wrap"><div class="fl-bar" id="fl-bar"></div><div class="canvas" id="fl-canvas"><div id="fl-size"><div class="graph fl-graph" id="fl-graph"></div></div></div></div><aside class="fl-side" id="fl-side"></aside></div>`;
+    if (!$("#fl-canvas", host)) host.innerHTML = `<div class="fl-cols"><div class="fl-main"><div class="fl-bar" id="fl-bar"></div>${cvFrame("fl-canvas")}</div>${cvSplitBar("fl-split")}<aside class="fl-side" id="fl-side"></aside></div>`;
+    if (!$("#fl-split", host).onpointerdown) cvSplit($("#fl-split", host), { key: "memo.flow.side", start: 340 }, canvas);
     const pend = F.data.runs.filter((r) => r.state === "open" && r.changes.length).length;
-    const zoom = `<span class="fl-zoom"><button type="button" class="btn icon small" data-z="0.83" title="Zoom out" aria-label="Zoom out">${ICON.zout}</button><button type="button" class="btn icon small" data-z="0" title="Fit" aria-label="Fit">${ICON.fit}</button><button type="button" class="btn icon small" data-z="1.2" title="Zoom in" aria-label="Zoom in">${ICON.zin}</button></span>`;
-    $("#fl-bar", host).innerHTML = F.edit ? `<strong>Editing</strong><span class="muted small">Nothing changes until you choose what to do with it.</span><span class="grow"></span>${zoom}`
-      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${zoom}${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
+    $("#fl-bar", host).innerHTML = F.edit ? `<strong>Editing</strong><span class="muted small">Nothing changes until you choose what to do with it.</span><span class="grow"></span>`
+      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
     canvas(); side();
   };
 
@@ -250,7 +238,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
       if (gone()) return;
       const was = F.data && F.data.job, first = !F.data, seen = F.data && F.data.runs[0] && F.data.runs[0].id;
       F.data = d; F.sent = "";
-      if (d.runs[0] && (first || d.runs[0].id !== seen) && !F.want) F.run = d.runs[0].id;                      // a new iteration is highlighted when it arrives
+      if (d.runs[0] && (first || d.runs[0].id !== seen) && !F.want) F.run = (d.runs[0].task ? d.runs[0] : d.runs.find((x) => x.touched.length) || d.runs[0]).id;      // a new iteration is highlighted when it arrives; from the history, the last one that touched the program
       if (F.want) { const r = d.runs.find((x) => x.task === F.want || x.id === F.want); F.want = ""; if (r) F.run = r.id; }
       if (was && ["queued", "running"].includes(was.state) && d.job && d.job.state === "done") { if (d.job.kind === "expand") F.open.add(d.job.step); toast(d.job.kind === "expand" ? "Step broken down" : "Map ready"); }
       const open = document.activeElement && host.contains(document.activeElement) && document.activeElement.id === "fl-run";
@@ -298,7 +286,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
     else if ("go" in D) { F.sel = D.go; const p = flowFind(F.data, D.go); if (p && p.parent) F.open.add(p.parent); draw(); }
     else if ("ticket" in D) onTicket(D.ticket);
     else if ("run" in D) { F.run = D.run; F.sel = null; draw(); }
-    else if ("z" in D) { F.zoom = D.z === "0" ? 0 : Math.max(0.4, Math.min(1.6, F.zoom * Number(D.z))); canvas(); }
+    else if ("z" in D) { F.zoom = cvStep(F.z, D.z); canvas(); }
     else if ("unsel" in D) { F.sel = null; draw(); }
     else if ("build" in D) { if (F.data.exists) confirmBox("Redraw the map", "The agent reads the code again and redraws the map. Your corrections and the names that are still true are kept. It costs up to $0.60 of your plan.", "Redraw", () => { ask("build"); }); else ask("build"); }
     else if ("expand" in D) ask("expand", F.sel);
@@ -307,7 +295,11 @@ function flowsPanel(host, id, { gone, onTicket }) {
     else if ("discard" in D) stopEdit();
     else if ("continue" in D) finish();
     else if ("undoCor" in D) S.post(`${base}/correct`, { undo: true }).then(() => { toast("Correction undone"); return load(); }).catch((e) => toast(e.message, "bad"));
-    else if ("cut" in D) { x.g.edges = x.g.edges.filter((e) => !(e.from === x.s.id && e.to === D.cut)); draw(); }
+    else if ("insert" in D) {
+      const [from, to] = D.insert.split("|"), p = flowFind(F.edit, from), e = p.g.edges.find((q) => q.from === from && q.to === to), nid = newId("New step", p.parent);
+      p.g.steps.splice(p.g.steps.indexOf(p.s) + 1, 0, { id: nid, name: "New step", kind: "step", note: "", anchors: [] });
+      p.g.edges.push({ from: nid, to, label: "" }); e.to = nid; nameIt(nid);
+    } else if ("cut" in D) { x.g.edges = x.g.edges.filter((e) => !(e.from === x.s.id && e.to === D.cut)); draw(); }
     else if ("rm" in D) {
       const ins = x.g.edges.filter((e) => e.to === x.s.id), outs = x.g.edges.filter((e) => e.from === x.s.id);
       x.g.edges = x.g.edges.filter((e) => e.from !== x.s.id && e.to !== x.s.id);
@@ -318,7 +310,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
       const nid = newId("New step", x.parent), outs = x.g.edges.filter((e) => e.from === x.s.id);
       x.g.steps.splice(x.g.steps.indexOf(x.s) + 1, 0, { id: nid, name: "New step", kind: "step", note: "", anchors: [] });
       if (outs.length === 1) { outs[0].from = nid; const lb = outs[0].label; outs[0].label = ""; x.g.edges.push({ from: x.s.id, to: nid, label: lb || "" }); } else x.g.edges.push({ from: x.s.id, to: nid, label: "" });   // on a straight chain it goes in between
-      F.sel = nid; draw(); const n = $('[data-ed="name"]', host); if (n) { n.focus(); n.select(); }
+      nameIt(nid);
     }
   });
   host.addEventListener("change", (ev) => {
