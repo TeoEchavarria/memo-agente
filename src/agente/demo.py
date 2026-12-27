@@ -161,6 +161,33 @@ def historial(rnd: random.Random, ahora: datetime) -> dict:
     return jobs
 
 
+def mapa_demo(ahora: datetime) -> dict:
+    """Un programa de ejemplo para la pestaña Flows: leer una pagina, limpiar, guardar y avisar por correo, con un ticket en un PR abierto y otro que fallo."""
+    paso = lambda i, n, k, nota, *an: {"id": i, "name": n, "kind": k, "note": nota, "anchors": [{"repo": "price-watch", "file": f, "symbol": s, "line": l} for f, s, l in an]}  # noqa: E731
+    flecha = lambda a, b, l="": {"from": a, "to": b, "label": l}  # noqa: E731
+    hace = lambda h: (ahora - timedelta(hours=h)).replace(tzinfo=None).isoformat(timespec="seconds")  # noqa: E731
+    it = lambda t, titulo, estado, h, tocados, **k: {"id": f"{t}-demo", "task": t, "title": titulo, "date": hace(h), "state": estado, "touched": tocados, "outside": [], "prs": [], "ops": [],  # noqa: E731
+                                                     "summary": "", "updated": True, "reason": "", **k}
+    pr = lambda n, e: [{"url": f"https://github.com/example/price-watch/pull/{n}", "repo": "price-watch", "state": e}]  # noqa: E731
+    return {"v": 1, "updated": hace(3), "commits": {}, "stale": ["report"],
+            "steps": [paso("start", "Every morning", "start", "A schedule starts the program at 7:00.", ("schedule.yml", "", 0)),
+                      paso("scraping", "Read the pages", "step", "Downloads each product page and keeps the raw text.", ("src/scraper.py", "fetch_pages", 18)),
+                      paso("cleaning", "Clean the data", "step", "Turns the raw text into tidy rows.", ("src/clean.py", "clean_rows", 9)),
+                      paso("valid", "Is it valid?", "decision", "Checks that every row has a name and a price.", ("src/clean.py", "is_valid", 61)),
+                      paso("db", "Save prices", "data", "Stores the rows in the prices table.", ("src/store.py", "save", 12)),
+                      paso("retry", "Set aside", "step", "Keeps the bad rows to look at later.", ("src/store.py", "quarantine", 40)),
+                      paso("report", "Email the changes", "external", "Sends one email with the prices that changed.", ("src/mail.py", "send_report", 22))],
+            "edges": [flecha("start", "scraping"), flecha("scraping", "cleaning"), flecha("cleaning", "valid"), flecha("valid", "db", "Yes"), flecha("valid", "retry", "No"), flecha("db", "report")],
+            "detail": {"cleaning": {"steps": [paso("cleaning.trim", "Trim the text", "step", "Removes spaces and HTML leftovers.", ("src/clean.py", "trim", 15)),
+                                              paso("cleaning.price", "Read the price", "step", "Turns “$1.200” into a number.", ("src/clean.py", "parse_price", 27)),
+                                              paso("cleaning.dedupe", "Drop repeats", "step", "Keeps one row per product.", ("src/clean.py", "dedupe", 48))],
+                                    "edges": [flecha("cleaning.trim", "cleaning.price"), flecha("cleaning.price", "cleaning.dedupe")]}},
+            "runs": [it("demo-1", "Warn when a price drops more than 20%", "open", 3, ["db"], prs=pr(12, "open"), outside=["src/rules.py"], summary="After saving, it now checks for big drops and sends an alert.",
+                        ops=[{"op": "step", "id": "alert", "name": "Big drop alert", "kind": "external", "note": "Sends a message when a price falls more than 20%."}, {"op": "edge", "from": "db", "to": "alert"}]),
+                     it("demo-2", "Prices with commas are read wrong", "failed", 8, ["cleaning", "cleaning.price"], summary="tests: 2 failed (test_price_with_comma)"),
+                     it("demo-3", "Skip repeated products", "merged", 30, ["cleaning", "cleaning.dedupe"], prs=pr(9, "merged"), summary="It keeps only one row per product.")]}
+
+
 def main() -> None:
     rnd, ahora = random.Random(11), datetime.now(timezone.utc)
     # 1. catalogo, volumenes, archivos y tablas
@@ -197,7 +224,11 @@ def main() -> None:
     estado.setdefault("atendidos", [])
     estado["actualizado"] = ahora.isoformat(timespec="seconds")
     ruta.write_text(json.dumps(estado), encoding="utf-8")
-    print("demo cargada: catalogo `demo`, 2 volumenes, 2 tablas, job `daily-report` y runs de ejemplo")
+    # 5. un proyecto de ejemplo con su mapa (pestaña Flows)
+    from .fuentes.local import escribir_json
+    llamar("PUT", "/projects/price-watch", {"repos": [{"repo": "example/price-watch", "alias": "price-watch"}], "talla": "s"}, tolerar=(400,))
+    escribir_json(work / "mapas" / "price-watch.json", mapa_demo(ahora))
+    print("demo cargada: catalogo `demo`, 2 volumenes, 2 tablas, job `daily-report`, runs de ejemplo y el proyecto `price-watch` con su mapa (Flows)")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ Además, un `dev` solo valida tickets de los que es **dueño** (C2); un `lead` v
 | `/projects/{id}/requests/{t}/delete` | POST | borrar el issue para siempre | P | `lead` |
 | `/projects/{id}/epics/{e}/autopilot` | PUT | modo autónomo | P | `lead` |
 | `/projects/{id}/pipelines/run` | POST | lanzar un workflow (sobre producción: `lead`) | P | `dev` |
+| `/projects/{id}/flow/{build,expand,correct,request}` | POST | dibujar, desmenuzar, corregir el mapa del programa o pedir un cambio desde él | P | `dev` |
 | `/projects/{id}/config/validate` | POST | comprobar el YAML (no escribe) | P | `dev` |
 | `/projects/{id}/config/propose`, `/config-source` | POST, PUT | cambiar la configuración del proyecto | P | `lead` |
 | `/agent/limits`, `/teams/{id}/budget` | PUT | topes de gasto | G | `lead` |

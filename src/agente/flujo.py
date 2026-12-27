@@ -13,7 +13,7 @@ import logging
 import re
 from pathlib import Path
 
-from . import conflictos, declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
+from . import cartografo, conflictos, declaracion, engram, entrega, eventos, paralelo, proyectos, recon, repos, secretos, validacion
 from .ejecutor import Salida, ejecutar
 from .esquemas import ESQUEMA_PLAN, ESQUEMA_RESULTADO
 from .hilos import Hilos, frase, limpiar_titulo
@@ -606,8 +606,11 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
     eventos.emitir("resultado", f"hecha: {mensaje_agente[:200]}", **ev)
     for m in (cfg.espacio_dir / tid).glob("entregado-*.json"):
         m.unlink(missing_ok=True)
-    return responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"], auto_validar=auto,
-                     pr=prs[0]["pr"] if prs else None)
+    responder("hecha", final, True, prs=prs_urls, hilo_resumen=interno, hilo_titular=ficha["resumen"] or ficha["tema"], auto_validar=auto,
+              pr=prs[0]["pr"] if prs else None)
+    # 6. con la entrega ya publicada, el mapa del programa (Flows): que pasos toco y como cambia. Suma a `out`, nunca lanza
+    cartografo.tras_entrega(cfg, pol, p, t, entregados, agente, gasto, max(0.0, usd_max - out["usd"]), lambda x: _token(cfg, x))
+    return out
 
 
 def _fusionar_base(cfg, pol, sistema, t, sol, v, wt, rama, conf, tk, env, hilos, tid, talla, restante, responder, fallo, con_hilo, out, ev) -> str:
@@ -719,6 +722,7 @@ def _trabajar_repo(cfg, pol, sistema, t, sol, v, plan, vistas, hilos, tid, talla
         if con_hilo():
             hilos.anadir(p.id, tid, "validador", res.resumen(), "aviso")
         if intento == 1 or restante() <= 0.1:
+            cartografo.marcar_fallo(cfg, p, v, t, rama, res.resumen())
             raise _Fin(responder("espera_usuario", f"The automatic checks failed, so I did not open a pull request: {res.resumen()}\nThe work is on branch {rama} in the worktree.", False))
         talla_k = proyectos.subir_talla(talla_k)
         talla = tallas[talla_k]

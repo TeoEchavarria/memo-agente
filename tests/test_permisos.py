@@ -50,6 +50,8 @@ FILAS = [
     ("POST", "/projects/fime/requests/t1/reply", "dev"), ("POST", "/projects/fime/requests/t1/feedback", "dev"),
     ("POST", "/projects/fime/requests/t1/merge", "dev"), ("POST", "/projects/fime/requests/t1/delete", "lead"),
     ("PUT", "/projects/fime/epics/e1/autopilot", "lead"), ("POST", "/projects/fime/pipelines/run", "dev"),
+    ("GET", "/projects/fime/flow", "viewer"), ("POST", "/projects/fime/flow/build", "dev"), ("POST", "/projects/fime/flow/expand", "dev"),
+    ("POST", "/projects/fime/flow/correct", "dev"), ("POST", "/projects/fime/flow/request", "dev"),
     ("POST", "/projects/fime/config/validate", "dev"), ("POST", "/projects/fime/config/propose", "lead"),
     ("PUT", "/projects/fime/config-source", "lead"),
     ("POST", "/bugs/similar", "viewer"), ("POST", "/bugs/report", "viewer"),
@@ -110,7 +112,7 @@ def test_toda_ruta_que_escribe_tiene_regla():
     casos = _rutas_que_escriben()
     assert len({r for _, r, _ in casos}) > 30                                          # el lector de rutas sigue entendiendo el codigo
     exentas = {"/auth/logout",                                                      # sin sesion tambien se puede salir
-               "/connections", "/projects/fime/config", "/projects/fime/config/template", "/projects/fime/environments"}      # comparten regex con una que escribe, pero solo se leen
+               "/connections", "/projects/fime/config", "/projects/fime/config/template", "/projects/fime/environments", "/projects/fime/flow"}      # comparten regex con una que escribe, pero solo se leen
     for ruta in sorted({r for _, r, _ in casos} - exentas):
         assert any(PM.regla(m, ruta) for _, r, m in casos if r == ruta), ruta
 

@@ -28,6 +28,7 @@ PERMISOS: list[tuple[frozenset, re.Pattern, str, str]] = [(frozenset(m.split()),
     ("POST", rf"/projects/{_P}/requests/{_R}/merge", "P", "mergear"),
     ("POST", rf"/projects/{_P}/requests/{_R}/delete", "P", "ticket_borrar"),      # borra el issue para siempre
     ("PUT", rf"/projects/{_P}/epics/{_R}/autopilot", "P", "autopilot"),    # gasta y fusiona sin preguntar
+    ("POST", rf"/projects/{_P}/flow/(build|expand|correct|request)", "P", "mapa"),      # Flows: dibujar, desmenuzar, corregir o pedir el cambio
     ("POST", rf"/projects/{_P}/pipelines/run", "P", "pipeline"),           # uno que toca produccion pide ademas `promover` (ajustes.correr_pipeline)
     ("POST", rf"/projects/{_P}/config/validate", "P", "config_validar"),   # solo comprueba el texto, no escribe
     ("POST", rf"/projects/{_P}/config/propose", "P", "proyecto_editar"),

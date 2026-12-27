@@ -39,6 +39,11 @@ espera POST /api/settings/projects/web/config/validate 403
 espera POST /api/settings/projects/web/pipelines/run 403   # lanzar un workflow de CI sin la cabecera
 espera PUT  /api/settings/agent/limits          403   # cambiar los topes de gasto del agente sin la cabecera X-Requested-With
 espera GET  /api/settings/projects/web/requests 200
+espera GET  /api/settings/projects/web/flow     200   # el mapa del programa (pestaña Flows)
+espera POST /api/settings/projects/web/flow/build   403   # sin la cabecera X-Requested-With
+espera POST /api/settings/projects/web/flow/expand  403
+espera POST /api/settings/projects/web/flow/correct 403
+espera POST /api/settings/projects/web/flow/request 403
 espera GET  /api/settings/projects/web/events   200
 espera GET  /api/settings/projects/web/environments 200
 espera POST /api/settings/projects/web/promote  403   # promover a produccion sin la cabecera X-Requested-With

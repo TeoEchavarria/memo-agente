@@ -21,6 +21,9 @@ class ErrorGit(Exception):
     pass
 
 
+_TROZO = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
 def _entorno(token: str = "") -> dict:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"}
     if token:
@@ -156,11 +159,35 @@ def abortar_fusion(worktree: Path) -> None:
         pass
 
 
-def worktree_lectura(repos_dir: Path, p: Proyecto, destino: Path) -> Path:
-    """Worktree desprendido (sin rama) en `origin/<rama_base>`, para explorar sin riesgo de escribir en el clon."""
+def worktree_lectura(repos_dir: Path, p: Proyecto, destino: Path, ref: str = "") -> Path:
+    """Worktree desprendido (sin rama) en `origin/<rama_base>` (o en `ref`), para explorar sin riesgo de escribir en el clon."""
     clon = dir_proyecto(repos_dir, p)
     destino.parent.mkdir(parents=True, exist_ok=True)
     if destino.exists():
         quitar_worktree(repos_dir, p, destino)
-    git(["worktree", "add", "--detach", str(destino), f"origin/{p.rama_base}"], clon)
+    git(["worktree", "add", "--detach", str(destino), ref or f"origin/{p.rama_base}"], clon)
     return destino
+
+
+def texto_en(clon: Path, ref: str, archivo: str) -> str:
+    """El contenido de un archivo en un commit, tal cual (sin recortar lineas). Vacio si no existe."""
+    try:
+        r = subprocess.run(["git", "show", f"{ref}:{archivo}"], cwd=clon, env=_entorno(), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+
+
+def cambios_entre(clon: Path, desde: str, hasta: str) -> dict[str, list[tuple[int, int]]]:
+    """{archivo: [(primera, ultima) linea nueva de cada trozo]} entre dos commits. Un archivo borrado (o binario) sale con la lista vacia."""
+    out: dict[str, list[tuple[int, int]]] = {}
+    for l in git(["-c", "core.quotepath=off", "diff", "--no-renames", "--name-only", desde, hasta], clon).splitlines():
+        out[l] = []
+    actual = None
+    for l in git(["-c", "core.quotepath=off", "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", desde, hasta], clon).splitlines():
+        if l.startswith("+++ "):
+            actual = l[6:].rstrip("\t") if l.startswith("+++ b/") else None          # `+++ /dev/null`: borrado
+        elif actual in out and (m := _TROZO.match(l)):
+            ini, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            out[actual].append((ini, ini + max(n, 1) - 1 + (n == 0)))         # solo se quitaron lineas: vale el hueco
+    return out

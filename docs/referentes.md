@@ -15,6 +15,12 @@ La interfaz (`ui/`) es una página propia con la estructura del workspace de Azu
 código, logo ni recursos. MLflow se usó en una etapa anterior (como almacén de corridas) y **se eliminó**: los runs y el costo salen del
 estado interno del worker (`/work/jobs-estado.json`). Queda en el historial de git.
 
+### Flows (el mapa del programa)
+Ideas, sin copiar código ni recursos; el lienzo y el trazado (`ui/flows.js`) son propios y sin librerías.
+- **Modelo C4** (https://c4model.com): niveles de zoom. El mapa general se queda simple y solo se amplía el elemento que se pide.
+- **ELK / grafos compuestos** (https://reactflow.dev/examples/layout/elkjs): un paso abierto es un contenedor que toma el tamaño de lo que tiene dentro, en su sitio.
+- **Mermaid** (sintaxis `flowchart`): se escribe como texto en los tickets, porque GitHub lo dibuja solo. No se incluye la librería.
+
 ## Formatos que se implementan (sin copiar código)
 - **Databricks Asset Bundles** (jobs): esquema público de `resources.jobs` (`tasks`, `task_key`, `depends_on`, `run_if`, `schedule`,
   `run_job_task`, `condition_task`…), documentado en https://learn.microsoft.com/azure/databricks/dev-tools/bundles/resources y
