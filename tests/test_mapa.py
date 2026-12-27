@@ -401,3 +401,16 @@ def test_cada_paso_tiene_encargado_del_equipo_y_sobrevive_a_corregir(srv):
     por = {x["login"]: [s["step"] for s in x["steps"]] for x in c.get("/team?scope=datos").json()["people"]}
     assert por["ana"] == ["db"] and por["bruno"] == ["cleaning"]
     assert poner("db", "").status_code == 200 and "db" not in c.get("/projects/web/flow").json()["owners"]
+
+
+def test_los_hilos_dicen_de_quien_son(srv):
+    """Sin `owner`, «Only my threads» escondia todos los tickets cuando hay equipos."""
+    c, aj, work = srv
+    (aj / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "web", "repo": "u/web", "equipos": ["datos"]}]}))
+    (aj / "equipos.json").write_text(json.dumps({"yo": "ana", "personas": [{"login": "ana", "nombre": "Ana"}], "equipos": [{"id": "datos", "nombre": "Datos", "miembros": [{"login": "ana", "rol": "lead"}]}]}))
+    (aj / "fuentes.json").write_text(json.dumps({"fuentes": [{"id": "gh", "tipo": "github_projects", "owner": "u", "numero": 1}]}))
+    (work / "fuentes").mkdir()
+    (work / "fuentes" / "gh.json").write_text(json.dumps({"tareas": {"gh-1": {"id": "gh-1", "titulo": "[web] Trim", "estado": "nueva", "estado_nombre": "Ready", "estado_tablero": "ready", "creado": "2026-01-01T00:00:00",
+        "actualizado": "2026-01-01T00:00:00", "url": "https://github.com/u/web/issues/1", "owner": "ana", "asignados": ["ana"]}}, "mensajes": {}}))
+    r = c.get("/projects/web/requests").json()["requests"]
+    assert [(x["owner"], x["owner_name"]) for x in r] == [("ana", "Ana")]

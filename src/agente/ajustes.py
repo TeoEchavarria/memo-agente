@@ -752,7 +752,7 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
             _estado_prs(d, env, proyecto, prs)
             if estado == "done" and any(p["state"] in ("open", "draft") for p in prs):
                 estado = "merge"                                  # validado, pero el PR sigue abierto: falta aceptarlo
-        out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
+        out.append({"id": t["id"], "source": t["source"], "owner": t.get("owner"), "owner_name": t.get("owner_name"), "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
