@@ -22,13 +22,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import autopilot, catalogo as CT, consulta, declaracion, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
+from . import autopilot, bugs, catalogo as CT, consulta, declaracion, dependencias, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
 from . import jobs as J
 from . import github
 from .hilos import Hilos
 
 log = logging.getLogger("ajustes")
 MAX_CUERPO = 96 * 1024
+MAX_CUERPO_BUGS = 6 * 1024 * 1024          # un reporte de bug lleva hasta dos capturas en base64
 RUTA_MEMO = re.compile(r"[A-Za-z0-9_\-./]*")
 CABECERA = ("X-Requested-With", "memo-agente")
 RAIZ = Path(__file__).resolve().parents[2]
@@ -397,7 +398,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
                                  "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
-                                 "closed": bool(t.get("cerrado")), "resolving_conflict": bool(t.get("conflicto")), "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
+                                 "closed": bool(t.get("cerrado")), "resolving_conflict": bool(t.get("conflicto")), "after": [str(x) for x in t.get("depende") or []], "waiting": t.get("espera") or None, "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
                                  # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
@@ -512,6 +513,11 @@ def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, d
     mios = [e for e in eqm.equipos if yo_login in equipos.leads(eqm, e)]
     ids = [sc] if sc in eqm.equipos else (mios or list(eqm.equipos))
     out["by_team"] = equipos.totales_por_equipo(costes, ids, desde)
+    from . import mapa_api
+    visibles = [p for p in proyectos.cargar_proyectos(semillas, d).values() if equipos.en_ambito(sc, yo_login, p, None, eqm)]
+    pasos = mapa_api.pasos_por_persona(d, Path(env.get("WORKDIR", "/work")), visibles)
+    for x in out["people"]:
+        x["steps"] = pasos.get(x["login"], [])
     out["errors"] = [s["error"] for s in act["sources"] if s.get("error")]
     out["read_at"] = act["read_at"]
     return out
@@ -541,6 +547,80 @@ def _prs(urls: list, ficha: dict) -> list[dict]:
             n = u.rstrip("/").rsplit("/", 1)[-1]
             out.append({"url": u, "number": int(n) if n.isdigit() else None, "alias": p.get("alias") or ""})
     return out
+
+
+_CACHE_BUGS: dict = {}        # repo -> (cuando, issues abiertos): el parecido no pide a GitHub mas de una vez por minuto
+
+
+def config_bugs(d: Path, env: dict) -> dict:
+    """Donde caen los reportes: repo (`BUGS_REPO`) y token (el de GitHub guardado o de .env). Solo booleanos hacia la interfaz."""
+    repo = (env.get("BUGS_REPO", "") or bugs.REPO_POR_DEFECTO).strip()
+    tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
+    return {"repo": repo if bugs.repo_valido(repo) else "", "token": "" if secretos.es_ejemplo(tk) else tk}
+
+
+def _destino_bugs(d: Path, env: dict) -> tuple[str, str]:
+    c = config_bugs(d, env)
+    if not c["repo"]:
+        raise ValueError("BUGS_REPO must look like owner/name.")
+    if not c["token"]:
+        raise ValueError("Connect GitHub first (Connections) so bug reports can be filed.")
+    return c["repo"], c["token"]
+
+
+def _manejar_bugs(fn):
+    try:
+        return fn()
+    except bugs.ErrorBugs as e:
+        raise ValueError(str(e)) from None
+    except httpx.HTTPError:
+        log.exception("GitHub no respondio al reporte de bug")
+        raise ValueError("GitHub did not answer. Try again in a moment.") from None
+
+
+def bugs_parecidos(d: Path, env: dict, cuerpo: dict) -> dict:
+    repo, tk = _destino_bugs(d, env)
+    reporte = _reporte_bugs(cuerpo)
+    c = _CACHE_BUGS.get(repo)
+    if not c or time.time() - c[0] > 60:
+        c = (time.time(), _manejar_bugs(lambda: bugs.abiertos(repo, tk)))
+        _CACHE_BUGS[repo] = c
+    return {"repo": repo, "matches": bugs.parecidos(reporte, c[1])}
+
+
+def _proyecto_de_repo(d: Path, semillas: Path, repo: str) -> str:
+    return next((pid for pid, p in proyectos.cargar_proyectos(semillas, d).items() if p.repo.lower() == repo.lower()), "")
+
+
+def version(env: dict) -> str:
+    """Commit con el que se construyo la imagen (`make ui`), o vacio."""
+    v = (env.get("MEMO_VERSION") or "").strip()
+    return v if re.fullmatch(r"[0-9A-Za-z._-]{1,40}", v) else ""
+
+
+def bugs_enviar(d: Path, env: dict, cuerpo: dict, semillas: Path = RAIZ / "config") -> dict:
+    repo, tk = _destino_bugs(d, env)
+    reporte = _reporte_bugs(cuerpo)
+    entorno = {**{k: cuerpo.get(k) for k in ("browser", "viewport")}, "version": version(env)}
+    modo = cuerpo.get("mode")
+    if modo == "join":
+        n = cuerpo.get("issue")
+        if not isinstance(n, int) or n < 1:
+            raise ValueError("Pick the issue to join.")
+        r = _manejar_bugs(lambda: bugs.sumarse(repo, tk, n, reporte))
+    elif modo == "new":
+        r = _manejar_bugs(lambda: bugs.crear(repo, tk, reporte, entorno, proyecto=_proyecto_de_repo(d, semillas, repo)))
+    else:
+        raise ValueError("mode must be new or join.")
+    _CACHE_BUGS.pop(repo, None)
+    return r
+
+
+def _reporte_bugs(cuerpo: dict) -> dict:
+    return {"title": str(cuerpo.get("title") or "")[:200], "found": str(cuerpo.get("found") or ""), "expected": str(cuerpo.get("expected") or ""),
+            "page": str(cuerpo.get("page") or "")[:200], "requests": bugs.limpiar_peticiones(cuerpo.get("requests")),
+            "errors": bugs.limpiar_errores(cuerpo.get("errors")),
+            "screenshot": cuerpo.get("screenshot") or "", "path_screenshot": cuerpo.get("path_screenshot") or ""}
 
 
 _CACHE_CHECKS: dict = {}      # url -> (cuando, checks)
@@ -603,14 +683,28 @@ def _ligar_epicas(out: list[dict]) -> None:
             r["children_total"] = max(r.get("children_total", 0), len(r["children"]))
 
 
-LIMITES_AGENTE = {"tokens_hora": (0, 5_000_000), "tokens_dia": (0, 20_000_000), "usd_corrida": (0.1, 20.0)}
+LIMITES_AGENTE = {"tokens_hora": (0, 5_000_000), "tokens_dia": (0, 20_000_000), "usd_corrida": (0.1, 20.0), "tickets_a_la_vez": (1, 4)}
 
 
 def limites_agente(d: Path, env: dict) -> dict:
     """Los topes de gasto del agente (tokens por hora y por dia, USD por corrida), lo gastado y si puede correr ahora. Es lo que el agente lee de
     `/ajustes/agente-config.json`: NO es la configuracion de Memo, que solo gobierna a Memo."""
     from .fuentes.local import Local
-    return Local(Path(env.get("WORKDIR", "/work")), d).config()
+    work = Path(env.get("WORKDIR", "/work"))
+    return {**Local(work, d).config(), "agent": _agente_vivo(work)}
+
+
+def _agente_vivo(work: Path) -> dict:
+    """Si el agente da señales: su latido (uno por vuelta del bucle) es reciente, o esta dentro de una corrida (el bucle no late mientras corre)."""
+    from datetime import datetime, timedelta, timezone
+    from .fuentes.local import leer_json
+    try:
+        visto = (work / "latido").stat().st_mtime
+    except OSError:
+        visto = 0.0
+    corte = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=65)).isoformat(timespec="seconds")
+    corriendo = any(isinstance(x, dict) and x.get("estado") == "en_curso" and x.get("inicio", "") >= corte for x in leer_json(work / "corridas.json", [])[-20:])
+    return {"alive": corriendo or time.time() - visto < 900, "running": corriendo, "seen": datetime.fromtimestamp(visto, timezone.utc).isoformat(timespec="seconds") if visto else None}
 
 
 def fijar_limites(d: Path, env: dict, semillas: Path, cuerpo: dict) -> dict:
@@ -644,7 +738,8 @@ def fijar_limites(d: Path, env: dict, semillas: Path, cuerpo: dict) -> dict:
 
 def _marcar_detenidas(d: Path, env: dict, out: list[dict]) -> None:
     """`stopped`: por que una solicitud que el agente debe trabajar NO avanza, para no dejar la etiqueta de la fuente (p. ej. «Needs info» cuando ya
-    contestaste). Tope de tokens alcanzado -> `budget` (con cuando se libera); ya tiene tu respuesta y no hay una corrida en marcha -> `queued`."""
+    contestaste). Va despues de otro ticket -> `waiting`; tope de tokens alcanzado -> `budget` (con cuando se libera); ya tiene tu respuesta y no hay una corrida
+    en marcha -> `queued`."""
     from datetime import datetime, timedelta, timezone
     from .fuentes.local import Local, leer_json
     work = Path(env.get("WORKDIR", "/work"))
@@ -655,7 +750,10 @@ def _marcar_detenidas(d: Path, env: dict, out: list[dict]) -> None:
     corte = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)).isoformat(timespec="seconds")
     corriendo = any(x.get("estado") == "en_curso" and x.get("inicio", "") >= corte for x in leer_json(work / "corridas.json", []))
     for r in esperando:
-        if c.get("plan"):                                            # el cupo del plan de Claude (5 h / semanal): no se arregla subiendo topes, se espera al reinicio
+        w = r.get("waiting") or ({"por": r["after"], "motivo": "The agent checks the order on its next read."} if r.get("after") and r["updated"] is None else None)
+        if w:                                                        # `Depends on #12`: no lo arregla ningun tope
+            r["stopped"] = {"kind": "waiting", "label": "Waiting for " + ", ".join(w["por"]), "reason": w["motivo"], "problem": bool(w.get("problema"))}
+        elif c.get("plan"):                                            # el cupo del plan de Claude (5 h / semanal): no se arregla subiendo topes, se espera al reinicio
             r["stopped"] = {"kind": "plan", "label": "Paused · plan limit", "reason": "Claude plan limit reached", "resume_at": c["plan"]["hasta"]}
         elif not c["permitido"]:
             ventana = c["ultima_hora"] if "hora" in c["motivo"] else c["ultimas_24h"]
@@ -683,11 +781,11 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
             _estado_prs(d, env, proyecto, prs)
             if estado == "done" and any(p["state"] in ("open", "draft") for p in prs):
                 estado = "merge"                                  # validado, pero el PR sigue abierto: falta aceptarlo
-        out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
+        out.append({"id": t["id"], "source": t["source"], "owner": t.get("owner"), "owner_name": t.get("owner_name"), "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
-                    "closed": bool(t.get("closed")), "resolving_conflict": bool(t.get("resolving_conflict")), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
+                    "closed": bool(t.get("closed")), "resolving_conflict": bool(t.get("resolving_conflict")), "after": t.get("after") or [], "waiting": t.get("waiting"), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
     for r in out:                                                   # ya contestaste: la pregunta de antes (que quedo como resumen) no debe seguir bajo el titulo
@@ -799,7 +897,11 @@ def _respuestas_sin_espejar(d: Path, env: dict, semillas: Path, tid: str, ms: li
         return []
 
 
-def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
+class SinPermiso(Exception):
+    """El rol de la persona no alcanza para ESTE caso de una ruta que en general si puede usar (HTTP 403)."""
+
+
+def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, puede_prod: bool = True) -> dict:
     """Acepta los PR abiertos de una solicitud: saca el borrador, squash merge y borra la rama. Si la solicitud espera tu validacion, la valida tambien
     (despues del merge, para que un merge rechazado no deje el hilo cerrado)."""
     ps = proyectos.cargar_proyectos(semillas, d)
@@ -815,13 +917,20 @@ def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str)
     por_repo = {r.repo.lower(): r for r in p.repos}
     tk = _token_github(d, env, proyecto)
     hechos, borradas = [], 0
+    if not puede_prod:                                              # fusionar hacia produccion es promover por otra via: pide el mismo rol
+        prods = {r.repo.lower(): r.cadena[-1].nombre for r in p.repos if len(r.cadena) > 1}
+        for x in pendientes:
+            ref = entrega.partir_url(x["url"])
+            if ref and x.get("base") and x["base"] == prods.get(ref[0].lower()):
+                raise SinPermiso("This pull request targets production; it needs the same role as promoting (lead).")
     for x in pendientes:
         ref = entrega.partir_url(x["url"])
         rp = por_repo.get(ref[0].lower()) if ref else None
         if rp is None:
             raise ValueError("That pull request does not belong to this project's repositories.")
         try:
-            r = entrega.mergear(x["url"], ref[0], rp.rama_base, tk, rama_prod=rp.rama_prod, solo_claude=False, permitidas=tuple(b.nombre for b in rp.cadena))
+            cad = rp.cadena if puede_prod or len(rp.cadena) == 1 else rp.cadena[:-1]
+            r = entrega.mergear(x["url"], ref[0], rp.rama_base, tk, rama_prod=rp.rama_prod if puede_prod else "", solo_claude=False, permitidas=tuple(b.nombre for b in cad))
         except repos.ErrorGit as e:
             raise ValueError((f"PR #{hechos[-1]} was merged, but " if hechos else "") + f"PR #{ref[1]} could not be merged. {e}") from None
         _CACHE_PR.pop(x["url"], None)
@@ -912,8 +1021,9 @@ def _pipelines_de(r, cad, i: int, tk: str) -> dict:
     return {"pipelines": lista, **({"gate": gate} if gate else {})}
 
 
-def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
-    """Lanza a mano un workflow que ESTA en la configuracion del proyecto (nunca uno cualquiera): `{repo, workflow}`."""
+def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict, puede_prod: bool = True) -> dict:
+    """Lanza a mano un workflow que ESTA en la configuracion del proyecto (nunca uno cualquiera): `{repo, workflow}`. El que corre sobre la rama de
+    produccion (un despliegue) exige `puede_prod`: es una promocion por otra via."""
     p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
     if p is None:
         raise Falta("Project not found.")
@@ -926,6 +1036,9 @@ def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         for pp in b.pipelines:
             if pp["workflow"] == wf:
                 ref = pp.get("ref") or (cad[i - 1].nombre if (pp.get("al") == "promover" and i) else b.nombre)
+                en_prod = len(cad) > 1 and (ref == cad[-1].nombre or (pp.get("al") == "merge" and i == len(cad) - 1))
+                if en_prod and not puede_prod:
+                    raise SinPermiso("This pipeline runs on production; it needs the same role as promoting (lead).")
                 try:
                     entrega.lanzar_workflow(r.repo, wf, ref, pp.get("inputs"), _token_github(d, env, proyecto))
                 except repos.ErrorGit as e:
@@ -1012,6 +1125,9 @@ def _crear_en_github(d: Path, env: dict, semillas: Path, p, gh, titulo: str, tex
         if ep is None or not ep["content_id"]:
             raise ValueError("The parent must be an epic of this project.")
         padre = ep["content_id"]
+    antes = _refs_despues(cuerpo.get("after"), gh, p, r.repo)
+    if antes:
+        texto = f"{texto}\n\n{dependencias.linea(antes, r.repo)}".strip()
     full = _titulo_completo(p.id, r.alias if r.alias != p.alias_principal else None, talla, titulo)
     try:
         nueva = gh.crear_ticket(r.repo, full, texto, nombre_estado, padre)
@@ -1024,7 +1140,49 @@ def _crear_en_github(d: Path, env: dict, semillas: Path, p, gh, titulo: str, tex
     except (ValueError, Falta, OSError):
         despierta = False
     log.info("ticket #%s created in %s (%s)", nueva["number"], p.id, nombre_estado)
-    return {"ok": True, "id": nueva["id"], "number": nueva["number"], "url": nueva["url"], "woken": despierta}
+    return {"ok": True, "id": nueva["id"], "number": nueva["number"], "url": nueva["url"], "woken": despierta, "after": [dependencias.corta(x) for x in antes]}
+
+
+def _refs_despues(pedidos, gh, p, repo: str) -> list[str]:
+    """`after`: los tickets que van antes, por numero (`12`, `#12`, `owner/repo#12`) o por id. Deben estar en el tablero y ser del proyecto."""
+    from . import fuentes as F
+    if not pedidos:
+        return []
+    if not isinstance(pedidos, list) or len(pedidos) > dependencias.MAX_REFS:
+        raise ValueError(f"`after` must be a list of up to {dependencias.MAX_REFS} tickets.")
+    try:
+        items = {dependencias.clave(it.get("url")): gh._tid(it["key"]) for it in gh._items()}
+    except (F.ErrorFuente, httpx.HTTPError):
+        raise ValueError("Could not read the board to check the order.") from None
+    suyos = {r.repo.lower() for r in p.repos}
+    out: list[str] = []
+    for x in pedidos:
+        x = str(x).strip()
+        n = x.lstrip("#")
+        if n.isdigit():
+            cands = [c for c in items if c.endswith(f"#{n}") and c.rsplit("#", 1)[0] in suyos]
+            propio = f"{repo.lower()}#{n}"
+            ref = propio if propio in cands else cands[0] if len(cands) == 1 else ""
+            if len(cands) > 1 and not ref:
+                raise ValueError(f"There is a #{n} in several repositories: write it as owner/repo#{n}.")
+        else:
+            ref = next((c for c, tid in items.items() if x in (tid, c) or x.lower() == c), "")
+        if not ref or ref.rsplit("#", 1)[0] not in suyos:
+            raise ValueError(f"Ticket {x[:80]} is not on the board of this project.")
+        if ref not in out:
+            out.append(ref)
+    return out
+
+
+def _sin_ciclo(f, tid: str, texto: str) -> None:
+    """Al editar la descripcion: un ticket no puede terminar esperandose a si mismo."""
+    ts = f.almacen.tareas()
+    yo = dependencias.clave(ts[tid].get("url"))
+    grafo = {dependencias.clave(t.get("url")): t.get("depende") or [] for t in ts.values()}
+    grafo[yo] = dependencias.refs(texto, ts[tid].get("url"))
+    vuelta = dependencias.ciclo(grafo, yo)
+    if vuelta:
+        raise ValueError("Circular order: " + " → ".join(dependencias.corta(r) for r in vuelta) + ". One of them must go first.")
 
 
 def _fuente_de(d: Path, env: dict, semillas: Path, tid: str):
@@ -1087,6 +1245,7 @@ def editar_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str
         raise ValueError("This ticket has no [project] tag, so it cannot be edited from here.")
     alias = (sol.vista.alias if sol.vista and sol.repo_explicito else None)
     nuevo = _titulo_completo(sol.proyecto.id, alias, talla, titulo)
+    _sin_ciclo(f, tid, texto)
     _escribe(lambda: f.editar_ticket(tid, nuevo, texto), f)
     _pedir_sync(d)
     log.info("ticket %s edited", tid)
@@ -1143,6 +1302,8 @@ def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         raise ValueError("The size must be one of: xs, s, m, l.")
     if gh is not None:                                                  # con GitHub Projects el ticket nace como issue del repo, en el tablero
         return _crear_en_github(d, env, semillas, p, gh, titulo, texto, talla, cuerpo)
+    if cuerpo.get("after"):
+        raise ValueError("The order between tickets needs a GitHub Projects board.")
     dueno = next((f for f in lista if f.tipo == "google_tasks"), None)
     if dueno is None:
         raise ValueError("Connect Google Tasks first: new threads are created there.")
@@ -1158,6 +1319,29 @@ def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         despierta = False
     log.info("thread created in %s", proyecto)
     return {"ok": True, "id": nueva["id"], "woken": despierta}
+
+
+def _mapa(d: Path, env: dict, semillas: Path, proyecto: str, accion: str | None, cuerpo: dict | None, quien: str) -> dict:
+    """La pestaña Flows: ver el mapa del programa, pedir que se dibuje o se desmenuce un paso, corregirlo o pedir el cambio con un ticket (`mapa_api.py`)."""
+    from . import fuentes as F, mapa_api
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:
+        raise Falta("Project not found.")
+    work = Path(env.get("WORKDIR", "/work"))
+    if accion is None:
+        return mapa_api.vista(d, work, p)
+    if accion in ("build", "expand"):
+        try:
+            titulos = [r["full_title"] for r in solicitudes(d, env, semillas, proyecto)["requests"]][:6]      # el idioma de los nombres sale de tus tickets
+        except Exception:  # noqa: BLE001 - es solo una pista
+            titulos = []
+        return mapa_api.pedir(d, work, p, accion, str(cuerpo.get("step") or ""), titulos)
+    if accion == "correct":
+        return mapa_api.corregir(d, work, p, cuerpo, quien)
+    if accion == "owner":
+        return mapa_api.encargar(d, work, p, cuerpo)
+    gh = any(f.tipo == "github_projects" for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista)
+    return crear_solicitud(d, env, semillas, proyecto, mapa_api.ticket(d, work, p, cuerpo, 6000 if gh else 1500))
 
 
 def feedback_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
@@ -1502,7 +1686,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             origen = self.headers.get("Origin")
             return origen is None or urlsplit(origen).netloc.lower() == h
 
-        def _cuerpo(self, opcional: bool = False) -> dict:
+        def _cuerpo(self, opcional: bool = False, maximo: int = MAX_CUERPO) -> dict:
             if opcional and not int(self.headers.get("Content-Length", "0") or 0):
                 return {}
             if "application/json" not in self.headers.get("Content-Type", ""):
@@ -1511,8 +1695,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 n = 0
-            if not 0 < n <= MAX_CUERPO:
-                raise ValueError("The body must be JSON of at most 96 KB.")
+            if not 0 < n <= maximo:
+                raise ValueError(f"The body must be JSON of at most {maximo // 1024} KB.")
             try:
                 datos = json.loads(self.rfile.read(n))
             except ValueError:
@@ -1534,6 +1718,13 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             q = parse_qs(urlsplit(self.path).query)
             return [q.get(k, [""])[0] for k in claves]
 
+        def _permite(self, metodo: str, ruta: str) -> bool:
+            """¿Quien hace esta peticion podria hacer esta otra? Sin modo equipo, siempre."""
+            if not modo_equipo(d, env):
+                return True
+            eqs = {pid: list(p.equipos) for pid, p in proyectos.cargar_proyectos(semillas, d).items()}
+            return permisos.permitido(equipos.cargar_equipos(d), self.quien, metodo, ruta, eqs, self.rol_fijo)
+
         def _atender(self, metodo: str) -> None:
             if not self._origen_ok():
                 return self._json(403, {"detail": "Host not allowed."})
@@ -1544,8 +1735,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 if self.headers.get(CABECERA[0]) != CABECERA[1]:
                     return self._json(403, {"detail": "Missing confirmation header."})
             self.quien = None
+            self.rol_fijo = None
             if modo_equipo(d, env) and not (ruta == "/health" or ruta.startswith("/auth/") or (metodo == "GET" and ruta == "/me")):
-                rol_fijo = "dev" if self._token_servicio() else None       # el agente: rol `dev` en todo, nunca `lead`
+                rol_fijo = self.rol_fijo = "dev" if self._token_servicio() else None       # el agente: rol `dev` en todo, nunca `lead`
                 self.quien = None if rol_fijo else sesiones.leer(d, sesiones.de_cookie(self.headers.get("Cookie")))
                 if not rol_fijo and not self.quien:
                     return self._json(401, {"detail": "Sign in with GitHub first.", "login": "/api/settings/auth/login"})
@@ -1562,6 +1754,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 codigo, cuerpo = self._despachar(metodo, ruta)
             except Falta as e:
                 codigo, cuerpo = 404, {"detail": str(e)}
+            except SinPermiso as e:
+                codigo, cuerpo = 403, {"detail": str(e)}
             except CT.NoExiste as e:
                 codigo, cuerpo = 404, {"detail": str(e)}
             except ValueError as e:
@@ -1632,6 +1826,13 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             if ruta == "/team" and metodo == "GET":
                 scope, days, sync = self._qs("scope", "days", "sync")
                 return 200, equipo_vista(d, env, semillas, scope, days, sync == "1")
+            if ruta == "/bugs/config" and metodo == "GET":
+                c = config_bugs(d, env)
+                return 200, {"repo": c["repo"], "connected": bool(c["token"]), "version": version(env)}
+            if ruta == "/bugs/similar" and metodo == "POST":
+                return 200, bugs_parecidos(d, env, self._cuerpo())
+            if ruta == "/bugs/report" and metodo == "POST":
+                return 200, bugs_enviar(d, env, self._cuerpo(maximo=MAX_CUERPO_BUGS), semillas)
             if ruta == "/github/repos" and metodo == "GET":
                 tk = (secretos.leer(d).get("github") or {}).get("token") or env.get("GITHUB_TOKEN", "").strip()
                 if not tk or secretos.es_ejemplo(tk):
@@ -1647,7 +1848,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 if metodo == "GET" and not m.group(2):
                     return 200, solicitudes(d, env, semillas, m.group(1), parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
                 if metodo == "POST" and m.group(2) and m.group(3) == "/merge":
-                    return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2))
+                    return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2), self._permite("POST", f"/projects/{m.group(1)}/promote"))
                 if metodo == "POST" and not m.group(2):
                     return 200, crear_solicitud(d, env, semillas, m.group(1), self._cuerpo())
                 if metodo == "GET" and m.group(2) and not m.group(3) and parse_qs(urlsplit(self.path).query).get("body", ["0"])[0] == "1":
@@ -1679,9 +1880,14 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, plantilla_config(d, env, semillas, m.group(1))
             if m and m.group(2) == "propose" and metodo == "POST":
                 return 200, proponer_config(d, env, semillas, m.group(1), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/flow(?:/(build|expand|correct|request|owner))?", ruta)
+            if m and not m.group(2) and metodo == "GET":
+                return 200, _mapa(d, env, semillas, m.group(1), None, None, "")
+            if m and m.group(2) and metodo == "POST":
+                return 200, _mapa(d, env, semillas, m.group(1), m.group(2), self._cuerpo(), self.quien or "")
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/pipelines/run", ruta)
             if m and metodo == "POST":
-                return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo())
+                return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo(), self._permite("POST", f"/projects/{m.group(1)}/promote"))
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/config(?:-(source))?", ruta)
             if m and not m.group(2) and metodo == "GET":
                 q = parse_qs(urlsplit(self.path).query)

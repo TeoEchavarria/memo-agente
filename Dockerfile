@@ -35,5 +35,8 @@ USER node
 RUN git config --global credential.helper '!f() { echo username=x-access-token; echo password=$GITHUB_TOKEN; }; f' \
  && git config --global user.name 'Claude (agente de Teo)' && git config --global user.email 'noreply@anthropic.com' \
  && git config --global url."https://github.com/".insteadOf git@github.com:
+# commit con el que se construyo (lo pone `make`): sale en los reportes de bug
+ARG VERSION=
+ENV MEMO_VERSION=$VERSION
 ENTRYPOINT ["tini", "--"]
 CMD ["python", "-m", "agente"]

@@ -80,6 +80,7 @@ Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metad
 ![Jobs](docs/img/01-jobs.png)
 ![Tasks de un job](docs/img/02-job-tasks.png)
 ![Runs](docs/img/03-job-runs.png)
+![Flows: el mapa del programa](docs/img/06-flows.png)
 ![Catalog con SQL](docs/img/04-catalog-sql.png)
 
 Una interfaz **oscura, en inglés, con la estructura del workspace de Azure Databricks**, para ver y editar todo lo del agente:
@@ -121,4 +122,6 @@ Apache-2.0 (ver `LICENSE`). Usa nginx, implementa el formato de los Databricks A
 ## Proyectos, tallas y varios agentes
 
 Una tarea puede apuntar a un proyecto de GitHub, con uno o varios repos: `[proyecto][repo] #m Cambiar el footer`. La talla (`#xs|#s|#m|#l`) decide cuanto proceso recibe, el agente trabaja en un worktree propio y entrega un PR en borrador (nunca mergea). Ver [docs/proyectos.md](docs/proyectos.md).
+Cada proyecto tiene un mapa simple de su lógica (pestaña *Flows*) que el agente actualiza al terminar cada tarea y que puedes corregir: ver [docs/flows.md](docs/flows.md).
+También puedes pedirle el trabajo desde Claude Code («usa memo: …»): cada ticket va en su propia sesión, dos a la vez, y los que dependen de otro esperan. Ver [docs/claude-code.md](docs/claude-code.md).
 Las tareas pueden llegar de Google Tasks (directo o via Memo), GitHub Projects o Azure DevOps: ver [docs/fuentes.md](docs/fuentes.md).

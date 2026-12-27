@@ -1,5 +1,6 @@
 # Interfaz unica del repo (propia). `make help` lista los comandos.
 PY ?= .venv/bin/python
+export VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null)
 .DEFAULT_GOAL := help
 .PHONY: help test una politica up ui down open demo smoke logs
 

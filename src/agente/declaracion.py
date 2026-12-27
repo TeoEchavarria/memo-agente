@@ -376,6 +376,15 @@ def pedir_sincronizacion(d: Path) -> str:
     return pid
 
 
+def pedir_mapa(d: Path, tipo: str, proyecto: str, paso: str = "", titulos: list[str] | None = None) -> str:
+    """Pide que el agente dibuje el mapa del proyecto (`build`) o desmenuce uno de sus pasos (`expand`). Ver cartografo.atender."""
+    from datetime import datetime, timezone
+    pid = uuid.uuid4().hex[:12]
+    escribir(d / "pedidos" / f"{pid}.json", json.dumps({"flow": tipo, "project": proyecto, "step": paso, "titles": [str(t)[:120] for t in titulos or []][:6],
+                                                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}))
+    return pid
+
+
 def pedidos(d: Path) -> list[tuple[str, dict]]:
     salida = []
     for f in sorted((d / "pedidos").glob("*.json")) if (d / "pedidos").is_dir() else []:

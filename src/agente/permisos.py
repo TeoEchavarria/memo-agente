@@ -11,6 +11,7 @@ from . import equipos
 
 _P = r"(?P<p>[a-z][a-z0-9_-]{0,40})"
 _J = r"[A-Za-z0-9_\-]{1,60}"
+_R = r"[A-Za-z0-9_-]{1,64}"
 _T = r"[A-Za-z0-9_\-.]{1,100}"
 
 PERMISOS: list[tuple[frozenset, re.Pattern, str, str]] = [(frozenset(m.split()), re.compile(rx), amb, acc) for m, rx, amb, acc in [
@@ -20,6 +21,18 @@ PERMISOS: list[tuple[frozenset, re.Pattern, str, str]] = [(frozenset(m.split()),
     ("PUT", rf"/projects/{_P}", "P", "proyecto_editar"),
     ("DELETE", rf"/projects/{_P}", "P", "proyecto_borrar"),
     ("POST", rf"/projects/{_P}/merge", "P", "mergear"),
+    ("POST", rf"/projects/{_P}/requests", "P", "ticket"),
+    ("PUT", rf"/projects/{_P}/requests/{_R}", "P", "ticket"),
+    ("POST", rf"/projects/{_P}/requests/{_R}/feedback", "P", "ticket"),
+    ("POST", rf"/projects/{_P}/requests/{_R}/reply", "P", "validar"),      # contestar, aprobar, validar
+    ("POST", rf"/projects/{_P}/requests/{_R}/merge", "P", "mergear"),
+    ("POST", rf"/projects/{_P}/requests/{_R}/delete", "P", "ticket_borrar"),      # borra el issue para siempre
+    ("PUT", rf"/projects/{_P}/epics/{_R}/autopilot", "P", "autopilot"),    # gasta y fusiona sin preguntar
+    ("POST", rf"/projects/{_P}/flow/(build|expand|correct|request|owner)", "P", "mapa"),      # Flows: dibujar, desmenuzar, corregir, pedir el cambio o poner encargado
+    ("POST", rf"/projects/{_P}/pipelines/run", "P", "pipeline"),           # uno que toca produccion pide ademas `promover` (ajustes.correr_pipeline)
+    ("POST", rf"/projects/{_P}/config/validate", "P", "config_validar"),   # solo comprueba el texto, no escribe
+    ("POST", rf"/projects/{_P}/config/propose", "P", "proyecto_editar"),
+    ("PUT", rf"/projects/{_P}/config-source", "P", "proyecto_editar"),
     ("POST", rf"/projects/{_P}/promote", "P", "promover"),
     ("POST", rf"/tasks/[A-Za-z0-9_\-.:]{{1,120}}/answer", "G", "validar"),
     ("PUT DELETE", rf"/jobs/{_J}", "G", "job_editar"),
@@ -38,7 +51,10 @@ PERMISOS: list[tuple[frozenset, re.Pattern, str, str]] = [(frozenset(m.split()),
     ("POST", r"/catalog/mkdir", "G", "catalogo_editar"),
     ("DELETE", r"/catalog/file", "G", "catalogo_borrar"),
     ("POST", r"/query", "G", "consultar"),
+    ("POST", r"/bugs/(similar|report)", "G", "reportar"),      # cualquiera con acceso puede reportar un bug
     ("PUT", r"/teams", "G", "equipos"),
+    ("PUT", r"/teams/[a-z][a-z0-9_-]{0,40}/budget", "G", "equipos"),
+    ("PUT", r"/agent/limits", "G", "limites"),
     ("GET", r"/.*", "G", "leer"),                     # todas las demas GET (las de /google/* casan antes)
 ]]
 

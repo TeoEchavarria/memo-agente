@@ -141,11 +141,13 @@ const stopTip = (s) => s.kind === "plan"
   : s.kind === "budget"
   ? `${s.reason.charAt(0).toUpperCase() + s.reason.slice(1)}: ${Number(s.used).toLocaleString("en-US")} of ${Number(s.cap).toLocaleString("en-US")} tokens.${s.resume_at ? ` It resumes by itself around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or raise the limit.` : " Raise the limit to continue."}`
   : s.reason;
+/* Va despues de otro ticket (`Depends on #12`): gira si solo falta que el otro termine; ambar si alguien tiene que hacer algo. */
+const waitChip = (r) => (r.stopped.problem ? `<span class="est warn" title="${esc(r.stopped.reason)}">${esc(r.stopped.label)}</span>` : `<span class="est run" title="${esc(r.stopped.reason)}"><span class="spin" aria-hidden="true"></span> ${esc(r.stopped.label)}</span>`);
 /* Done NO es el final: el agente termino, pero solo esta completo cuando el issue esta CERRADO. */
 const doneChip = (r) => (r.closed ? '<span class="est ok solid" title="Closed on GitHub: accepted">Closed</span>'
   : '<span class="est half" title="The agent finished. It is complete only when you close the ticket.">Done · awaiting close</span>');
-const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> ${esc(prGate(r).chip || "Checks running")}</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
-  : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
+const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> ${esc(prGate(r).chip || "Checks running")}</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped && r.stopped.kind === "waiting" ? waitChip(r) : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+  : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : "")) + (r.state === "idle" && r.after && r.after.length ? ` <span class="muted small">after ${esc(r.after.join(", "))}</span>` : "");
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
 const needsYou = (r) => ["validate", "merge", "answer", "approve"].includes(r.state);
@@ -194,7 +196,7 @@ async function pageProject(id, query) {
   const me = ++PROJECT_SEQ, gone = () => me !== PROJECT_SEQ || !document.getElementById("p-threads");   // navegaste a otra pantalla (o se abrio otra vez): nada de lo que siga debe escribir
   crumbs.innerHTML = `<a href="#/projects">Projects</a> / ${esc(id)}`;
   view.innerHTML = `<div class="pp-head"><h1>${esc(id)}</h1><span class="pp-meta" id="psub"></span><span class="muted small" id="note"></span><span class="sp"></span>
-      <div class="seg" id="seg"><button type="button" data-tab="activity" class="on">Activity</button><button type="button" data-tab="threads">Threads</button><button type="button" data-tab="memory">Memory</button></div>
+      <div class="seg" id="seg"><button type="button" data-tab="activity" class="on">Activity</button><button type="button" data-tab="threads">Threads</button><button type="button" data-tab="flows">Flows</button><button type="button" data-tab="memory">Memory</button></div>
       <button class="btn small" id="refresh">${ICON.refresh}<span id="refresh-t">Refresh</span></button>${canWrite() ? `<button class="btn small" id="edit">Edit</button>` : ""}</div>
     <div class="pp-split" id="p-activity"><section class="act-col"><div class="act-bar"><div class="seg" id="actview" role="group" aria-label="Activity view"><button type="button" data-v="tree">Tree</button><button type="button" data-v="timeline">Timeline</button></div><span class="muted small" id="act-hint"></span></div><div class="act-main" id="act-main"></div></section><aside class="act-runs"><div class="side-card"><div class="pp-lh"><strong>Runs</strong></div><div id="act-runs"></div></div>
       <div class="side-card"><div class="pp-lh"><strong>Environments</strong><span class="muted small" id="env-sub"></span></div><div class="env-panel" id="envbar"></div></div>
@@ -204,12 +206,13 @@ async function pageProject(id, query) {
       <form class="newth" id="newth" hidden><input name="title" placeholder="What should the agent do?" maxlength="140" autocomplete="off" required>
         <textarea name="text" rows="3" maxlength="6000" placeholder="Details (optional, markdown)"></textarea>
         <div class="nrow ngh" hidden><select name="repo" aria-label="Repository"></select><select name="parent" aria-label="Epic"></select>
-          <select name="state" aria-label="Initial state"><option value="backlog">Start in Backlog</option><option value="ready">Send to the agent now (Ready)</option></select></div>
+          <select name="state" aria-label="Initial state"><option value="backlog">Start in Backlog</option><option value="ready">Send to the agent now (Ready)</option></select>
+          <input name="after" placeholder="After (optional): #12, #13" aria-label="Tickets that go first" title="It starts when those tickets are done and their pull requests are merged" maxlength="120" autocomplete="off"></div>
         <div class="nrow"><select name="size" aria-label="Size"><option value="">Size: project default</option><option value="xs">XS: direct</option><option value="s">S: simple</option><option value="m">M: standard</option><option value="l">L: large</option></select>
           <span class="sp"></span><button type="button" class="btn small" id="newth-cancel">Cancel</button><button type="submit" class="btn small primary">Create thread</button></div></form>
       <div class="pp-list" id="left">${loading}</div></aside>
       <section class="pp-right" id="right"></section></div>
-    <div class="pp-pane" id="p-memory" hidden></div>`;
+    <div class="pp-pane" id="p-flows" hidden></div><div class="pp-pane" id="p-memory" hidden></div>`;
   const enc = encodeURIComponent, base = `/projects/${enc(id)}`;
   let data;
   try { data = await S.get("/projects"); } catch (e) { if (!gone()) $("#left").innerHTML = errorBox(e, "the workspace service"); return; }
@@ -225,7 +228,7 @@ async function pageProject(id, query) {
   $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono" title="${esc(r.repo)}">${esc(r.alias)}</span>`).join(" ")} <span class="muted small">size ${esc(p.talla.toUpperCase())} · ${p.max_agentes} agent(s)</span>`;
   if ($("#edit")) $("#edit").onclick = () => projectDialog(data, p, () => pageProject(id));
 
-  let REQS = [], SEL = null, SHOW_CLOSED = false, CURTAB = "activity", ENVS = [], STATUS = "", SRC_STATES = [], SRCS = [], FAST = null, PROMOTING = "";
+  let REQS = [], SEL = null, SHOW_CLOSED = false, CURTAB = "activity", ENVS = [], STATUS = "", SRC_STATES = [], SRCS = [], FAST = null, PROMOTING = "", FLOWRUNS = [], FLOWK = "";
   const OPENEP = new Set();                                                 // epicas desplegadas en la lista
   const BUSY = new Map();                                                   // solicitud -> lo que se esta haciendo ("Merging…"): la tarjeta lo muestra con un spinner
   const bodyOf = (q, patch) => ({ repos: q.repos.map((r) => ({ repo: r.repo, alias: r.alias, ramas: r.ramas, validar: r.validar })), talla: q.talla, talla_minima: q.talla_minima,
@@ -401,6 +404,10 @@ async function pageProject(id, query) {
       return `<div class="raise"><span class="small muted">${esc(stopTip(r.stopped))}</span><div class="acts"><label class="small">${key === "tokens_hora" ? "Tokens per hour" : "Tokens per day"} <input type="number" class="cap" min="0" step="10000" value="${sug}" data-limit="${key}" aria-label="New token limit"></label>
         <button class="btn primary small" data-act="raise">Raise the limit and continue</button></div></div>`;
     }
+    if (r.stopped && r.stopped.kind === "waiting") {                                  // va despues de otro: se dice que falta y se lleva hasta alla
+      const antes = r.stopped.label.match(/#\d+/g) || [], ir = REQS.filter((x) => antes.includes(x.key));
+      return `<div class="raise"><span class="small muted">${esc(r.stopped.reason)} ${r.stopped.problem ? "It stays here until that is solved, or until you take “Depends on” out of its description." : "It starts by itself after that."}</span><div class="acts">${ir.map((x) => `<button class="btn small" data-go="${esc(x.id)}">Open ${esc(x.key)}</button>`).join("")}</div></div>`;
+    }
     const box = (ph, act) => `<div class="reply" ${r.state === "validate" && !REPLY.has(r.id) && !DRAFT[r.id] ? "hidden" : ""}><textarea rows="2" placeholder="${ph}" data-draft="${esc(r.id)}">${esc(DRAFT[r.id] || "")}</textarea><button class="btn primary small" data-act="${act}">${ICON.send} Send</button></div>`;
     if (r.state === "idle") return `<div class="acts"><button class="btn primary small" data-act="start">${ICON.send} Send to agent</button><span class="muted small">Moves it to Ready on the board.</span></div>`;
     const gate = prGate(r);
@@ -502,7 +509,7 @@ async function pageProject(id, query) {
     const tabs = techPanels(f, internal), cur = TAB[r.id] || "";
     return `<article class="up" data-id="${esc(r.id)}"><div class="uh"><div class="r1">${stChip(r)}<span class="title">${esc(r.title)}</span>${prChips(r.prs)}${extLink(r.url, "Open the ticket")}${tkActions(r)}</div>
       ${r.state === "answer" && r.question ? `<div class="r2 md">${md(r.question)}</div>` : r.summary ? `<div class="r2 muted">${esc(r.summary)}</div>` : ""}
-      ${av ? `<div class="aviso">${ICON.warn} <span>${mdInline(av)}${(f.avisos || []).length > 1 ? ` <span class="muted">(+${f.avisos.length - 1} more)</span>` : ""}</span></div>` : ""}${actions(r)}</div>
+      ${av ? `<div class="aviso">${ICON.warn} <span>${mdInline(av)}${(f.avisos || []).length > 1 ? ` <span class="muted">(+${f.avisos.length - 1} more)</span>` : ""}</span></div>` : ""}${flowLine(r)}${actions(r)}</div>
       <div class="ub">${conv}${tabs.length ? `<div class="tabs" role="tablist">${tabs.map((t) => `<button type="button" role="tab" data-tab="${t.k}" class="${cur === t.k ? "on" : ""}">${esc(t.label)}</button>`).join("")}</div>
         ${tabs.map((t) => `<div class="tp" data-p="${t.k}" ${cur === t.k ? "" : "hidden"}>${t.html}</div>`).join("")}` : ""}</div>${composer(r)}</article>`;
   };
@@ -554,6 +561,7 @@ async function pageProject(id, query) {
       const r = await S.get(`${base}/requests${sync ? "?sync=1" : ""}`);
       if (gone()) return;
       REQS = r.requests;
+      S.get(`${base}/flow`).then((f) => { const k = JSON.stringify(f.runs.map((x) => [x.id, x.state, x.path])); if (gone() || k === FLOWK) return; FLOWK = k; FLOWRUNS = f.runs; if (CURTAB === "threads") draw(false); }).catch(() => {});      // which steps each ticket touched
       SRC_STATES = [...new Set(r.sources.flatMap((s) => s.states || []))];
       SRCS = r.sources;
       const err = r.sources.find((s) => s.error);
@@ -710,11 +718,28 @@ async function pageProject(id, query) {
       } catch (e) { el.innerHTML = errorBox(e, "the workspace service"); return false; }
     },
   };
-  const setTab = (name) => {
+  let FLOWS = null;
+  /* «Touched: Scraping → Cleaning» on the ticket, linked to the map with that iteration highlighted. */
+  const flowLine = (r) => {
+    const mine = (r.prs || []).map((p) => p.url), f = FLOWRUNS.find((x) => x.task === r.id) || FLOWRUNS.find((x) => x.prs.some((p) => mine.includes(p.url)));
+    return f && (f.path || f.outside.length) ? `<div class="fl-line ${f.state === "failed" ? "bad" : ""}">${ICON.jobs}<span>${f.state === "failed" ? "Was changing" : "Touched"}: <button type="button" class="linkish" data-flow="${esc(f.task || f.id)}">${esc(f.path || "nothing on the map")}</button>${f.outside.length ? ` <span class="muted small">+${f.outside.length} file${f.outside.length === 1 ? "" : "s"} outside the map</span>` : ""}</span></div>` : "";
+  };
+  const openTicket = async (tid, fresh) => {                                // from the Flows tab: open that ticket (a new one is read from the source now)
+    if (fresh) await load(true);
+    if (!byId(tid)) await load(false);
+    const t = byId(tid);
+    if (!t) { toast("That ticket is no longer on the board", "bad"); return; }
+    SEL = tid;
+    if (t.parent) OPENEP.add(t.parent);
+    if ((t.state === "done" || t.closed) && !SHOW_CLOSED) { SHOW_CLOSED = true; $("#closed").checked = true; }
+    setTab("threads"); draw(true); ensureDetails().then(() => draw(false));
+  };
+  const setTab = (name, task, step) => {
     if (gone()) return;
     view.querySelectorAll("#seg button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     CURTAB = name;
-    $("#p-activity").hidden = name !== "activity"; $("#p-threads").hidden = name !== "threads"; $("#p-memory").hidden = name !== "memory";
+    $("#p-activity").hidden = name !== "activity"; $("#p-threads").hidden = name !== "threads"; $("#p-memory").hidden = name !== "memory"; $("#p-flows").hidden = name !== "flows";
+    if (name === "flows") { FLOWS = FLOWS || flowsPanel($("#p-flows"), id, { gone, onTicket: openTicket }); FLOWS.show(task, step); }
     if (name === "activity") pane.activity(); else if (name === "memory") pane.memory($("#p-memory"));
   };
 
@@ -746,6 +771,8 @@ async function pageProject(id, query) {
       S.post(`${base}/pipelines/run`, { repo: alias, workflow: wf }).then(async () => { toast(`${wf} started.`); await loadEnvs(); }).catch((e) => { toast(e.message, "bad"); pipe.disabled = false; });
       return;
     }
+    const fl = ev.target.closest("[data-flow]");
+    if (fl) { setTab("flows", fl.dataset.flow); return; }
     const seg = ev.target.closest("#seg button");
     if (seg) { setTab(seg.dataset.tab); return; }
     const sum = ev.target.closest(".bub > summary");                          // se recuerda lo que abres a mano, no lo que abre el dibujo
@@ -813,7 +840,7 @@ async function pageProject(id, query) {
       nf.elements.repo.hidden = p.repos.length < 2;
       nf.elements.parent.innerHTML = '<option value="">No epic</option>' + REQS.filter((x) => x.epic).map((x) => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join("");
     };
-    $("#newth-open").onclick = () => { nf.hidden = !nf.hidden; if (!nf.hidden) { fillNew(); nf.elements.title.focus(); } };
+    if ($("#newth-open")) $("#newth-open").onclick = () => { nf.hidden = !nf.hidden; if (!nf.hidden) { fillNew(); nf.elements.title.focus(); } };
     $("#newth-cancel").onclick = () => { nf.hidden = true; nf.reset(); };
     nf.onsubmit = async (ev) => {
       ev.preventDefault();
@@ -822,10 +849,10 @@ async function pageProject(id, query) {
       try {
         const gh = !nf.querySelector(".ngh").hidden;
         const r = await S.post(`${base}/requests`, { title: nf.elements.title.value, text: nf.elements.text.value, size: nf.elements.size.value,
-          ...(gh ? { repo: nf.elements.repo.value, parent: nf.elements.parent.value || undefined, state: nf.elements.state.value } : {}) });
+          ...(gh ? { repo: nf.elements.repo.value, parent: nf.elements.parent.value || undefined, state: nf.elements.state.value, after: nf.elements.after.value.split(/[\s,]+/).filter(Boolean) } : {}) });
         const ready = gh && nf.elements.state.value === "ready";
         nf.hidden = true; nf.reset();
-        toast(gh ? `Ticket #${r.number} created${ready ? ": the agent picks it up now." : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
+        toast(gh ? `Ticket #${r.number} created${ready ? (r.after && r.after.length ? `: it starts after ${r.after.join(", ")}.` : ": the agent picks it up now.") : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
         SEL = r.id; SHOW_CLOSED = false; $("#closed").checked = false;
         await load(true);                                                       // lee la fuente ahora: el thread nuevo aparece sin esperar la vuelta del agente
         setTab("threads"); draw(true);
@@ -894,7 +921,8 @@ async function pageProject(id, query) {
   await load(false);
   if (gone()) return;
   const quiero = new URLSearchParams(query || "").get("thread");              // un enlace (p. ej. desde Recent activity) abre directo ese hilo
-  const hilo = quiero && byId(quiero);
+  const hilo = quiero && byId(quiero), paso = new URLSearchParams(query || "").get("flow");      // ?flow=<step>: from Team, opens the map on that step
+  if (paso && !hilo) setTab("flows", "", paso);
   if (hilo) {
     if (hilo.state === "done") { SHOW_CLOSED = true; $("#closed").checked = true; }
     if (hilo.parent) OPENEP.add(hilo.parent);

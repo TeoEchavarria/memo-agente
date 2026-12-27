@@ -5,10 +5,12 @@ El token de GitHub nunca va en la URL ni en los argumentos del proceso (se veria
 from __future__ import annotations
 
 import base64
+import functools
 import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .proyectos import Proyecto
@@ -19,6 +21,9 @@ RAMA = re.compile(r"claude/[a-z0-9][a-z0-9._-]{0,60}")
 
 class ErrorGit(Exception):
     pass
+
+
+_TROZO = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _entorno(token: str = "") -> dict:
@@ -44,6 +49,25 @@ def dir_proyecto(repos_dir: Path, p: Proyecto) -> Path:
     return repos_dir / (p.carpeta or p.id)
 
 
+_cerrojos: dict[str, threading.RLock] = {}
+_cerrojos_llave = threading.Lock()
+
+
+def cerrojo_de(repos_dir: Path, p: Proyecto) -> threading.RLock:
+    """Uno por clon: dos tickets del mismo repo (van en paralelo) no hacen `fetch` ni crean o quitan worktrees a la vez. Repos distintos no se esperan."""
+    with _cerrojos_llave:
+        return _cerrojos.setdefault(str(dir_proyecto(repos_dir, p)), threading.RLock())
+
+
+def _en_turno(fn):
+    @functools.wraps(fn)
+    def f(repos_dir: Path, p: Proyecto, *a, **k):
+        with cerrojo_de(repos_dir, p):
+            return fn(repos_dir, p, *a, **k)
+    return f
+
+
+@_en_turno
 def asegurar_clon(repos_dir: Path, p: Proyecto, token: str = "", remoto: str | None = None) -> Path:
     """Clona si no existe; si existe, trae lo ultimo de la rama base. `remoto` solo se cambia en pruebas."""
     destino = dir_proyecto(repos_dir, p)
@@ -56,6 +80,7 @@ def asegurar_clon(repos_dir: Path, p: Proyecto, token: str = "", remoto: str | N
     return destino
 
 
+@_en_turno
 def crear_worktree(repos_dir: Path, p: Proyecto, destino: Path, rama: str, desde: str | None = None, reutilizar: bool = False) -> Path:
     """Worktree nuevo en `destino` con la rama `claude/...` partiendo de `origin/<rama_base>` (o de `desde`).
     Con `reutilizar`, si ya hay un worktree en esa rama se conserva tal cual (una tarea que se reanudo tras una pregunta no pierde su trabajo)."""
@@ -75,6 +100,7 @@ def crear_worktree(repos_dir: Path, p: Proyecto, destino: Path, rama: str, desde
     return destino
 
 
+@_en_turno
 def quitar_worktree(repos_dir: Path, p: Proyecto, destino: Path) -> None:
     clon = dir_proyecto(repos_dir, p)
     try:
@@ -156,11 +182,36 @@ def abortar_fusion(worktree: Path) -> None:
         pass
 
 
-def worktree_lectura(repos_dir: Path, p: Proyecto, destino: Path) -> Path:
-    """Worktree desprendido (sin rama) en `origin/<rama_base>`, para explorar sin riesgo de escribir en el clon."""
+@_en_turno
+def worktree_lectura(repos_dir: Path, p: Proyecto, destino: Path, ref: str = "") -> Path:
+    """Worktree desprendido (sin rama) en `origin/<rama_base>` (o en `ref`), para explorar sin riesgo de escribir en el clon."""
     clon = dir_proyecto(repos_dir, p)
     destino.parent.mkdir(parents=True, exist_ok=True)
     if destino.exists():
         quitar_worktree(repos_dir, p, destino)
-    git(["worktree", "add", "--detach", str(destino), f"origin/{p.rama_base}"], clon)
+    git(["worktree", "add", "--detach", str(destino), ref or f"origin/{p.rama_base}"], clon)
     return destino
+
+
+def texto_en(clon: Path, ref: str, archivo: str) -> str:
+    """El contenido de un archivo en un commit, tal cual (sin recortar lineas). Vacio si no existe."""
+    try:
+        r = subprocess.run(["git", "show", f"{ref}:{archivo}"], cwd=clon, env=_entorno(), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+
+
+def cambios_entre(clon: Path, desde: str, hasta: str) -> dict[str, list[tuple[int, int]]]:
+    """{archivo: [(primera, ultima) linea nueva de cada trozo]} entre dos commits. Un archivo borrado (o binario) sale con la lista vacia."""
+    out: dict[str, list[tuple[int, int]]] = {}
+    for l in git(["-c", "core.quotepath=off", "diff", "--no-renames", "--name-only", desde, hasta], clon).splitlines():
+        out[l] = []
+    actual = None
+    for l in git(["-c", "core.quotepath=off", "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", desde, hasta], clon).splitlines():
+        if l.startswith("+++ "):
+            actual = l[6:].rstrip("\t") if l.startswith("+++ b/") else None          # `+++ /dev/null`: borrado
+        elif actual in out and (m := _TROZO.match(l)):
+            ini, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            out[actual].append((ini, ini + max(n, 1) - 1 + (n == 0)))         # solo se quitaron lineas: vale el hueco
+    return out

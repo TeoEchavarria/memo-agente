@@ -15,7 +15,7 @@ from pathlib import Path
 from .base import TopeAgotado
 
 _cerrojo = threading.RLock()
-DEFECTO = {"horarios": ["08:00", "18:00"], "tokens_hora": 400_000, "tokens_dia": 1_500_000, "usd_corrida": 2.0, "activo": True}
+DEFECTO = {"horarios": ["08:00", "18:00"], "tokens_hora": 400_000, "tokens_dia": 1_500_000, "usd_corrida": 2.0, "tickets_a_la_vez": 2, "activo": True}
 MAX_CORRIDAS = 500
 
 
@@ -28,7 +28,7 @@ def leer_json(ruta: Path, defecto):
 
 def escribir_json(ruta: Path, datos) -> None:
     ruta.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ruta.with_name(ruta.name + f".{os.getpid()}.tmp")
+    tmp = ruta.with_name(ruta.name + f".{os.getpid()}-{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(datos, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, ruta)
 
@@ -98,7 +98,7 @@ def anotar_coste(workdir: Path, tarea_id: str, owner: str | None, proyecto: str 
     with _cerrojo:
         filas = [f for f in leer_costes(workdir) if f.get("fecha", "") >= corte] + [fila]
         ruta.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ruta.with_name(ruta.name + f".{os.getpid()}.tmp")
+        tmp = ruta.with_name(ruta.name + f".{os.getpid()}-{threading.get_ident()}.tmp")
         tmp.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in filas), encoding="utf-8")
         os.replace(tmp, ruta)
 
@@ -193,7 +193,7 @@ class Local:
             corridas = leer_json(self.ruta_corridas, [])
             corridas.append({"id": cid, "inicio": ahora(), "disparador": disparador, "estado": "en_curso", "tokens": 0, "usd": 0.0})
             escribir_json(self.ruta_corridas, corridas[-MAX_CORRIDAS:])
-        return {"corrida_id": cid, "usd_corrida": float(c["config"]["usd_corrida"])}
+        return {"corrida_id": cid, "usd_corrida": float(c["config"]["usd_corrida"]), "tickets_a_la_vez": c["config"]["tickets_a_la_vez"]}
 
     def cerrar_corrida(self, corrida_id: str, **datos) -> None:
         with _cerrojo:

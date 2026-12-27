@@ -1,5 +1,6 @@
 """C5 · permisos por rol y login (docs/propuestas/equipos-permisos.md). Ninguna prueba usa un token real."""
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -44,7 +45,16 @@ FILAS = [
     ("POST", "/query", "viewer"),
     ("POST", "/tasks/abc/answer", "dev"),
     ("POST", "/projects/fime/merge", "dev"), ("POST", "/projects/fime/promote", "lead"),
-    ("PUT", "/teams", "lead"),
+    ("PUT", "/teams", "lead"), ("PUT", "/teams/movil/budget", "lead"), ("PUT", "/agent/limits", "lead"),
+    ("POST", "/projects/fime/requests", "dev"), ("PUT", "/projects/fime/requests/t1", "dev"),
+    ("POST", "/projects/fime/requests/t1/reply", "dev"), ("POST", "/projects/fime/requests/t1/feedback", "dev"),
+    ("POST", "/projects/fime/requests/t1/merge", "dev"), ("POST", "/projects/fime/requests/t1/delete", "lead"),
+    ("PUT", "/projects/fime/epics/e1/autopilot", "lead"), ("POST", "/projects/fime/pipelines/run", "dev"),
+    ("GET", "/projects/fime/flow", "viewer"), ("POST", "/projects/fime/flow/build", "dev"), ("POST", "/projects/fime/flow/expand", "dev"),
+    ("POST", "/projects/fime/flow/correct", "dev"), ("POST", "/projects/fime/flow/request", "dev"),
+    ("POST", "/projects/fime/config/validate", "dev"), ("POST", "/projects/fime/config/propose", "lead"),
+    ("PUT", "/projects/fime/config-source", "lead"),
+    ("POST", "/bugs/similar", "viewer"), ("POST", "/bugs/report", "viewer"),
     ("GET", "/projects", "viewer"), ("GET", "/memo/tareas", "viewer"), ("GET", "/jobs", "viewer"),
 ]
 
@@ -65,6 +75,46 @@ def test_sin_fila_se_deniega():
     assert PM.regla("POST", "/rutas/nuevas") is None
     assert not PM.permitido(_modelo(), "teo", "POST", "/rutas/nuevas", {})
     assert not E.puede("lead", "accion_inventada")
+
+
+def _rutas_que_escriben():
+    """Las rutas de `_despachar` que atienden algo distinto de GET, sacadas del propio codigo: (linea, ruta de ejemplo, metodo)."""
+    import inspect
+    fuente = inspect.getsource(ajustes)
+    cuerpo = fuente[fuente.index("def _despachar"):fuente.index("def _memo(")]
+    out, ruta = [], None
+    for l in cuerpo.splitlines():
+        lit, rx = re.search(r'ruta == "([^"]+)"', l), re.search(r'fullmatch\(r"([^"]+)", ruta\)', l)
+        if lit:
+            ruta = [lit.group(1)]
+        elif rx:
+            ruta = _ejemplos(rx.group(1))
+        for m in set(re.findall(r'"(PUT|POST|PATCH|DELETE)"', l)):
+            out += [(l.strip()[:90], r, m) for r in ruta or []]
+    return out
+
+
+def _ejemplos(rx: str) -> list[str]:
+    """Rutas de ejemplo que casan con un regex sencillo de `_despachar`: cada grupo opcional con y sin, cada alternativa por separado."""
+    import itertools
+    trozos = re.sub(r"\[[^\]]+\](?:\{[\d,]+\}|\+)", "x", rx.replace("[a-z][a-z0-9_-]{0,40}", "fime").replace("[a-z][a-z0-9]{0,14}", "gh"))
+    def abrir(t):
+        m = re.search(r"\((?:\?:)?([^()]*)\)(\?)?", t)
+        if not m:
+            return [t]
+        ops = m.group(1).split("|") + ([""] if m.group(2) else [])
+        return list(itertools.chain.from_iterable(abrir(t[:m.start()] + o + t[m.end():]) for o in ops))
+    return sorted({r for r in abrir(trozos) if re.fullmatch(rx, r)})
+
+
+def test_toda_ruta_que_escribe_tiene_regla():
+    """Sin fila se deniega: una ruta nueva sin regla dejaria a TODOS (hasta el lead) en 403 con equipos activos, como paso con los tickets."""
+    casos = _rutas_que_escriben()
+    assert len({r for _, r, _ in casos}) > 30                                          # el lector de rutas sigue entendiendo el codigo
+    exentas = {"/auth/logout",                                                      # sin sesion tambien se puede salir
+               "/connections", "/projects/fime/config", "/projects/fime/config/template", "/projects/fime/environments", "/projects/fime/flow"}      # comparten regex con una que escribe, pero solo se leen
+    for ruta in sorted({r for _, r, _ in casos} - exentas):
+        assert any(PM.regla(m, ruta) for _, r, m in casos if r == ruta), ruta
 
 
 def test_roles_por_proyecto_y_globales():
@@ -185,3 +235,52 @@ def test_login_github_falso(srv, monkeypatch):
     estado = r.headers["location"].split("state=")[1].split("&")[0]
     monkeypatch.setattr(ajustes, "login_github", lambda env, code, uri: "intruso")
     assert c.get(f"/auth/callback?code=x&state={estado}").status_code == 403                            # no es miembro
+
+
+def test_los_tickets_funcionan_con_equipos_activos(srv):
+    c, d = srv()
+    vic, dora, teo = _como(d, "vic"), _como(d, "dora"), _como(d, "teo")
+    for ruta in ("/projects/fime/requests", "/projects/fime/requests/t1/reply", "/projects/fime/requests/t1/feedback", "/projects/fime/requests/t1/merge"):
+        assert c.post(ruta, json={}, headers=vic).status_code == 403, ruta
+        assert c.post(ruta, json={}, headers=dora).status_code not in (401, 403), ruta
+    assert c.post("/projects/fime/requests/t1/delete", json={}, headers=dora).status_code == 403
+    assert c.post("/projects/fime/requests/t1/delete", json={}, headers=teo).status_code not in (401, 403)
+
+
+def test_un_pipeline_de_produccion_pide_lead(srv, monkeypatch):
+    c, d = srv({"GITHUB_TOKEN": "x" * 20})
+    ramas = [{"rama": "dev", "pipelines": [{"workflow": "dev.yml", "al": "merge"}]},
+             {"rama": "main", "pipelines": [{"workflow": "ci.yml", "al": "promover"}, {"workflow": "deploy.yml", "al": "merge"}]}]
+    real = proyectos.cargar_proyectos
+
+    def con_ramas(*a, **k):
+        import dataclasses
+        ps = real(*a, **k)
+        cad = tuple(proyectos.Rama(x["rama"], pipelines=tuple(x["pipelines"])) for x in ramas)
+        return {**ps, "fime": dataclasses.replace(ps["fime"], rama_base="dev", rama_prod="main", ramas=cad)}
+    monkeypatch.setattr(ajustes.proyectos, "cargar_proyectos", con_ramas)
+    lanzados = []
+    monkeypatch.setattr(ajustes.entrega, "lanzar_workflow", lambda repo, wf, ref, ins, tk, c=None: lanzados.append((wf, ref)))
+    correr = lambda wf, quien: c.post("/projects/fime/pipelines/run", json={"workflow": wf}, headers=_como(d, quien)).status_code  # noqa: E731
+    assert correr("dev.yml", "dora") == 200 and correr("ci.yml", "dora") == 200          # las comprobaciones corren sobre dev
+    assert correr("deploy.yml", "dora") == 403                                          # desplegar a produccion = promover
+    assert correr("deploy.yml", "teo") == 200
+    assert lanzados == [("dev.yml", "dev"), ("ci.yml", "dev"), ("deploy.yml", "main")]
+
+
+def test_fusionar_un_pr_hacia_produccion_pide_lead(tmp_path, monkeypatch):
+    p = proyectos.Proyecto("fime", "a/fime", rama_base="dev", rama_prod="main", ramas=(proyectos.Rama("dev"), proyectos.Rama("main")))
+    pr = {"url": "https://github.com/a/fime/pull/3", "state": "open", "base": "main"}
+    monkeypatch.setattr(ajustes.proyectos, "cargar_proyectos", lambda *a, **k: {"fime": p})
+    monkeypatch.setattr(ajustes, "solicitudes", lambda *a, **k: {"requests": [{"id": "t1", "prs": [pr], "awaiting": None}]})
+    monkeypatch.setattr(ajustes, "job_correr", lambda *a, **k: True)
+    llamadas = []
+    monkeypatch.setattr(ajustes.entrega, "mergear", lambda *a, **k: llamadas.append(k) or {"branch_deleted": False})
+    with pytest.raises(ajustes.SinPermiso):
+        ajustes.merge_solicitud(tmp_path, {}, CONFIG, "fime", "t1", puede_prod=False)
+    pr["base"] = ""                                                              # GitHub no dijo la base: `mergear` rechaza igual la de produccion
+    ajustes.merge_solicitud(tmp_path, {}, CONFIG, "fime", "t1", puede_prod=False)
+    assert llamadas[0]["permitidas"] == ("dev",) and llamadas[0]["rama_prod"] == ""
+    pr["base"] = "main"
+    ajustes.merge_solicitud(tmp_path, {}, CONFIG, "fime", "t1")
+    assert "main" in llamadas[1]["permitidas"]

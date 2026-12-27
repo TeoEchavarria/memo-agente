@@ -114,7 +114,7 @@ def proximo_horario(horarios: list[str], ahora: datetime) -> datetime | None:
 
 def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahora_fn=None, vueltas: int | None = None, parar=None) -> None:
     """Vive para siempre: cada `poll_segundos` revisa que job toca (cron de su `schedule`, horarios de Memo o 'Run now')."""
-    from . import declaracion, runner
+    from . import cartografo, declaracion, runner
     tz = ZoneInfo(cfg.zona)
     ahora_fn = ahora_fn or (lambda: datetime.now(tz))
     estado = runner.Estado(cfg)
@@ -155,6 +155,9 @@ def bucle_jobs(cfg: Config, api: MemoAPI, pol: Politica, dormir=time.sleep, ahor
                 if ped.get("sync"):                                                # solo poner al dia las fuentes (el Refresh de la interfaz)
                     if parar is not None:
                         _sincronizar_fuentes(cfg)
+                    continue
+                if ped.get("flow"):                                                # Build map / Break down de la pestaña Flows
+                    cartografo.atender(cfg, api, pol, pid, ped)
                     continue
                 clave = str(ped.get("job", ""))
                 if clave in validos:
@@ -211,9 +214,21 @@ def _sincronizar_fuentes(cfg: Config) -> None:
             f.sincronizar()
             if hasattr(f, "vigilar_conflictos"):                                   # un PR entregado con merge conflict vuelve a la cola para resolverse en su rama
                 f.vigilar_conflictos()
+            if hasattr(f, "vigilar_dependencias"):                                 # se fusiono lo que otro ticket esperaba (`Depends on #12`): ya puede empezar
+                f.vigilar_dependencias()
         except Exception as e:  # noqa: BLE001 - el error ya queda en la fuente; las demas siguen
             log.warning("no pude sincronizar %s: %s", getattr(f, "id", "?"), e)
     _sincronizar_config(cfg)
+    _sincronizar_mapas(cfg)
+
+
+def _sincronizar_mapas(cfg: Config) -> None:
+    """Los PR fusionados o cerrados pasan al mapa de cada programa, y se marca lo que cambio por fuera del agente. Sin tokens."""
+    from . import cartografo, flujo
+    try:
+        cartografo.poner_al_dia(cfg, lambda p: flujo._token(cfg, p))
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude poner al dia los mapas: %s", e)
 
 
 def _sincronizar_config(cfg: Config) -> None:

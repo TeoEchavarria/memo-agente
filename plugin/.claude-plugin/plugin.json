@@ -1,0 +1,9 @@
+{
+  "name": "memo",
+  "version": "0.1.0",
+  "description": "Hand work to memo-agente from Claude Code: each ticket runs in its own clean session, two at a time, and this session only gets the result.",
+  "author": { "name": "memo-agente" },
+  "homepage": "https://github.com/TeoEchavarria/memo-agente",
+  "repository": "https://github.com/TeoEchavarria/memo-agente",
+  "license": "Apache-2.0"
+}

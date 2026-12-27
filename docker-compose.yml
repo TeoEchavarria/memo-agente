@@ -3,7 +3,7 @@
 # .env del servidor y el GITHUB_TOKEN de la cuenta bot (nunca tokens personales). Los PR dicen "Pedido por: @owner".
 services:
   agente:
-    build: .
+    build: {context: ., args: {VERSION: "${VERSION:-}"}}
     image: memo-agente:local
     container_name: memo-agente
     env_file: .env
@@ -34,7 +34,7 @@ services:
   # Guarda lo que se edita en la interfaz (conexiones, jobs, skills, MCP, archivos, catalogo) y reenvia Memo en solo lectura.
   # No publica puertos: solo nginx (servicio `ui`) le habla.
   ajustes:
-    build: .
+    build: {context: ., args: {VERSION: "${VERSION:-}"}}
     image: memo-agente:local
     profiles: [ui]
     container_name: memo-ajustes
@@ -45,6 +45,7 @@ services:
       MEMO_TOKEN: ${MEMO_TOKEN:-}
       UI_HOSTS: ${UI_HOSTS:-}
       UI_SOLO_LECTURA: ${UI_SOLO_LECTURA:-}
+      BUGS_REPO: ${BUGS_REPO:-}            # owner/name donde caen los reportes de bug de la interfaz
       WORKDIR: /work
     volumes:
       - ajustes:/ajustes

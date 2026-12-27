@@ -197,10 +197,17 @@ def test_el_agente_recorre_la_epica_en_orden_valida_cada_entrega_y_termina(tmp_p
     epica, hijas = _epica_con_hijas(p, f, n=3, tope=5.0)
     entregadas = []
     corridas = _correr_hasta_que_pare(tmp_path, gh, 0.5, entregadas)
-    assert [x for x in entregadas if x[0] == "entregada"] == [("entregada", f"[fime] Tarea {k}") for k in (1, 2, 3)]               # en orden, una por corrida
+    assert [x for x in entregadas if x[0] == "entregada"] == [("entregada", f"[fime] Tarea {k}") for k in (1, 2, 3)]               # en orden, de una en una
     assert [x[1] for x in entregadas if x[0] == "validada"] == [f"[fime] Tarea {k}" for k in (1, 2, 3)]
-    assert all(p.items[h]["estado"] == "Done" for h in hijas) and corridas == 3 and p.items[epica]["estado"] == "Backlog"   # la epica misma no se toca
+    assert all(p.items[h]["estado"] == "Done" for h in hijas) and corridas == 1 and p.items[epica]["estado"] == "Backlog"   # la epica misma no se toca
     assert not (f.cfg.workdir / "autopilot-cadena.json").exists()                                                             # tanda terminada: sin contador colgado
+
+
+def test_con_un_ticket_a_la_vez_la_epica_va_una_tarea_por_corrida(tmp_path, gh):
+    p, f = gh
+    _, hijas = _epica_con_hijas(p, f, n=3, tope=5.0)
+    (f.cfg.ajustes_dir / "agente-config.json").write_text(json.dumps({"tickets_a_la_vez": 1}))
+    assert _correr_hasta_que_pare(tmp_path, gh, 0.5, []) == 3 and all(p.items[h]["estado"] == "Done" for h in hijas)
 
 
 def test_el_agente_se_detiene_al_llegar_al_tope_de_la_epica_y_lo_deja_dicho(tmp_path, gh):
