@@ -102,11 +102,12 @@ def pasos_por_persona(d: Path, work: Path, ps) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for p in ps:
         m = _dibujo(*_base(d, work, p.id))
-        quien = encargados(d, p, m)
+        quien, areas = encargados(d, p, m), {a["id"]: a["name"] for a in m.get("areas", [])}
         for padre, g in M.grafos(m):
             for s in g["steps"]:
                 if s["id"] in quien and quien.get(padre) != quien[s["id"]]:
-                    out.setdefault(quien[s["id"]], []).append({"project": p.id, "step": s["id"], "name": s["name"]})
+                    area = areas.get((M.buscar(m, padre)[2] if padre else s).get("area"))
+                    out.setdefault(quien[s["id"]], []).append({"project": p.id, "step": s["id"], "name": s["name"], **({"area": area} if area else {})})
     return out
 
 
@@ -121,7 +122,7 @@ def vista(d: Path, work: Path, p) -> dict:
         generales = [i for i in tocados if any(s["id"] == i for s in dib["steps"])]
         runs.append({**{k: it.get(k) for k in ("id", "task", "title", "date", "state", "outside", "prs", "summary", "updated", "reason", "by")},
                      "touched": tocados, "next": M.siguientes(dib, generales), "path": M.camino(dib, generales), "changes": M.describir(m, it.get("ops", [])) if it.get("state") in ("open", "local") else []})
-    return {"project": p.id, "exists": bool(dib["steps"]), "steps": dib["steps"], "edges": dib["edges"], "detail": dib["detail"], "base": m, "runs": runs, "stale": g["stale"],
+    return {"project": p.id, "exists": bool(dib["steps"]), "areas": dib.get("areas", []), "steps": dib["steps"], "edges": dib["edges"], "detail": dib["detail"], "base": m, "runs": runs, "stale": g["stale"],
             "updated": g.get("updated"), "corrections": [{"at": l.get("at"), "by": l.get("by", ""), "changes": l.get("changes", [])} for l in lotes][-10:],
             "repos": {r.alias: {"repo": r.repo, "ref": g["commits"].get(r.alias) or r.rama_base} for r in p.repos},
             "job": _trabajo(d, work, p.id, g.get("job")), "blocked": _bloqueo(d, work), "people": personas(d, p), "owners": encargados(d, p, dib)}
@@ -189,7 +190,7 @@ def ticket(d: Path, work: Path, p, cuerpo: dict, largo: int) -> dict:
         partes.append("The program should work this way. Change the CODE so it matches the new diagram; the changes are:\n" + "\n".join(f"- {c}" for c in cambios))
         if texto:
             partes.append(texto)
-        diagramas = ["**Before**\n```mermaid\n" + M.a_mermaid(m, tocados) + "\n```", "**After**\n```mermaid\n" + M.a_mermaid(nuevo, ids) + "\n```"]
+        diagramas = ["**Before**\n```mermaid\n" + M.a_mermaid(M.recortar(m, tocados), tocados) + "\n```", "**After**\n```mermaid\n" + M.a_mermaid(M.recortar(nuevo, ids), ids) + "\n```"]
     else:
         x = M.buscar(m, paso)
         if x is None:
@@ -200,7 +201,7 @@ def ticket(d: Path, work: Path, p, cuerpo: dict, largo: int) -> dict:
         titulo = str(cuerpo.get("title") or "").strip() or f"{x[2]['name']}: {' '.join(texto.split())}"
         partes.append(texto)
         partes.append(f"**Where:** the step “{x[2]['name']}” of the program's flow" + (f" (inside “{M.nombre(m, x[0])}”)" if x[0] else "") + (f". {x[2]['note']}" if x[2]["note"] else "."))
-        diagramas = ["```mermaid\n" + M.a_mermaid(m, tocados, con_detalle=bool(x[0])) + "\n```"]
+        diagramas = ["```mermaid\n" + M.a_mermaid(M.recortar(m, tocados), tocados, con_detalle=bool(x[0])) + "\n```"]
     lugares = []
     for i in tocados:
         for a in M.buscar(m, i)[2].get("anchors", []):

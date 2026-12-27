@@ -6,6 +6,10 @@ server {
     listen 80;
     server_name _;
     disable_symlinks on;                        # el agente no puede apuntar fuera del volumen con un enlace
+    # Todas las cabeceras van aqui: un `add_header` dentro de una `location` anula las del servidor (la pagina quedaba sin CSP).
+    # Las `location` solo cambian $cache; vacio = no se manda.
+    set $cache "";
+    add_header Cache-Control $cache always;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
     add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'" always;
@@ -15,7 +19,7 @@ server {
         root /usr/share/nginx/html;
         index index.html;
         try_files $uri /index.html;
-        add_header Cache-Control "no-cache" always;
+        set $cache "no-cache";
     }
 
     # --- el servicio `ajustes`: conexiones, jobs, skills y MCP (escrituras con cabecera propia) y Memo en solo lectura
@@ -62,9 +66,9 @@ server {
     }
 
     # --- estado del worker, solo lectura (los archivos de los volumenes pasan por /api/settings/catalog)
-    location = /files/latido            { alias /work/latido;           default_type text/plain; add_header Cache-Control "no-store" always; }
-    location = /files/jobs-estado.json  { alias /work/jobs-estado.json; default_type application/json; add_header Cache-Control "no-store" always; }
-    location = /files/conexiones.json   { alias /work/conexiones.json;  default_type application/json; add_header Cache-Control "no-store" always; }
+    location = /files/latido            { alias /work/latido;           default_type text/plain; set $cache "no-store"; }
+    location = /files/jobs-estado.json  { alias /work/jobs-estado.json; default_type application/json; set $cache "no-store"; }
+    location = /files/conexiones.json   { alias /work/conexiones.json;  default_type application/json; set $cache "no-store"; }
 
     # --- todo lo demas de /api y /files no existe
     location /api/   { return 404; }

@@ -36,10 +36,12 @@ window.addEventListener("hashchange", route);
 /* Scope selector (C3): hidden when only "All teams" exists (no equipos.json). Changing it repaints the page without reloading. */
 function setScope(id) {
   SCOPE = id;
+  $("#scope").value = id;
   try { localStorage.setItem("memo.scope", id); } catch { /* sin storage */ }
   if (/[?&]scope=/.test(location.hash)) location.hash = location.hash.replace(/([?&]scope=)[^&]*/, "$1" + encodeURIComponent(id));
   else route();
 }
+document.addEventListener("click", (ev) => { const a = ev.target.closest("[data-scope]"); if (a) { ev.preventDefault(); setScope(a.dataset.scope); } });      // sin onclick en el HTML: la CSP lo bloquea
 function drawScope() {
   const ag = $("#agent-id");
   if (ag && AGENT && AGENT.id) { ag.textContent = "agent: " + AGENT.id; ag.title = "Aliases: " + (AGENT.aliases || []).join(", "); ag.hidden = false; }

@@ -168,6 +168,7 @@ def crear(cfg, pol, p, agente, usd: float, titulos: list[str] | None = None, tok
     def poner(d: dict) -> None:
         quedan = {x["id"] for x in g["steps"]} - set(d["stale"])
         d.update(v=1, steps=g["steps"], edges=g["edges"], detail={k: v for k, v in d["detail"].items() if k in quedan}, commits=commits, stale=[], updated=ahora())
+        d.pop("areas", None)                                         # un dibujo nuevo es de un solo nivel: el agente todavia no reparte en areas
         d.pop("history", None)                                       # se cruza con los pasos de este mapa
     _modificar(cfg.workdir, p.id, poner)
     _historial_seguro(cfg, p)

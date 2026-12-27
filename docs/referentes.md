@@ -23,6 +23,7 @@ Ideas, sin copiar código ni recursos; el lienzo y el trazado (`ui/flows.js`) so
 
 ### El lienzo y las pantallas de Jobs
 Se miraron capturas de la documentación pública de Microsoft Learn (2026-12-26). Todo lo dibujado es propio (`ui/canvas.js`, `ui/styles.css`): ni iconos, ni logos, ni código suyo.
+- **Dagster** (grafo de assets con cientos de nodos, https://dagster.io/blog/scaling-dag-visualization) y **modelo C4** (niveles de detalle): grupos que se abren en vez de dibujar todo, y buscar para llegar. Solo la idea.
 - **Azure Logic Apps** (diseñador e historial de ejecuciones, https://learn.microsoft.com/azure/logic-apps/view-workflow-status-run-history): tarjeta con icono de color según el tipo,
   insignia de estado con duración en la esquina, flechas en ángulo recto, **+** sobre la flecha para insertar un paso y panel lateral con el detalle de lo elegido.
 - **Databricks Jobs** (https://learn.microsoft.com/azure/databricks/jobs/monitor): detalle de un run en *Graph · Timeline · List*, y la matriz de runs (barra de duración arriba, un cuadro por task debajo, lo fallido rayado).
