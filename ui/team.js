@@ -45,6 +45,8 @@ async function pageTeam(query) {
       <a class="tm-tt" href="${esc(link(t))}">${esc(String(t.title || t.id).replace(/^\[[^\]]+\]\s*/, ""))}</a>
       <span class="tm-meta">${t.pr ? `<a class="chip mono" href="${esc(t.pr)}" target="_blank" rel="noopener noreferrer" title="Open the pull request">PR</a>` : ""}<span class="est ${kind}">${esc(t.state || "")}</span><span class="muted small ${t.alert ? "tm-late" : ""}" title="Time in this state">${age(t.days)}${t.alert ? " (late)" : ""}</span></span></li>`;
   };
+/* In a big program the steps of one area go in one chip: fifteen loose names do not say what a person does. */
+const tmSteps = (steps) => { const by = {}, out = []; steps.forEach((s) => { const k = s.area && s.project + "|" + s.area; if (!k) out.push(s); else if (by[k]) { by[k].all.push(s.name); by[k].name = `${s.area} (${by[k].all.length} steps)`; } else out.push(by[k] = { ...s, all: [s.name] }); }); return out; };
   const loadBar = (ts) => {
     const segs = TM_ORDER.map(([k, label, kind]) => ({ label, kind, c: ts.filter((t) => t.key === k).length })).filter((s) => s.c);
     return ts.length ? `<div class="tm-bar" role="img" aria-label="${esc(segs.map((s) => `${s.c} ${s.label}`).join(", "))}">${segs.map((s) => `<span class="${s.kind || "idle"}" style="flex:${s.c}" title="${s.c} ${esc(s.label)}"></span>`).join("")}</div>
@@ -59,7 +61,7 @@ async function pageTeam(query) {
       <header><span class="tm-av">${esc(initials(p.name || p.login))}</span><div class="tm-who"><b>${esc(p.name || p.login)}</b><span class="muted small">${esc(p.role || "member")}</span></div><span class="est ${status[1]}">${status[0]}</span></header>
       ${loadBar(ts)}
       <div class="tm-stats"><span><b>${ts.length}</b> active</span><span><b>$${Number(p.usd || 0).toFixed(2)}</b> agent</span><span><b>${p.runs || 0}</b> run${p.runs === 1 ? "" : "s"}</span></div>
-      ${(p.steps || []).length ? `<div class="tm-steps"><span class="muted small">In charge of</span>${p.steps.map((s) => `<a class="chip" href="#/projects/${encodeURIComponent(s.project)}?flow=${encodeURIComponent(s.step)}" title="Open it in the flow of ${esc(s.project)}">${esc(s.name)}</a>`).join("")}</div>` : ""}
+      ${(p.steps || []).length ? `<div class="tm-steps"><span class="muted small">In charge of</span>${tmSteps(p.steps).map((s) => `<a class="chip" href="#/projects/${encodeURIComponent(s.project)}?flow=${encodeURIComponent(s.step)}" title="${esc(s.all ? s.all.join(", ") : `Open it in the flow of ${s.project}`)}">${esc(s.name)}</a>`).join("")}</div>` : ""}
       ${ts.length ? `<ul class="tm-tasks">${shown.map(taskRow).join("")}</ul>` : '<p class="muted small tm-empty">Nothing active. Free to take work.</p>'}
       ${more > 0 ? `<button type="button" class="tm-more" data-more="${esc(p.login)}">Show ${more} more</button>` : open && ts.length > TM_MAX ? `<button type="button" class="tm-more" data-more="${esc(p.login)}">Show less</button>` : ""}
       ${bl ? `<p class="muted small tm-bl">${bl} in backlog</p>` : ""}</article>`;

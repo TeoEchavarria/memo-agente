@@ -4,8 +4,9 @@ Se llama `mapa` porque `flujo` ya nombra el proceso del agente y las ramas. Un m
   step   {id, name, kind, note, anchors: [{repo, file, symbol, line}]}      `anchors` lo ata al codigo
   edge   {from, to, label}
   detail {<id de un paso>: {"steps", "edges"}}                              solo los pasos que alguien pidio desmenuzar
+Un programa que no cabe en un dibujo trae ademas `areas` [{id, name, note}] y cada paso general dice la suya en `area`: el tope de pasos pasa a ser por area.
 Todo cambio es una lista de operaciones (`ops`), venga del agente o de una persona: lo que no se nombra conserva su id y su sitio.
-  {"op": "step", id, in?, name?, kind?, note?, anchors?}   agrega el paso o cambia solo esos campos (`in`: dentro del desglose de ese paso)
+  {"op": "step", id, in?, area?, name?, kind?, note?, anchors?}   agrega el paso o cambia solo esos campos (`in`: dentro del desglose de ese paso)
   {"op": "remove_step", id} · {"op": "edge", from, to, label?} · {"op": "remove_edge", from, to}
 Las claves van en ingles porque son las mismas de la API y de la interfaz. Ver `docs/flows.md`."""
 from __future__ import annotations
@@ -16,6 +17,7 @@ import re
 TIPOS = ("start", "step", "decision", "data", "external", "end")
 IDEAL, IDEAL_DETALLE = 7, 8                 # lo que se le pide al agente
 TOPE, TOPE_DETALLE, TOPE_PERSONA = 9, 10, 16       # lo que se acepta (una persona puede pasarse un poco)
+TOPE_AREAS = 24                             # con mas, el primer nivel tampoco se lee de un vistazo
 MAX_ANCLAS, MAX_OPS = 6, 40
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}(?:\.[a-z0-9][a-z0-9_-]{0,40})?")
 _ARCHIVO = re.compile(r"[\w@+.()\[\] -]+(?:/[\w@+.()\[\] -]+)*/?")
@@ -106,6 +108,18 @@ def siguientes(m: dict, tocados: list[str]) -> list[str]:
     return [i for i in orden(m) if i not in ts and any(e["to"] == i and e["from"] in ts for e in m["edges"])]
 
 
+def recortar(m: dict, ids) -> dict:
+    """El mapa con solo las areas de esos pasos (los internos cuentan por su paso general). Sin areas, el mapa entero: un ticket no puede llevar cien cajas."""
+    if not m.get("areas"):
+        return m
+    generales = {(x[0] or x[2]["id"]) for x in (buscar(m, i) for i in ids) if x}
+    suyas = {p.get("area") for p in m["steps"] if p["id"] in generales}
+    pasos = [p for p in m["steps"] if p.get("area") in suyas]
+    quedan = {p["id"] for p in pasos}
+    return {"areas": [a for a in m["areas"] if a["id"] in suyas], "steps": pasos, "edges": [e for e in m["edges"] if e["from"] in quedan and e["to"] in quedan],
+            "detail": {k: g for k, g in m.get("detail", {}).items() if k in quedan}}
+
+
 def camino(m: dict, ids: list[str]) -> str:
     """`Scraping → Cleaning`: los pasos generales nombrados, en el orden de la cadena."""
     return " → ".join(nombre(m, i) for i in orden(m) if i in set(ids))
@@ -114,8 +128,16 @@ def camino(m: dict, ids: list[str]) -> str:
 # ------------------------------------------------------------------ validar
 def validar(m: dict, tope: int = TOPE, tope_detalle: int = TOPE_DETALLE) -> None:
     vistos: set[str] = set()
+    areas = [a["id"] for a in m.get("areas", [])]
+    if len(areas) > TOPE_AREAS or len(set(areas)) != len(areas):
+        raise ErrorMapa(f"Too many areas ({len(areas)}), or two with the same id.")
     for padre, g in grafos(m):
         n = len(g["steps"])
+        if areas and not padre:                                      # el tope es por area: es lo que se dibuja junto
+            por_area = [p.get("area") for p in g["steps"]]
+            if any(a not in areas for a in por_area):
+                raise ErrorMapa("Every step must belong to an area of the map.")
+            n = max(map(por_area.count, areas))
         if n > (tope_detalle if padre else tope):
             raise ErrorMapa(f"Too many steps ({n}): keep the map simple and break down only the step you need.")
         propios = set()
@@ -199,8 +221,10 @@ def _op(m: dict, op: dict, marcar: bool) -> None:
             raise ErrorMapa(f"The step {padre} is not broken down.")
         if "name" not in campos:
             raise ErrorMapa("A new step needs a name.")
-        g = m["detail"][padre] if padre else m
-        g["steps"].append({"id": i, "name": campos["name"], "kind": campos.get("kind", "step"), "note": campos.get("note", ""), "anchors": campos.get("anchors", []),
+        g, area = m["detail"][padre] if padre else m, str(op.get("area") or "")
+        if m.get("areas") and not padre and area not in {a["id"] for a in m["areas"]}:
+            raise ErrorMapa("Every step must belong to an area of the map.")
+        g["steps"].append({"id": i, **({"area": area} if m.get("areas") and not padre else {}), "name": campos["name"], "kind": campos.get("kind", "step"), "note": campos.get("note", ""), "anchors": campos.get("anchors", []),
                            **({"change": "new"} if marcar else {})})
         return
     if tipo == "remove_step":
@@ -246,7 +270,7 @@ def _op(m: dict, op: dict, marcar: bool) -> None:
 def aplicar(m: dict, ops: list[dict], estricto: bool = True, marcar: bool = False) -> dict:
     """Un mapa NUEVO con los cambios. `estricto`: el primero invalido lanza ErrorMapa; si no, se salta. `marcar`: en vez de aplicarlos sin mas, cada paso o
     flecha lleva `change` (new | changed | removed), y lo que se quita sigue ahi: asi se dibuja un PR que aun no se fusiona."""
-    out = copy.deepcopy({"steps": m.get("steps", []), "edges": m.get("edges", []), "detail": m.get("detail", {})})
+    out = copy.deepcopy({"steps": m.get("steps", []), "edges": m.get("edges", []), "detail": m.get("detail", {}), **({"areas": m["areas"]} if m.get("areas") else {})})
     for op in ops if isinstance(ops, list) else []:
         try:
             if not isinstance(op, dict):
@@ -288,7 +312,8 @@ def describir(m: dict, ops: list[dict]) -> list[str]:
         if t == "step":
             antes = buscar(actual, str(op.get("id") or ""))
             if antes is None:
-                out.append(f"Add the step “{_texto(op.get('name'), 48)}”" + (f" inside {n(op['in'])}" if op.get("in") else ""))
+                out.append(f"Add the step “{_texto(op.get('name'), 48)}”" + (f" inside {n(op['in'])}" if op.get("in") else "")
+                           + next((f" in {a['name']}" for a in m.get("areas", []) if a["id"] == op.get("area")), ""))
             else:
                 p = antes[2]
                 if op.get("name") and _texto(op["name"], 48) != p["name"]:

@@ -18,6 +18,15 @@ Pestaña **Flows** de cada proyecto. Es la lógica interna del código traducida
 | Decir que el orden debería ser otro | *Edit flow* → cambia el dibujo → *Continue* → **The code should work this way** (ticket con el antes y el después) |
 | Corregir un dibujo equivocado | *Edit flow* → *Continue* → **Only the drawing is wrong** (al instante y sin tokens). Se puede deshacer |
 
+## Programas muy grandes: por áreas
+Un programa que no cabe en 7 pasos se abre por **áreas**, y nunca se dibujan todos los pasos juntos.
+
+1. **All areas**: una tarjeta por área. La tira de cuadritos son sus pasos: amarillo, tocado; rojo, falló; verde, pendiente en un PR; solo el borde, quizás desactualizado. En amarillo se ve por qué áreas pasó el último cambio; al apuntar un área salen todas sus conexiones.
+2. **Dentro de un área**: solo su flujo. *Comes from* y *Goes to* son las salidas a las demás; las que tocó el mismo cambio van marcadas.
+3. **Find a step or file** busca en todo el programa, también dentro de los pasos desmenuzados, y te lleva.
+
+En los datos son `areas` más un `area` en cada paso general, y el tope de pasos pasa a ser por área (hasta 24 áreas). **El agente todavía no reparte un programa en áreas**: hoy solo las trae el proyecto de ejemplo `mega-store`, y *Redraw* lo vuelve a dejar en un solo nivel. Para cargarlo: `docker compose --profile ui run --rm --no-deps agente python -m agente.demo_grande` (16 áreas, 121 pasos, 14 personas; no gasta tokens).
+
 ## Qué significa cada marca
 - **Amarillo**: lo tocó la iteración elegida. **Punteado amarillo**: lo que sigue justo después.
 - **Rojo**: las comprobaciones fallaron mientras se cambiaba ese paso.

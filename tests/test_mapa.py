@@ -414,3 +414,45 @@ def test_los_hilos_dicen_de_quien_son(srv):
         "actualizado": "2026-01-01T00:00:00", "url": "https://github.com/u/web/issues/1", "owner": "ana", "asignados": ["ana"]}}, "mensajes": {}}))
     r = c.get("/projects/web/requests").json()["requests"]
     assert [(x["owner"], x["owner_name"]) for x in r] == [("ana", "Ana")]
+
+
+def _con_areas(n=2, por=3):
+    pasos = [{"id": f"a{i}-{k}", "area": f"a{i}", "name": f"Paso {i}.{k}", "kind": "step", "note": "", "anchors": []} for i in range(n) for k in range(por)]
+    return {"areas": [{"id": f"a{i}", "name": f"Area {i}", "note": ""} for i in range(n)], "steps": pasos, "edges": [{"from": "a0-0", "to": "a0-1", "label": ""}, {"from": "a0-1", "to": "a1-0", "label": ""}], "detail": {}}
+
+
+def test_con_areas_el_tope_es_por_area():
+    M.validar(_con_areas(12, M.TOPE))                                      # 108 pasos en total, ninguna area pasada
+    with pytest.raises(M.ErrorMapa):
+        M.validar(_con_areas(2, M.TOPE + 1))
+    with pytest.raises(M.ErrorMapa):
+        M.validar(_con_areas(M.TOPE_AREAS + 1, 1))
+
+
+def test_un_paso_nuevo_dice_su_area_y_las_areas_no_se_pierden():
+    m = _con_areas()
+    n = M.aplicar(m, [{"op": "step", "id": "nuevo", "area": "a1", "name": "Nuevo"}])
+    assert n["areas"] == m["areas"] and n["steps"][-1]["area"] == "a1"
+    assert M.describir(m, [{"op": "step", "id": "nuevo", "area": "a1", "name": "Nuevo"}]) == ["Add the step “Nuevo” in Area 1"]
+    for mala in ({}, {"area": "otra"}):
+        with pytest.raises(M.ErrorMapa):
+            M.aplicar(m, [{"op": "step", "id": "x", "name": "X", **mala}])
+
+
+def test_el_ticket_solo_lleva_el_dibujo_de_las_areas_que_toca():
+    m = _con_areas(6, 5)
+    r = M.recortar(m, ["a0-1"])
+    assert {p["area"] for p in r["steps"]} == {"a0"} and r["edges"] == [{"from": "a0-0", "to": "a0-1", "label": ""}]
+    sin = {k: v for k, v in m.items() if k != "areas"}
+    assert M.recortar(sin, ["a0-1"]) is sin
+
+
+def test_el_proyecto_enorme_de_ejemplo_es_un_mapa_valido():
+    from datetime import datetime, timezone
+
+    from agente import demo_grande
+    m, duenos = demo_grande.mapa(datetime.now(timezone.utc))
+    M.validar(m)
+    ids = {p["id"] for p in m["steps"]}
+    assert len(m["areas"]) == 16 and len(ids) > 100 and set(duenos) == ids and len({a["repo"] for p in m["steps"] for a in p["anchors"]}) <= 8
+    M.validar(M.aplicar(m, m["runs"][0]["ops"]), M.TOPE_PERSONA, M.TOPE_PERSONA)
