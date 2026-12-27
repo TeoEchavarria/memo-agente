@@ -44,3 +44,24 @@ function cvPaint(frame, d, zoom) {
   [box.scrollLeft, box.scrollTop] = keep;
   return z;
 }
+/* The bar between a drawing and its panel: drag, arrow keys, or double-click to go back to `start`. The width goes to the parent as --side and is remembered in this
+   browser under `key`. `repaint` fits the drawing again. */
+const cvSplitBar = (id) => `<div class="cv-split" id="${id}" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Panel width" title="Drag to resize. Double-click to reset."></div>`;
+function cvSplit(bar, { key, start, min = 280 }, repaint) {
+  const cols = bar.parentElement, most = () => Math.max(min, Math.round((cols.clientWidth || 1600) * 0.6));      // 0 = drawn while hidden: keep the saved width
+  let w = start;
+  const put = (n) => { w = Math.round(Math.max(min, Math.min(most(), n))); cols.style.setProperty("--side", w + "px"); bar.setAttribute("aria-valuenow", w); bar.setAttribute("aria-valuemin", min); bar.setAttribute("aria-valuemax", most()); };
+  const set = (n) => { put(n); try { localStorage.setItem(key, w); } catch { /* sin storage */ } repaint(); };
+  let saved = 0;
+  try { saved = Number(localStorage.getItem(key)); } catch { /* sin storage */ }
+  put(saved || start);
+  bar.onpointerdown = (e) => {
+    if (e.button) return;
+    e.preventDefault(); bar.focus(); bar.setPointerCapture(e.pointerId); bar.classList.add("on");
+    const x = e.clientX, from = w;
+    bar.onpointermove = (m) => set(from + x - m.clientX);
+    bar.onlostpointercapture = () => { bar.onpointermove = bar.onlostpointercapture = null; bar.classList.remove("on"); };
+  };
+  bar.ondblclick = () => set(start);
+  bar.onkeydown = (e) => { const d = { ArrowLeft: 24, ArrowRight: -24 }[e.key]; if (d) { e.preventDefault(); set(w + d); } };
+}

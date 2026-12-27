@@ -67,6 +67,13 @@ async function page(hash, readOnly = false) {
   p.$('.rc-col[data-i="1"]').dispatchEvent(new p.w.MouseEvent("mouseover", { bubbles: true }));
   assert.ok(p.$("#rc-tip").textContent.includes("Failed") && p.$("#rc-tip").textContent.includes("write: Failed"));
 
+  // 3b. the panel width is changed with the keyboard, remembered, and shared by the job and its runs
+  const bar = p.$("#job-split");
+  bar.dispatchEvent(new p.w.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  assert.ok(bar.getAttribute("aria-valuenow") === "384" && p.w.localStorage.getItem("memo.job.side") === "384");
+  bar.dispatchEvent(new p.w.Event("dblclick"));
+  assert.strictEqual(bar.getAttribute("aria-valuenow"), "360");
+
   // 4. run detail: three views of the same run; the chosen task stays chosen
   p = await page("#/runs/j/r1");
   assert.strictEqual(p.d.querySelectorAll(".cv-card").length, 4, "a task the job no longer has still shows");

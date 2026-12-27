@@ -80,8 +80,9 @@ async function pageRun(key, id) {
     view.innerHTML = `<div id="run-page"><div class="page-head"><span class="icon-box">${ICON.jobs}</span><h1>${esc(j.nombre || key)}</h1><span class="muted mono">run ${esc(r.id)}</span>${runStatus(r.estado)}</div>
       ${r.error ? `<div class="errbox">${esc(r.error)}</div>` : ""}
       <div class="tabs" role="tablist">${[["graph", "Graph"], ["timeline", "Timeline"], ["list", "List"]].map(([v, l]) => `<button type="button" role="tab" data-tab="${v}" aria-selected="${tab === v}">${l}</button>`).join("")}</div>
-      <div class="job-layout"><div>${!ts.length ? empty("No tasks recorded", "") : tab === "graph" ? `<div class="cv-panel">${cvFrame("canvas")}</div>` : tab === "timeline" ? runBars(r, sel) + runEvents(r) : runList(ts, sel)}</div><aside class="side" id="side">${sel && ran[sel] ? taskResult(ran[sel], tasks.find((t) => t.key === sel)) : ""}${runFacts(r, j, key)}</aside></div></div>`;
+      <div class="job-layout"><div>${!ts.length ? empty("No tasks recorded", "") : tab === "graph" ? `<div class="cv-panel">${cvFrame("canvas")}</div>` : tab === "timeline" ? runBars(r, sel) + runEvents(r) : runList(ts, sel)}</div>${cvSplitBar("job-split")}<aside class="side" id="side">${sel && ran[sel] ? taskResult(ran[sel], tasks.find((t) => t.key === sel)) : ""}${runFacts(r, j, key)}</aside></div></div>`;
     const canvas = $("#canvas"), paint = () => { z = cvPaint(canvas, taskGraph(tasks, { sel, ran }), zoom); };
+    cvSplit($("#job-split"), { key: "memo.job.side", start: 360 }, () => { if (canvas) paint(); });
     if (canvas) paint();
     $("#run-page").onclick = (ev) => {                       // on the page itself, not on `view`: that one outlives it
       const b = ev.target.closest("[data-tab],[data-task],[data-z],[data-unsel]");
