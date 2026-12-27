@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,7 +59,7 @@ def leer_cache(workdir: Path | None, pid: str) -> dict | None:
 def escribir_cache(workdir: Path, pid: str, d: dict) -> None:
     r = ruta_cache(workdir, pid)
     r.parent.mkdir(parents=True, exist_ok=True)
-    tmp = r.with_name(r.name + f".{os.getpid()}.tmp")
+    tmp = r.with_name(r.name + f".{os.getpid()}-{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, r)
 

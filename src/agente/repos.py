@@ -5,10 +5,12 @@ El token de GitHub nunca va en la URL ni en los argumentos del proceso (se veria
 from __future__ import annotations
 
 import base64
+import functools
 import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .proyectos import Proyecto
@@ -47,6 +49,25 @@ def dir_proyecto(repos_dir: Path, p: Proyecto) -> Path:
     return repos_dir / (p.carpeta or p.id)
 
 
+_cerrojos: dict[str, threading.RLock] = {}
+_cerrojos_llave = threading.Lock()
+
+
+def cerrojo_de(repos_dir: Path, p: Proyecto) -> threading.RLock:
+    """Uno por clon: dos tickets del mismo repo (van en paralelo) no hacen `fetch` ni crean o quitan worktrees a la vez. Repos distintos no se esperan."""
+    with _cerrojos_llave:
+        return _cerrojos.setdefault(str(dir_proyecto(repos_dir, p)), threading.RLock())
+
+
+def _en_turno(fn):
+    @functools.wraps(fn)
+    def f(repos_dir: Path, p: Proyecto, *a, **k):
+        with cerrojo_de(repos_dir, p):
+            return fn(repos_dir, p, *a, **k)
+    return f
+
+
+@_en_turno
 def asegurar_clon(repos_dir: Path, p: Proyecto, token: str = "", remoto: str | None = None) -> Path:
     """Clona si no existe; si existe, trae lo ultimo de la rama base. `remoto` solo se cambia en pruebas."""
     destino = dir_proyecto(repos_dir, p)
@@ -59,6 +80,7 @@ def asegurar_clon(repos_dir: Path, p: Proyecto, token: str = "", remoto: str | N
     return destino
 
 
+@_en_turno
 def crear_worktree(repos_dir: Path, p: Proyecto, destino: Path, rama: str, desde: str | None = None, reutilizar: bool = False) -> Path:
     """Worktree nuevo en `destino` con la rama `claude/...` partiendo de `origin/<rama_base>` (o de `desde`).
     Con `reutilizar`, si ya hay un worktree en esa rama se conserva tal cual (una tarea que se reanudo tras una pregunta no pierde su trabajo)."""
@@ -78,6 +100,7 @@ def crear_worktree(repos_dir: Path, p: Proyecto, destino: Path, rama: str, desde
     return destino
 
 
+@_en_turno
 def quitar_worktree(repos_dir: Path, p: Proyecto, destino: Path) -> None:
     clon = dir_proyecto(repos_dir, p)
     try:
@@ -159,6 +182,7 @@ def abortar_fusion(worktree: Path) -> None:
         pass
 
 
+@_en_turno
 def worktree_lectura(repos_dir: Path, p: Proyecto, destino: Path, ref: str = "") -> Path:
     """Worktree desprendido (sin rama) en `origin/<rama_base>` (o en `ref`), para explorar sin riesgo de escribir en el clon."""
     clon = dir_proyecto(repos_dir, p)

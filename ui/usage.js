@@ -43,14 +43,16 @@ async function pageUsage() {
         ${meter("Last hour", c.ultima_hora?.tokens || 0, cf.tokens_hora)}${meter("Last 24 hours", c.ultimas_24h?.tokens || 0, cf.tokens_dia)}
         <p class="hint" style="margin:10px 0 0">${c.plan ? `Your Claude plan limit was reached. The agent waits for the reset${c.reanuda ? ` (around ${new Date(parseFecha(c.reanuda)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})` : ""} and then runs what is queued by itself.` : c.permitido ? "The agent is allowed to run." : `The agent is paused: ${esc(c.motivo || "limit reached")}.${esc(reanuda)} Raise the limit to continue now.`}</p>
         <form id="limits" class="row" style="gap:14px;flex-wrap:wrap;margin-top:12px">${num("tokens_hora", "Tokens per hour (0 = no limit)", cf.tokens_hora, 10000)}${num("tokens_dia", "Tokens per day (0 = no limit)", cf.tokens_dia, 50000)}${num("usd_corrida", "US$ per run", cf.usd_corrida, 0.5)}
+          <label class="field"><span>Tickets at the same time</span><input type="number" name="tickets_a_la_vez" min="1" max="4" step="1" value="${cf.tickets_a_la_vez || 1}" ${readOnly ? "disabled" : ""}></label>
           <button class="btn primary small" type="submit" ${readOnly ? "disabled" : ""}>Save limits</button></form>
+        <p class="hint" style="margin:8px 0 0">Tickets that run together share the “US$ per run”: one starts only if its whole size fits (XS up to $0.50, S $1, M $3, L $8). Two at a time also use up your Claude plan faster.</p>
         <p class="hint" style="margin:8px 0 0">These are the agent's own limits. The ones in Memo (Claude → Settings) only apply to Memo.</p></div>`;
       $("#limits").onsubmit = async (ev) => {
         ev.preventDefault();
         const f = ev.target.elements, btn = ev.target.querySelector("button");
         btn.disabled = true;
         try {
-          const r = await S.put("/agent/limits", { tokens_hora: f.tokens_hora.value, tokens_dia: f.tokens_dia.value, usd_corrida: f.usd_corrida.value });
+          const r = await S.put("/agent/limits", { tokens_hora: f.tokens_hora.value, tokens_dia: f.tokens_dia.value, usd_corrida: f.usd_corrida.value, tickets_a_la_vez: f.tickets_a_la_vez.value });
           toast(r.woken ? "Limits saved. The agent resumes now." : "Limits saved.");
           await drawBudget();
         } catch (e) { toast(e.message || "Could not save the limits."); btn.disabled = false; }

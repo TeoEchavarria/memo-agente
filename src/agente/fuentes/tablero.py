@@ -15,7 +15,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from .. import autopilot
+from .. import autopilot, dependencias
 from .base import ErrorFuente, Fuente
 from .estados import ABIERTOS, CERRADOS, PARA_EL_AGENTE, RESULTADOS, decision_de, resumen_de
 from ..ejecutor import detectar_limite_plan
@@ -168,11 +168,12 @@ class FuenteTablero(Fuente):
             loc = self.almacen.get(tid)
             titulo = self._titulo(it)
             dueno: dict = {"etiquetas": list(it.get("etiquetas") or [])}   # E1: `agente:<id>` dice que instancia lo trabaja
+            dueno["depende"] = dependencias.refs(it.get("cuerpo"), it.get("url"))      # `Depends on #12`: el orden (dependencias.py)
             if self.compartido:
                 dueno["asignados"] = list(it.get("asignados") or [])
             if ctx is not None:                                 # se recalcula en cada lectura: una reasignacion se ve en la siguiente
                 d = self._dueno(titulo, it.get("asignados"), ctx)
-                dueno = {"owner": d.owner, "owner_origen": d.origen, "asignados": list(it.get("asignados") or [])}
+                dueno.update(owner=d.owner, owner_origen=d.origen, asignados=list(it.get("asignados") or []))
             coms = self._coments(it) if self.compartido and nombre == en_curso else []
             libre = bool(coms) and caducado(coms, self.reclamo_minutos)   # E2: su instancia cayo
             if self.compartido:                                 # E3: quien lo tiene en curso (y su ultimo latido), para la interfaz
@@ -244,7 +245,15 @@ class FuenteTablero(Fuente):
                   and t.get("actualizado", "") < corte]
         if viejas:
             self.almacen.quitar(viejas)
-        self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura, estados=self._lista_estados()))
+        nombrados = {r for t in self.almacen.tareas().values() for r in t.get("depende") or []}
+        previas = {k: v for k, v in (self.almacen.meta().get("dependencias") or {}).items() if k in nombrados}       # lo que ya no sale en el tablero conserva lo ultimo que se supo
+        for it in items if nombrados else []:
+            ref = dependencias.clave(it.get("url"))
+            if ref in nombrados:
+                nombre = (it.get("estado") or "").strip().lower()
+                previas[ref] = {"id": self._tid(it["key"]), "hecho": nombre == hecho, "cerrado": bool(it.get("cerrado")), "razon": it.get("razon_cierre"),
+                                "sin_empezar": nombre in ("", "backlog", "todo", listo)}
+        self.almacen.modificar(lambda d: d["meta"].update(sincronizado=ahora(), error=None, lectura=lectura, estados=self._lista_estados(), dependencias=previas))
         return {"nuevas": nuevas, "descartadas": len(viejas)}
 
     def _coments(self, it: dict) -> list[dict]:
@@ -280,7 +289,8 @@ class FuenteTablero(Fuente):
             return {}
 
     def _hijas(self, cid: str, tareas: dict, fallos: dict) -> list[dict]:
-        return [{"id": t["id"], "estado": t["estado"], "awaiting": self._fila(t)["awaiting"], "fallos": int(fallos.get(t["id"], 0)), "gasto": float(t.get("gasto_usd") or 0),
+        hermanas = {dependencias.clave(t.get("url")) for t in tareas.values() if t.get("padre") == cid and t["estado"] not in autopilot.CERRADAS}
+        return [{"id": t["id"], "estado": t["estado"], "despues": bool(hermanas & set(t.get("depende") or [])), "awaiting": self._fila(t)["awaiting"], "fallos": int(fallos.get(t["id"], 0)), "gasto": float(t.get("gasto_usd") or 0),
                  "num": autopilot.numero(t.get("url")), "fuera": t["estado"] == "fuera"} for t in tareas.values() if t.get("padre") == cid]
 
     def _autopilot_liberar(self, lectura: str | None) -> None:
@@ -331,16 +341,23 @@ class FuenteTablero(Fuente):
         from .. import conflictos
         return conflictos.vigilar(self)
 
+    def vigilar_dependencias(self) -> list[str]:
+        """Los tickets que esperaban a otro (`Depends on #12`) y ya pueden empezar. Solo el agente."""
+        return dependencias.vigilar(self, PARA_EL_AGENTE)
+
     def pendientes(self) -> list[dict]:
         self.sincronizar()
         self.vigilar_conflictos()
         lectura = self.almacen.meta().get("lectura")
         self._autopilot_liberar(lectura)
+        dependencias.revisar(self, PARA_EL_AGENTE)
         mio = self._filtro_compartido()
         out = []
         for t in sorted(self.almacen.tareas().values(), key=lambda x: x.get("creado", "")):
             if t.get("estado") in PARA_EL_AGENTE and t.get("visto") == lectura:           # solo lo que el tablero devolvio en ESTA lectura
                 if mio is not None and not mio(t):
+                    continue
+                if t.get("espera"):                                                            # va despues de otro ticket que aun no se fusiona
                     continue
                 out.append({"id": t["id"], "titulo": t["titulo"], "notas": t.get("notas", ""), "estado": t["estado"], "accion": t.get("accion"),
                             "intentos": t.get("intentos", 0), "owner": t.get("owner"), "asignados": list(t.get("asignados") or []),
@@ -570,6 +587,7 @@ class FuenteTablero(Fuente):
                 "estado_tablero": self.estados[clave] if clave else t.get("estado_tablero"), "estado_tablero_clave": clave,
                 "estado_desde": t.get("estado_desde"), "pr": t.get("pr"), "iteracion": t.get("iteracion"),
                 "cerrado": bool(t.get("cerrado")), "conflicto": bool(t.get("conflicto")),
+                "depende": [dependencias.corta(r) for r in t.get("depende") or []], "espera": t.get("espera"),
                 # E3: quien lo tiene (reclamo vigente) y a quien pertenece (E1); solo con `compartido`
                 "compartido": self.compartido, "reclamado_por": t.get("reclamado_por"), "latido": t.get("latido"),
                 "motivo": t.get("motivo"), "de": t.get("de")}
@@ -712,7 +730,7 @@ class FuenteTablero(Fuente):
             elif nombre.lower() != hecho:
                 out.append({"id": tid, "titulo": self._titulo(it), "estado": "nueva" if nombre.lower() == listo else "fuera", "intentos": 0, "ultima_corrida": None,
                             "actualizado": None, "resumen": "", "awaiting": None, "prs": [], "pregunta": "", "url": it.get("url") or "", "nativo": nombre, **self._jerarquia(it), "iteracion": it.get("iteracion"),
-                            "cerrado": bool(it.get("cerrado"))})
+                            "cerrado": bool(it.get("cerrado")), "depende": [dependencias.corta(r) for r in dependencias.refs(it.get("cuerpo"), it.get("url"))], "espera": None})
         return out
 
     def filas_avance(self) -> list[dict]:

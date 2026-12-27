@@ -473,6 +473,8 @@ a.name-cell { color: var(--link); }
 .acts { display: flex; gap: 8px; flex-wrap: wrap; }
 .reply { display: flex; gap: 8px; align-items: flex-end; } .reply[hidden] { display: none; } .reply textarea { flex: 1 1 auto; min-height: 56px; }
 .req-sent { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; } .req-sent svg { width: 14px; height: 14px; }
+.est .spin { margin-right: 6px; }
+.budget form.row { display: flex; align-items: flex-end; } .budget form.row .field { margin: 0; } .budget form.row input { width: 150px; }
 .raise { display: grid; gap: 8px; margin-top: 8px; } .raise .acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; } .raise input.cap { width: 110px; }
 .ub { padding: 12px 14px 14px; display: grid; gap: 12px; }
 .conv { display: grid; gap: 6px; border-left: 2px solid var(--line); padding-left: 12px; }

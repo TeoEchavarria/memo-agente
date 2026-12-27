@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from . import autopilot, bugs, catalogo as CT, consulta, declaracion, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
+from . import autopilot, bugs, catalogo as CT, consulta, declaracion, dependencias, entrega, equipos, permisos, proyectos, repos, secretos, sesiones
 from . import jobs as J
 from . import github
 from .hilos import Hilos
@@ -398,7 +398,7 @@ def actividad(d: Path, env: dict, semillas: Path, sincronizar: bool = False, sco
                                  "last_run": t.get("ultima_corrida"), "updated": t.get("actualizado"), "summary": str(t.get("resumen") or "")[:300],
                                  "awaiting": t.get("awaiting") or {"espera_usuario": "pregunta", "necesita_ok": "aprobacion"}.get(t.get("estado")),
                                  "prs": [str(u) for u in (t.get("prs") or [])][:8], "question": str(t.get("pregunta") or "")[:400], "native": str(t.get("nativo") or ""), "spent": float(t.get("gasto") or 0),
-                                 "closed": bool(t.get("cerrado")), "resolving_conflict": bool(t.get("conflicto")), "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
+                                 "closed": bool(t.get("cerrado")), "resolving_conflict": bool(t.get("conflicto")), "after": [str(x) for x in t.get("depende") or []], "waiting": t.get("espera") or None, "content_id": str(t.get("contenido") or ""), "parent_content": str(t.get("padre") or ""), "children_total": int(t.get("hijos") or 0), "children_done": int(t.get("hijos_hechos") or 0),
                                  "url": str(t.get("url") or "") if str(t.get("url") or "").startswith("http") else "",
                                  # C4: estado del tablero (nombre configurado), desde cuándo y PR entregado
                                  "board_state": t.get("estado_tablero"), "board_key": t.get("estado_tablero_clave"),
@@ -667,14 +667,28 @@ def _ligar_epicas(out: list[dict]) -> None:
             r["children_total"] = max(r.get("children_total", 0), len(r["children"]))
 
 
-LIMITES_AGENTE = {"tokens_hora": (0, 5_000_000), "tokens_dia": (0, 20_000_000), "usd_corrida": (0.1, 20.0)}
+LIMITES_AGENTE = {"tokens_hora": (0, 5_000_000), "tokens_dia": (0, 20_000_000), "usd_corrida": (0.1, 20.0), "tickets_a_la_vez": (1, 4)}
 
 
 def limites_agente(d: Path, env: dict) -> dict:
     """Los topes de gasto del agente (tokens por hora y por dia, USD por corrida), lo gastado y si puede correr ahora. Es lo que el agente lee de
     `/ajustes/agente-config.json`: NO es la configuracion de Memo, que solo gobierna a Memo."""
     from .fuentes.local import Local
-    return Local(Path(env.get("WORKDIR", "/work")), d).config()
+    work = Path(env.get("WORKDIR", "/work"))
+    return {**Local(work, d).config(), "agent": _agente_vivo(work)}
+
+
+def _agente_vivo(work: Path) -> dict:
+    """Si el agente da señales: su latido (uno por vuelta del bucle) es reciente, o esta dentro de una corrida (el bucle no late mientras corre)."""
+    from datetime import datetime, timedelta, timezone
+    from .fuentes.local import leer_json
+    try:
+        visto = (work / "latido").stat().st_mtime
+    except OSError:
+        visto = 0.0
+    corte = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=65)).isoformat(timespec="seconds")
+    corriendo = any(isinstance(x, dict) and x.get("estado") == "en_curso" and x.get("inicio", "") >= corte for x in leer_json(work / "corridas.json", [])[-20:])
+    return {"alive": corriendo or time.time() - visto < 900, "running": corriendo, "seen": datetime.fromtimestamp(visto, timezone.utc).isoformat(timespec="seconds") if visto else None}
 
 
 def fijar_limites(d: Path, env: dict, semillas: Path, cuerpo: dict) -> dict:
@@ -708,7 +722,8 @@ def fijar_limites(d: Path, env: dict, semillas: Path, cuerpo: dict) -> dict:
 
 def _marcar_detenidas(d: Path, env: dict, out: list[dict]) -> None:
     """`stopped`: por que una solicitud que el agente debe trabajar NO avanza, para no dejar la etiqueta de la fuente (p. ej. «Needs info» cuando ya
-    contestaste). Tope de tokens alcanzado -> `budget` (con cuando se libera); ya tiene tu respuesta y no hay una corrida en marcha -> `queued`."""
+    contestaste). Va despues de otro ticket -> `waiting`; tope de tokens alcanzado -> `budget` (con cuando se libera); ya tiene tu respuesta y no hay una corrida
+    en marcha -> `queued`."""
     from datetime import datetime, timedelta, timezone
     from .fuentes.local import Local, leer_json
     work = Path(env.get("WORKDIR", "/work"))
@@ -719,7 +734,10 @@ def _marcar_detenidas(d: Path, env: dict, out: list[dict]) -> None:
     corte = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)).isoformat(timespec="seconds")
     corriendo = any(x.get("estado") == "en_curso" and x.get("inicio", "") >= corte for x in leer_json(work / "corridas.json", []))
     for r in esperando:
-        if c.get("plan"):                                            # el cupo del plan de Claude (5 h / semanal): no se arregla subiendo topes, se espera al reinicio
+        w = r.get("waiting") or ({"por": r["after"], "motivo": "The agent checks the order on its next read."} if r.get("after") and r["updated"] is None else None)
+        if w:                                                        # `Depends on #12`: no lo arregla ningun tope
+            r["stopped"] = {"kind": "waiting", "label": "Waiting for " + ", ".join(w["por"]), "reason": w["motivo"], "problem": bool(w.get("problema"))}
+        elif c.get("plan"):                                            # el cupo del plan de Claude (5 h / semanal): no se arregla subiendo topes, se espera al reinicio
             r["stopped"] = {"kind": "plan", "label": "Paused · plan limit", "reason": "Claude plan limit reached", "resume_at": c["plan"]["hasta"]}
         elif not c["permitido"]:
             ventana = c["ultima_hora"] if "hora" in c["motivo"] else c["ultimas_24h"]
@@ -751,7 +769,7 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
-                    "closed": bool(t.get("closed")), "resolving_conflict": bool(t.get("resolving_conflict")), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
+                    "closed": bool(t.get("closed")), "resolving_conflict": bool(t.get("resolving_conflict")), "after": t.get("after") or [], "waiting": t.get("waiting"), "content_id": t["content_id"], "parent_content": t["parent_content"], "children_total": t["children_total"], "children_done": t["children_done"],
                     "thread": {"messages": len(ms), "closed": bool(ms) and ms[-1].get("tipo") == "cierre"}})
     _ligar_epicas(out)
     for r in out:                                                   # ya contestaste: la pregunta de antes (que quedo como resumen) no debe seguir bajo el titulo
@@ -1091,6 +1109,9 @@ def _crear_en_github(d: Path, env: dict, semillas: Path, p, gh, titulo: str, tex
         if ep is None or not ep["content_id"]:
             raise ValueError("The parent must be an epic of this project.")
         padre = ep["content_id"]
+    antes = _refs_despues(cuerpo.get("after"), gh, p, r.repo)
+    if antes:
+        texto = f"{texto}\n\n{dependencias.linea(antes, r.repo)}".strip()
     full = _titulo_completo(p.id, r.alias if r.alias != p.alias_principal else None, talla, titulo)
     try:
         nueva = gh.crear_ticket(r.repo, full, texto, nombre_estado, padre)
@@ -1103,7 +1124,49 @@ def _crear_en_github(d: Path, env: dict, semillas: Path, p, gh, titulo: str, tex
     except (ValueError, Falta, OSError):
         despierta = False
     log.info("ticket #%s created in %s (%s)", nueva["number"], p.id, nombre_estado)
-    return {"ok": True, "id": nueva["id"], "number": nueva["number"], "url": nueva["url"], "woken": despierta}
+    return {"ok": True, "id": nueva["id"], "number": nueva["number"], "url": nueva["url"], "woken": despierta, "after": [dependencias.corta(x) for x in antes]}
+
+
+def _refs_despues(pedidos, gh, p, repo: str) -> list[str]:
+    """`after`: los tickets que van antes, por numero (`12`, `#12`, `owner/repo#12`) o por id. Deben estar en el tablero y ser del proyecto."""
+    from . import fuentes as F
+    if not pedidos:
+        return []
+    if not isinstance(pedidos, list) or len(pedidos) > dependencias.MAX_REFS:
+        raise ValueError(f"`after` must be a list of up to {dependencias.MAX_REFS} tickets.")
+    try:
+        items = {dependencias.clave(it.get("url")): gh._tid(it["key"]) for it in gh._items()}
+    except (F.ErrorFuente, httpx.HTTPError):
+        raise ValueError("Could not read the board to check the order.") from None
+    suyos = {r.repo.lower() for r in p.repos}
+    out: list[str] = []
+    for x in pedidos:
+        x = str(x).strip()
+        n = x.lstrip("#")
+        if n.isdigit():
+            cands = [c for c in items if c.endswith(f"#{n}") and c.rsplit("#", 1)[0] in suyos]
+            propio = f"{repo.lower()}#{n}"
+            ref = propio if propio in cands else cands[0] if len(cands) == 1 else ""
+            if len(cands) > 1 and not ref:
+                raise ValueError(f"There is a #{n} in several repositories: write it as owner/repo#{n}.")
+        else:
+            ref = next((c for c, tid in items.items() if x in (tid, c) or x.lower() == c), "")
+        if not ref or ref.rsplit("#", 1)[0] not in suyos:
+            raise ValueError(f"Ticket {x[:80]} is not on the board of this project.")
+        if ref not in out:
+            out.append(ref)
+    return out
+
+
+def _sin_ciclo(f, tid: str, texto: str) -> None:
+    """Al editar la descripcion: un ticket no puede terminar esperandose a si mismo."""
+    ts = f.almacen.tareas()
+    yo = dependencias.clave(ts[tid].get("url"))
+    grafo = {dependencias.clave(t.get("url")): t.get("depende") or [] for t in ts.values()}
+    grafo[yo] = dependencias.refs(texto, ts[tid].get("url"))
+    vuelta = dependencias.ciclo(grafo, yo)
+    if vuelta:
+        raise ValueError("Circular order: " + " → ".join(dependencias.corta(r) for r in vuelta) + ". One of them must go first.")
 
 
 def _fuente_de(d: Path, env: dict, semillas: Path, tid: str):
@@ -1166,6 +1229,7 @@ def editar_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str
         raise ValueError("This ticket has no [project] tag, so it cannot be edited from here.")
     alias = (sol.vista.alias if sol.vista and sol.repo_explicito else None)
     nuevo = _titulo_completo(sol.proyecto.id, alias, talla, titulo)
+    _sin_ciclo(f, tid, texto)
     _escribe(lambda: f.editar_ticket(tid, nuevo, texto), f)
     _pedir_sync(d)
     log.info("ticket %s edited", tid)
@@ -1222,6 +1286,8 @@ def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         raise ValueError("The size must be one of: xs, s, m, l.")
     if gh is not None:                                                  # con GitHub Projects el ticket nace como issue del repo, en el tablero
         return _crear_en_github(d, env, semillas, p, gh, titulo, texto, talla, cuerpo)
+    if cuerpo.get("after"):
+        raise ValueError("The order between tickets needs a GitHub Projects board.")
     dueno = next((f for f in lista if f.tipo == "google_tasks"), None)
     if dueno is None:
         raise ValueError("Connect Google Tasks first: new threads are created there.")

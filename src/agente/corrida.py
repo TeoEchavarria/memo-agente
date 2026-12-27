@@ -1,11 +1,14 @@
-"""Una corrida: lee las tareas pendientes, las trabaja una por una y reporta a Memo."""
+"""Una corrida: lee las tareas pendientes, las trabaja (dos a la vez, o las que diga `tickets_a_la_vez`) y reporta a la fuente."""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import logging
 import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,6 +23,9 @@ from .esquemas import ESQUEMA_RESULTADO, ESQUEMA_TRIAJE
 
 log = logging.getLogger("agente.corrida")
 MAX_CORTES = 3          # veces que una tarea puede quedar cortada por el presupuesto de la corrida antes de preguntarte (cada una se reintenta sola)
+MAX_A_LA_VEZ = 4        # el limite del plan de Claude es uno solo: mas juntos lo agotan antes
+RELEER_SEGUNDOS = 60    # con un sitio libre, cada cuanto se mira si entro un ticket nuevo
+ADMITE_SEGUNDOS = 1800  # pasado esto la corrida no lee tickets nuevos (una task de confianza tiene 1 h)
 MAX_FALLOS = 2          # tras esto se le avisa a Teo en vez de reintentar para siempre
 
 
@@ -60,6 +66,245 @@ def prompt_trabajo(t: dict, triaje: dict | None, sol: "proyectos.Solicitud | Non
     return base
 
 
+class _EnTurno:
+    """La fuente de tareas vista desde varios hilos: una llamada a la vez. Leer el tablero mientras otro ticket escribe su resultado mezclaria lo viejo con lo
+    nuevo (una pregunta recien hecha pareceria ya contestada). Lo largo, que es trabajar, no pasa por aqui."""
+
+    def __init__(self, api):
+        self._api, self._cerrojo = api, threading.RLock()
+
+    def __getattr__(self, nombre):
+        x = getattr(self._api, nombre)
+        if not callable(x):
+            return x
+
+        def llamar(*a, **k):
+            with self._cerrojo:
+                return x(*a, **k)
+        return llamar
+
+
+class _Presupuesto:
+    """Lo que queda de los `US$ per run`. Cada ticket aparta lo suyo al empezar, asi dos juntos no pasan el tope."""
+
+    def __init__(self, total: float):
+        self.total, self.gastado, self._apartado, self._cerrojo = total, 0.0, {}, threading.Lock()
+
+    def libre(self) -> float:
+        with self._cerrojo:
+            return self.total - self.gastado - sum(self._apartado.values())
+
+    def apartar(self, tid: str, usd: float) -> None:
+        with self._cerrojo:
+            self._apartado[tid] = usd
+
+    def ampliar(self, tid: str, hasta: float) -> float:
+        """La valoracion subio la talla: crece solo con lo que nadie tiene apartado. Devuelve el tope que le queda."""
+        with self._cerrojo:
+            suyo = self._apartado.get(tid, 0.0)
+            self._apartado[tid] = min(max(hasta, suyo), suyo + max(0.0, self.total - self.gastado - sum(self._apartado.values())))
+            return self._apartado[tid]
+
+    def cerrar(self, tid: str, usd: float) -> None:
+        with self._cerrojo:
+            self._apartado.pop(tid, None)
+            self.gastado += usd
+
+
+def _a_la_vez(corrida: dict) -> int:
+    """Cuantos tickets van juntos. Una fuente que no lo dice (Memo) trabaja de uno en uno."""
+    try:
+        return min(MAX_A_LA_VEZ, max(1, int(corrida.get("tickets_a_la_vez") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _encaje(cfg: Config, t: dict) -> tuple[bool, float]:
+    """(tiene proyecto, lo mas que gasta su talla). Sin proyecto se trabaja de uno en uno: esas tareas comparten carpeta."""
+    try:
+        sol = proyectos.resolver(t["titulo"], proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir))
+        if sol.proyecto is None and sol.origen_talla == "defecto":          # nadie le puso talla: puede usar lo que quede, como siempre
+            return False, float("inf")
+        return sol.proyecto is not None, float(proyectos.cargar_tallas(cfg.config_dir)[sol.talla].usd_max)
+    except Exception as e:  # noqa: BLE001 - ante la duda, solo
+        log.warning("no pude resolver %s: %s", t.get("id"), e)
+        return False, float("inf")
+
+
+class _Cola:
+    """Los tickets de una corrida: hasta `a_la_vez` juntos. Los hilos solo trabajan; empezar, llevar la cuenta y decidir si se sigue pasa siempre en el hilo de la
+    corrida, asi que los totales y los fallos no necesitan cerrojo."""
+
+    def __init__(self, cfg: Config, api, pol: Politica, sistema: str, cid: str, usd_corrida: float, a_la_vez: int):
+        self.cfg, self.pol, self.sistema, self.cid, self.a_la_vez = cfg, pol, sistema, cid, a_la_vez
+        self.api = _EnTurno(api) if a_la_vez > 1 else api
+        self.presupuesto = _Presupuesto(usd_corrida)
+        self.fallos = _leer_fallos(cfg)
+        self.tokens = self.cache = 0
+        self.usd = 0.0
+        self.hechas, self.errores, self.estado, self.plan = [], [], "ok", None
+        self.gasto_eq: dict[str, float] = {}
+        self.pausados: set[str] = set()
+        self.cola: list[dict] = []
+        self.vistas: set[str] = set()               # cada ticket corre una sola vez por corrida
+        self.activas: dict = {}                     # futuro -> {t, eq, con_proyecto, tope}
+        self.parar = False                          # no empieza ninguno mas; los que van, terminan
+        self.avisadas: set[str] = set()
+
+    # --- la cola
+    def anadir(self, tareas: list[dict]) -> None:
+        for t in tareas:
+            if t["id"] not in self.vistas:
+                self.vistas.add(t["id"])
+                self.cola.append(t)
+
+    def releer(self) -> None:
+        """Lo que entro al tablero mientras tanto (un ticket nuevo, o uno que esperaba a otro) no espera a que acabe toda la corrida."""
+        if self.parar:
+            return
+        try:
+            self.anadir(self.api.pendientes())
+        except Exception as e:  # noqa: BLE001 - sin tablero se sigue con lo que ya hay
+            log.warning("no pude releer la cola: %s", e)
+
+    def _cortar(self, motivo: str) -> None:
+        self.estado, self.parar = "recortada", True
+        _marcar_reanudar(self.cfg, motivo)
+
+    def _hay_paso(self) -> bool:
+        lim = limite_plan.activo(self.cfg.workdir)       # E4: propio o adoptado del tablero al sincronizar
+        if lim:
+            _publicar_limite(self.cfg, self.api)
+            self.plan = lim["hasta"]
+            log.info("limite del plan hasta %s: el resto de la cola espera al reinicio", self.plan)
+            self._cortar("limite del plan de Claude")
+        elif not _tope_ok(self.api):
+            log.info("tope alcanzado a mitad de corrida")
+            self._cortar("tope alcanzado a mitad de corrida")
+        elif self.presupuesto.gastado >= self.presupuesto.total:
+            self._cortar("presupuesto de la corrida agotado: sigue la cola")        # lo que queda en cola continua solo, sin esperar al siguiente horario
+        return not self.parar
+
+    def llenar(self, grupo: ThreadPoolExecutor) -> None:
+        """Empieza tickets mientras haya sitio."""
+        for t in list(self.cola):
+            if self.parar or len(self.activas) >= self.a_la_vez or not self._hay_paso():
+                return
+            con_proyecto, techo = _encaje(self.cfg, t) if self.a_la_vez > 1 else (True, float("inf"))
+            if not con_proyecto and any(not a["con_proyecto"] for a in self.activas.values()):
+                continue                                 # comparten carpeta: esta espera, las demas siguen
+            libre = self.presupuesto.libre()
+            if self.activas and libre < min(techo, self.presupuesto.total) - 1e-9:
+                self._avisar_presupuesto(t, techo, libre)
+                continue                                 # a medias no se empieza: cuando acabe la otra se ve cuanto queda
+            eq = _equipo_de(self.cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
+            salto = salto_por_modo(self.cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
+            if salto:
+                self.cola.remove(t)
+                log.info("tarea %s no se trabaja: %s", t.get("id"), salto)
+                continue
+            apartado_eq = sum(a["tope"] for a in self.activas.values() if a["eq"] == eq)
+            est = _estado_equipo(self.cfg, eq, self.gasto_eq.get(eq, 0.0) + apartado_eq)
+            if not est["permitido"]:                     # R7: se salta (queda para la siguiente corrida); los demas equipos siguen
+                self.cola.remove(t)
+                self.estado = "recortada"
+                self.pausados.add(est["motivo"])
+                log.info("tarea %s pendiente: %s", t.get("id"), est["motivo"])
+                continue
+            tope = min(libre, techo)
+            if est["restante"] is not None:
+                tope = min(tope, est["restante"])
+            self.cola.remove(t)
+            if not _reclamar(self.api, t, self.cid):     # E2: otra instancia lo tiene (reclamo vigente): no se gasta
+                continue
+            self.presupuesto.apartar(t["id"], tope)
+            if self.a_la_vez > 1:
+                t = {**t, "ampliar": functools.partial(self.presupuesto.ampliar, t["id"])}
+            self.activas[grupo.submit(self._uno, t, tope)] = {"t": t, "eq": eq, "con_proyecto": con_proyecto, "tope": tope}
+            if len(self.activas) > 1:
+                log.info("%d tickets a la vez", len(self.activas))
+
+    def _avisar_presupuesto(self, t: dict, techo: float, libre: float) -> None:
+        if t["id"] not in self.avisadas:
+            self.avisadas.add(t["id"])
+            eventos.emitir("talla", f"Waits for its turn: it may use up to US${min(techo, self.presupuesto.total):.2f} and this run has US${max(libre, 0):.2f} free. "
+                           "Raise “US$ per run” to run them together.", tarea=str(t["titulo"])[:80])
+
+    def _uno(self, t: dict, tope: float) -> dict:
+        try:
+            with _latiendo(self.api, t["id"]):
+                return _trabajar(self.cfg, self.api, self.pol, self.sistema, t, self.cid, tope)
+        finally:
+            _soltar(self.api, t["id"])
+
+    # --- al terminar uno
+    def cerrar(self, futuro) -> None:
+        a = self.activas.pop(futuro)
+        t, eq = a["t"], a["eq"]
+        try:
+            r = futuro.result()
+        except Exception as e:  # noqa: BLE001 - el otro ticket termina y la corrida se cierra con su gasto
+            log.exception("el ticket %s fallo", t["id"])
+            self.presupuesto.cerrar(t["id"], 0.0)
+            self.estado, self.parar = "error", True
+            self.errores.append(str(e)[:200])
+            return
+        self.presupuesto.cerrar(t["id"], r["usd"])
+        self.tokens, self.cache, self.usd = self.tokens + r["tokens"], self.cache + r["cache"], self.usd + r["usd"]
+        self.gasto_eq[eq] = self.gasto_eq.get(eq, 0.0) + r["usd"]
+        _anotar_coste(self.cfg, t, r, eq)
+        if hasattr(self.api, "anotar_gasto"):             # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
+            try:
+                self.api.anotar_gasto(t["id"], r["usd"])
+            except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
+                log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
+        self._anotar_resultado(t, r)
+
+    def _anotar_resultado(self, t: dict, r: dict) -> None:
+        cfg, fallos, titulo = self.cfg, self.fallos, t["titulo"][:40]
+        if r["error"] and (str(r["error"]).startswith(limite_plan.ETIQUETA) or limite_plan.activo(cfg.workdir)):   # se acabo el cupo del plan: no es culpa de la tarea
+            _publicar_limite(cfg, self.api)               # E4: se avisa a la otra instancia; la cola sigue sola tras el reinicio (`reanudar.json`)
+            self.errores.append(f"{titulo}: Claude plan limit reached; waiting for the reset")
+            self.plan = (limite_plan.activo(cfg.workdir) or {}).get("hasta") or "reset"
+            self._cortar("limite del plan de Claude")
+            return
+        clave_corte = f"{t['id']}#corte"
+        if r["error"] and "error_max_budget_usd" in str(r["error"]) and fallos.get(clave_corte, 0) + 1 < MAX_CORTES:
+            fallos[clave_corte] = fallos.get(clave_corte, 0) + 1         # se acabo el presupuesto de la corrida a mitad de tarea: NO es un fallo ni una pregunta,
+            self.errores.append(f"{titulo}: per-run budget used up; it continues in the next run ({fallos[clave_corte]}/{MAX_CORTES - 1})")
+            self.estado = "recortada"                                     # sigue en la siguiente corrida (que se pide sola); solo si se repite varias veces se te pregunta
+            _marcar_reanudar(cfg, "presupuesto de la corrida agotado a mitad de tarea")
+            return
+        fallos.pop(clave_corte, None)
+        if r["error"]:
+            self.errores.append(f"{titulo}: {r['error']}")
+            fallos[t["id"]] = fallos.get(t["id"], 0) + 1
+            if fallos[t["id"]] >= MAX_FALLOS:
+                _avisar_fallo(self.api, t, self.cid, r["error"])
+                fallos.pop(t["id"], None)
+        else:
+            fallos.pop(t["id"], None)
+            self.hechas.append(titulo)
+
+    def vaciar(self) -> None:
+        """Trabaja la cola hasta que no quede nada, o haya que parar."""
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(self.a_la_vez, thread_name_prefix="ticket") as grupo:
+            while True:
+                self.llenar(grupo)
+                if not self.activas:
+                    return
+                hay_sitio = self.a_la_vez > 1 and len(self.activas) < self.a_la_vez and not self.parar
+                listos, _ = wait(self.activas, timeout=RELEER_SEGUNDOS if hay_sitio else None, return_when=FIRST_COMPLETED)
+                for f in listos:
+                    self.cerrar(f)
+                if self.a_la_vez > 1:                    # de uno en uno: la lista de siempre, leida al empezar
+                    if time.monotonic() - t0 < ADMITE_SEGUNDOS:
+                        self.releer()
+                    elif not self.parar and self.cola:   # la task tiene un tiempo maximo: lo que falta sigue en otra corrida, sin cortar un ticket a la mitad
+                        self._cortar("la corrida lleva mucho: sigue la cola en otra")
+
+
 def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
     """Devuelve un resumen. Nunca lanza: un fallo se reporta en la corrida."""
     escribir_conexiones(cfg, pol)        # que la interfaz vea que conexiones hay (solo booleanos)
@@ -75,109 +320,36 @@ def correr(cfg: Config, api: MemoAPI, pol: Politica, disparador: str) -> dict:
         log.info("corrida omitida: %s", e)
         _marcar_reanudar(cfg, str(e))
         return {"estado": "omitida", "motivo": str(e)}
-    cid, usd_corrida = corrida["corrida_id"], float(corrida["usd_corrida"])
+    cid = corrida["corrida_id"]
     sistema = (cfg.prompts_dir / "sistema.md").read_text(encoding="utf-8")
-    fallos = _leer_fallos(cfg)
-    tokens = cache = 0
-    usd = 0.0
-    hechas, errores, estado = [], [], "ok"
-    gasto_eq: dict[str, float] = {}
-    pausados: set[str] = set()
-    plan = None
+    q = _Cola(cfg, api, pol, sistema, cid, float(corrida["usd_corrida"]), _a_la_vez(corrida))
     try:
         tareas = api.pendientes()
         if tareas and getattr(api, "tiene_memoria", True):
             memoria.bajar(api, cfg.memoria_dir)
-        for t in tareas:
-            lim = limite_plan.activo(cfg.workdir)       # E4: propio o adoptado del tablero al sincronizar
-            if lim:
-                _publicar_limite(cfg, api)
-                estado, plan = "recortada", lim["hasta"]
-                log.info("limite del plan hasta %s: el resto de la cola espera al reinicio", plan)
-                _marcar_reanudar(cfg, "limite del plan de Claude")
-                break
-            if not _tope_ok(api):
-                estado = "recortada"
-                log.info("tope alcanzado a mitad de corrida")
-                _marcar_reanudar(cfg, "tope alcanzado a mitad de corrida")
-                break
-            if usd >= usd_corrida:
-                estado = "recortada"
-                _marcar_reanudar(cfg, "presupuesto de la corrida agotado: sigue la cola")        # lo que queda en cola continua solo, sin esperar al siguiente horario
-                break
-            eq = _equipo_de(cfg, t)                      # C6: fijado al empezar la tarea (R4–R6)
-            salto = salto_por_modo(cfg, t, eq)           # C7: AGENTE_MODO sombra/personal
-            if salto:
-                log.info("tarea %s no se trabaja: %s", t.get("id"), salto)
-                continue
-            est = _estado_equipo(cfg, eq, gasto_eq.get(eq, 0.0))
-            if not est["permitido"]:                     # R7: se salta (queda para la siguiente corrida); los demas equipos siguen
-                estado = "recortada"
-                pausados.add(est["motivo"])
-                log.info("tarea %s pendiente: %s", t.get("id"), est["motivo"])
-                continue
-            tope = min(usd_corrida - usd, usd_corrida)
-            if est["restante"] is not None:
-                tope = min(tope, est["restante"])
-            if not _reclamar(api, t, cid):              # E2: otra instancia lo tiene (reclamo vigente): no se gasta
-                continue
-            try:
-                with _latiendo(api, t["id"]):
-                    r = _trabajar(cfg, api, pol, sistema, t, cid, tope)
-            finally:
-                _soltar(api, t["id"])
-            tokens, cache, usd = tokens + r["tokens"], cache + r["cache"], usd + r["usd"]
-            gasto_eq[eq] = gasto_eq.get(eq, 0.0) + r["usd"]
-            _anotar_coste(cfg, t, r, eq)
-            if hasattr(api, "anotar_gasto"):             # lo que costo cada tarea: el tope de una epica autonoma es la suma de sus hijas
-                try:
-                    api.anotar_gasto(t["id"], r["usd"])
-                except Exception as e:  # noqa: BLE001 - llevar la cuenta no debe romper la corrida
-                    log.warning("no pude anotar el gasto de %s: %s", t["id"], e)
-            if r["error"] and (str(r["error"]).startswith(limite_plan.ETIQUETA) or limite_plan.activo(cfg.workdir)):   # se acabo el cupo del plan: no es culpa de la tarea
-                _publicar_limite(cfg, api)               # E4: se avisa a la otra instancia; la cola sigue sola tras el reinicio (`reanudar.json`)
-                errores.append(f"{t['titulo'][:40]}: Claude plan limit reached; waiting for the reset")
-                estado, plan = "recortada", (limite_plan.activo(cfg.workdir) or {}).get("hasta") or "reset"
-                _marcar_reanudar(cfg, "limite del plan de Claude")
-                break
-            clave_corte = f"{t['id']}#corte"
-            if r["error"] and "error_max_budget_usd" in str(r["error"]) and fallos.get(clave_corte, 0) + 1 < MAX_CORTES:
-                fallos[clave_corte] = fallos.get(clave_corte, 0) + 1         # se acabo el presupuesto de la corrida a mitad de tarea: NO es un fallo ni una pregunta,
-                errores.append(f"{t['titulo'][:40]}: per-run budget used up; it continues in the next run ({fallos[clave_corte]}/{MAX_CORTES - 1})")
-                estado = "recortada"                                          # sigue en la siguiente corrida (que se pide sola); solo si se repite varias veces se te pregunta
-                _marcar_reanudar(cfg, "presupuesto de la corrida agotado a mitad de tarea")
-                continue
-            fallos.pop(clave_corte, None)
-            if r["error"]:
-                errores.append(f"{t['titulo'][:40]}: {r['error']}")
-                fallos[t["id"]] = fallos.get(t["id"], 0) + 1
-                if fallos[t["id"]] >= MAX_FALLOS:
-                    _avisar_fallo(api, t, cid, r["error"])
-                    fallos.pop(t["id"], None)
-            else:
-                fallos.pop(t["id"], None)
-                hechas.append(t["titulo"][:40])
+        q.anadir(tareas)
+        q.vaciar()
         if tareas and getattr(api, "tiene_memoria", True):
             rep = memoria.subir(api, cfg.memoria_dir)
             log.info("memoria subida: %s", rep)
     except Exception as e:  # noqa: BLE001 - la corrida se cierra siempre
         log.exception("la corrida fallo")
-        estado = "error"
-        errores.append(str(e)[:200])
+        q.estado = "error"
+        q.errores.append(str(e)[:200])
     finally:
-        _guardar_fallos(cfg, fallos)
-        resumen = f"{len(hechas)} tarea(s) trabajadas" + (f"; {len(errores)} con error: {'; '.join(errores)[:500]}" if errores else "") \
-            + (f"; en pausa: {', '.join(sorted(pausados))}" if pausados else "") \
-            + (f"; {limite_plan.ETIQUETA} hasta {plan}" if plan else "")
+        _guardar_fallos(cfg, q.fallos)
+        resumen = f"{len(q.hechas)} tarea(s) trabajadas" + (f"; {len(q.errores)} con error: {'; '.join(q.errores)[:500]}" if q.errores else "") \
+            + (f"; en pausa: {', '.join(sorted(q.pausados))}" if q.pausados else "") \
+            + (f"; {limite_plan.ETIQUETA} hasta {q.plan}" if q.plan else "")
         try:
-            api.cerrar_corrida(cid, estado=estado, tokens=tokens,
-                               tokens_cache_lectura=cache, usd=round(usd, 4), resumen=resumen)
+            api.cerrar_corrida(cid, estado=q.estado, tokens=q.tokens,
+                               tokens_cache_lectura=q.cache, usd=round(q.usd, 4), resumen=resumen)
         except Exception as e:  # noqa: BLE001
             log.error("no pude cerrar la corrida %s: %s", cid, e)
-    if estado == "ok" and hechas and not errores:
+    if q.estado == "ok" and q.hechas and not q.errores:
         _encadenar(cfg, api)
-    return {"estado": estado, "tareas": hechas, "errores": errores, "tokens": tokens, "usd": round(usd, 4),
-            "pausados": sorted(pausados)}
+    return {"estado": q.estado, "tareas": q.hechas, "errores": q.errores, "tokens": q.tokens, "usd": round(q.usd, 4),
+            "pausados": sorted(q.pausados)}
 
 
 def _publicar_limite(cfg: Config, api) -> None:
@@ -433,7 +605,8 @@ def preparar_checkout(cfg: Config, t: dict, sol, rama: str | None = None, desde:
     rama = rama or "claude/" + re.sub(r"[^a-z0-9]+", "-", str(t["id"]).lower()).strip("-")[:40]
     carpeta = "repo" if not p.carpeta or p.carpeta == p.id else f"repo-{p.alias}"
     if desde:                                              # iteracion sobre un PR aun abierto: se continua en su rama (hay que traerla)
-        repos.git(["fetch", "origin", rama], repos.dir_proyecto(cfg.repos_dir, p), _token(cfg, p))
+        with repos.cerrojo_de(cfg.repos_dir, p):
+            repos.git(["fetch", "origin", rama], repos.dir_proyecto(cfg.repos_dir, p), _token(cfg, p))
     return repos.crear_worktree(cfg.repos_dir, p, cfg.espacio_dir / t["id"] / carpeta, rama, desde=desde, reutilizar=True)
 
 

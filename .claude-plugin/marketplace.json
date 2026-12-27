@@ -1,0 +1,12 @@
+{
+  "name": "memo-agente",
+  "owner": { "name": "memo-agente" },
+  "metadata": { "description": "memo-agente for Claude Code" },
+  "plugins": [
+    {
+      "name": "memo",
+      "source": "./plugin",
+      "description": "Hand work to memo-agente: each ticket runs in its own clean session, two at a time, and this session only gets the result."
+    }
+  ]
+}

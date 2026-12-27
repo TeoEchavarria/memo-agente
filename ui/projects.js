@@ -141,11 +141,13 @@ const stopTip = (s) => s.kind === "plan"
   : s.kind === "budget"
   ? `${s.reason.charAt(0).toUpperCase() + s.reason.slice(1)}: ${Number(s.used).toLocaleString("en-US")} of ${Number(s.cap).toLocaleString("en-US")} tokens.${s.resume_at ? ` It resumes by itself around ${new Date(parseFecha(s.resume_at)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or raise the limit.` : " Raise the limit to continue."}`
   : s.reason;
+/* Va despues de otro ticket (`Depends on #12`): gira si solo falta que el otro termine; ambar si alguien tiene que hacer algo. */
+const waitChip = (r) => (r.stopped.problem ? `<span class="est warn" title="${esc(r.stopped.reason)}">${esc(r.stopped.label)}</span>` : `<span class="est run" title="${esc(r.stopped.reason)}"><span class="spin" aria-hidden="true"></span> ${esc(r.stopped.label)}</span>`);
 /* Done NO es el final: el agente termino, pero solo esta completo cuando el issue esta CERRADO. */
 const doneChip = (r) => (r.closed ? '<span class="est ok solid" title="Closed on GitHub: accepted">Closed</span>'
   : '<span class="est half" title="The agent finished. It is complete only when you close the ticket.">Done · awaiting close</span>');
-const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> ${esc(prGate(r).chip || "Checks running")}</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
-  : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""));
+const stChip = (r) => (!r.epic && r.state === "done" && !r.stopped ? doneChip(r) : prGate(r) && prGate(r).kind === "wait" ? `<span class="est run" title="${esc(prGate(r).tip)}"><span class="spin" aria-hidden="true"></span> ${esc(prGate(r).chip || "Checks running")}</span>${r.native ? ` <span class="muted small">${esc(r.native)}</span>` : ""}` : r.stopped && r.stopped.kind === "waiting" ? waitChip(r) : r.stopped ? `<span class="est warn" title="${esc(stopTip(r.stopped))}">${esc(r.stopped.label)}</span>${r.native ? ` <span class="muted small" title="The status on the board, not updated until the agent works it">${esc(r.native)}</span>` : ""}`
+  : r.native && !needsYou(r) ? `<span class="est ${REQ_STATE[r.state].kind}">${esc(r.native)}</span>` : estChip(r.state) + (r.native ? ` <span class="muted small">${esc(r.native)}</span>` : "")) + (r.state === "idle" && r.after && r.after.length ? ` <span class="muted small">after ${esc(r.after.join(", "))}</span>` : "");
 const prChips = (prs) => (prs || []).map((p) => `<a class="chip mono" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${p.number ? "PR #" + p.number : "PR"}${p.base ? " → " + esc(p.base) : ""}${prLive(p)} ${ICON.ext}</a>`).join(" ");
 const extLink = (url, label) => (url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(label)}" aria-label="${esc(label)}">${ICON.ext}</a>` : "");
 const needsYou = (r) => ["validate", "merge", "answer", "approve"].includes(r.state);
@@ -204,7 +206,8 @@ async function pageProject(id, query) {
       <form class="newth" id="newth" hidden><input name="title" placeholder="What should the agent do?" maxlength="140" autocomplete="off" required>
         <textarea name="text" rows="3" maxlength="6000" placeholder="Details (optional, markdown)"></textarea>
         <div class="nrow ngh" hidden><select name="repo" aria-label="Repository"></select><select name="parent" aria-label="Epic"></select>
-          <select name="state" aria-label="Initial state"><option value="backlog">Start in Backlog</option><option value="ready">Send to the agent now (Ready)</option></select></div>
+          <select name="state" aria-label="Initial state"><option value="backlog">Start in Backlog</option><option value="ready">Send to the agent now (Ready)</option></select>
+          <input name="after" placeholder="After (optional): #12, #13" aria-label="Tickets that go first" title="It starts when those tickets are done and their pull requests are merged" maxlength="120" autocomplete="off"></div>
         <div class="nrow"><select name="size" aria-label="Size"><option value="">Size: project default</option><option value="xs">XS: direct</option><option value="s">S: simple</option><option value="m">M: standard</option><option value="l">L: large</option></select>
           <span class="sp"></span><button type="button" class="btn small" id="newth-cancel">Cancel</button><button type="submit" class="btn small primary">Create thread</button></div></form>
       <div class="pp-list" id="left">${loading}</div></aside>
@@ -400,6 +403,10 @@ async function pageProject(id, query) {
       const key = /hourly/.test(r.stopped.reason) ? "tokens_hora" : "tokens_dia", cap = Number(r.stopped.cap) || 0, sug = Math.max(10000, Math.ceil((cap * 1.5) / 10000) * 10000);
       return `<div class="raise"><span class="small muted">${esc(stopTip(r.stopped))}</span><div class="acts"><label class="small">${key === "tokens_hora" ? "Tokens per hour" : "Tokens per day"} <input type="number" class="cap" min="0" step="10000" value="${sug}" data-limit="${key}" aria-label="New token limit"></label>
         <button class="btn primary small" data-act="raise">Raise the limit and continue</button></div></div>`;
+    }
+    if (r.stopped && r.stopped.kind === "waiting") {                                  // va despues de otro: se dice que falta y se lleva hasta alla
+      const antes = r.stopped.label.match(/#\d+/g) || [], ir = REQS.filter((x) => antes.includes(x.key));
+      return `<div class="raise"><span class="small muted">${esc(r.stopped.reason)} ${r.stopped.problem ? "It stays here until that is solved, or until you take “Depends on” out of its description." : "It starts by itself after that."}</span><div class="acts">${ir.map((x) => `<button class="btn small" data-go="${esc(x.id)}">Open ${esc(x.key)}</button>`).join("")}</div></div>`;
     }
     const box = (ph, act) => `<div class="reply" ${r.state === "validate" && !REPLY.has(r.id) && !DRAFT[r.id] ? "hidden" : ""}><textarea rows="2" placeholder="${ph}" data-draft="${esc(r.id)}">${esc(DRAFT[r.id] || "")}</textarea><button class="btn primary small" data-act="${act}">${ICON.send} Send</button></div>`;
     if (r.state === "idle") return `<div class="acts"><button class="btn primary small" data-act="start">${ICON.send} Send to agent</button><span class="muted small">Moves it to Ready on the board.</span></div>`;
@@ -842,10 +849,10 @@ async function pageProject(id, query) {
       try {
         const gh = !nf.querySelector(".ngh").hidden;
         const r = await S.post(`${base}/requests`, { title: nf.elements.title.value, text: nf.elements.text.value, size: nf.elements.size.value,
-          ...(gh ? { repo: nf.elements.repo.value, parent: nf.elements.parent.value || undefined, state: nf.elements.state.value } : {}) });
+          ...(gh ? { repo: nf.elements.repo.value, parent: nf.elements.parent.value || undefined, state: nf.elements.state.value, after: nf.elements.after.value.split(/[\s,]+/).filter(Boolean) } : {}) });
         const ready = gh && nf.elements.state.value === "ready";
         nf.hidden = true; nf.reset();
-        toast(gh ? `Ticket #${r.number} created${ready ? ": the agent picks it up now." : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
+        toast(gh ? `Ticket #${r.number} created${ready ? (r.after && r.after.length ? `: it starts after ${r.after.join(", ")}.` : ": the agent picks it up now.") : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
         SEL = r.id; SHOW_CLOSED = false; $("#closed").checked = false;
         await load(true);                                                       // lee la fuente ahora: el thread nuevo aparece sin esperar la vuelta del agente
         setTab("threads"); draw(true);

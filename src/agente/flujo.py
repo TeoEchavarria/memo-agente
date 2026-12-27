@@ -491,7 +491,8 @@ def correr(cfg, api, pol, sistema: str, t: dict, sol, corrida_id: str, usd_max: 
                 sug = plan.get("talla_sugerida")
                 if sug in ORDEN and ORDEN.index(sug) > ORDEN.index(talla_k):       # el valorador solo puede subir la talla
                     talla_k, talla = sug, tallas[sug]
-                    usd_max = max(usd_max, min(talla.usd_max, usd_max * 2))
+                    pedido = max(usd_max, min(talla.usd_max, usd_max * 2))
+                    usd_max = t["ampliar"](pedido) if t.get("ampliar") else pedido          # con otro ticket al lado, solo lo que nadie tiene reservado (corrida.py)
                     eventos.emitir("talla", f"Size raised to {sug.upper()} by the assessment", **ev)
                 if con_hilo():
                     hilos.anadir(p.id, tid, "valorador", plan["resumen"], "plan")
@@ -618,8 +619,9 @@ def _fusionar_base(cfg, pol, sistema, t, sol, v, wt, rama, conf, tk, env, hilos,
     de lo hecho; el commit de la fusion queda en el worktree y el flujo normal valida y empuja. Lanza `_Fin` si no hay nada que resolver o no se pudo."""
     p, base = sol.proyecto, conf["base"]
     try:
-        repos.alinear_con_remoto(wt, rama, tk)
-        repos.git(["fetch", "origin", base], wt, tk)
+        with repos.cerrojo_de(cfg.repos_dir, v):
+            repos.alinear_con_remoto(wt, rama, tk)
+            repos.git(["fetch", "origin", base], wt, tk)
         antes = repos.git(["rev-parse", "HEAD"], wt)
         limpio = repos.fusionar(wt, f"origin/{base}", f"Merge {base} into {rama}")
     except repos.ErrorGit as e:
