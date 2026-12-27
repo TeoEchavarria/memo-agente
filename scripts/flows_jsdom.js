@@ -118,6 +118,17 @@ async function page(flow, readOnly = false) {
   await p.submit();
   assert.deepStrictEqual(p.sent.pop()[1].ops, [{ op: "step", id: "new-step", name: "Round prices", kind: "step", note: "" }, { op: "remove_edge", from: "ok", to: "db" }, { op: "edge", from: "ok", to: "new-step", label: "Yes" }, { op: "edge", from: "new-step", to: "db", label: "" }]);
 
+  // 5c. the panel can be made wider with the keyboard, never past its limits, and the width is remembered
+  const bar = p.$("#fl-split"), press = (key) => bar.dispatchEvent(new p.d.defaultView.KeyboardEvent("keydown", { key, bubbles: true }));
+  Object.defineProperty(bar.parentElement, "clientWidth", { value: 1200 });
+  press("ArrowLeft");
+  assert.strictEqual(bar.getAttribute("aria-valuenow"), "364");
+  assert.strictEqual(p.d.defaultView.localStorage.getItem("memo.flow.side"), "364");
+  for (let i = 0; i < 40; i++) press("ArrowLeft");
+  assert.strictEqual(bar.getAttribute("aria-valuenow"), "720");
+  bar.dispatchEvent(new p.d.defaultView.Event("dblclick"));
+  assert.strictEqual(bar.getAttribute("aria-valuenow"), "340");
+
   // 6. no map yet: Build map; while it draws, the button says so; when blocked, it shows why
   p = await page(view({ exists: false, steps: [], edges: [], detail: {}, runs: [] }));
   p.state.flow = view({ exists: false, steps: [], edges: [], detail: {}, runs: [], job: { id: "j", kind: "build", step: "", state: "queued", error: "" } });
