@@ -98,3 +98,33 @@ ESQUEMA_SUBTAREA = {
                                "properties": {"para": {"type": "string", "maxLength": 21}, "texto": {"type": "string", "maxLength": 500}}}},
     },
 }
+
+
+# ------------------------------------------------------------------ el mapa del programa (Flows): ver mapa.py
+_ANCLA = {"type": "object", "additionalProperties": False, "required": ["repo", "file"],
+          "properties": {"repo": {"type": "string", "maxLength": 41}, "file": {"type": "string", "maxLength": 200}, "symbol": {"type": "string", "maxLength": 80}}}
+_CAMPOS_PASO = {"id": {"type": "string", "maxLength": 82}, "name": {"type": "string", "maxLength": 48},
+                "kind": {"type": "string", "enum": ["start", "step", "decision", "data", "external", "end"]},
+                "note": {"type": "string", "maxLength": 220}, "anchors": {"type": "array", "maxItems": 6, "items": _ANCLA}}
+_FLECHA = {"type": "object", "additionalProperties": False, "required": ["from", "to"],
+           "properties": {"from": {"type": "string"}, "to": {"type": "string"}, "label": {"type": "string", "maxLength": 30}}}
+
+
+def esquema_mapa(maximo: int) -> dict:
+    """Un diagrama completo (el general o el desglose de un paso) de a lo sumo `maximo` pasos."""
+    return {"type": "object", "additionalProperties": False, "required": ["steps", "edges"],
+            "properties": {"steps": {"type": "array", "minItems": 2, "maxItems": maximo, "items": {
+                "type": "object", "additionalProperties": False, "required": ["id", "name", "kind", "note", "anchors"], "properties": _CAMPOS_PASO}},
+                "edges": {"type": "array", "maxItems": 24, "items": _FLECHA}}}
+
+
+ESQUEMA_MAPA_OPS = {
+    "type": "object", "additionalProperties": False, "required": ["ops", "summary"],
+    "properties": {
+        "summary": {"type": "string", "maxLength": 200},
+        "ops": {"type": "array", "maxItems": 20, "items": {
+            "type": "object", "additionalProperties": False, "required": ["op"],
+            "properties": {"op": {"type": "string", "enum": ["step", "remove_step", "edge", "remove_edge"]}, "in": {"type": "string"},
+                           "from": {"type": "string"}, "to": {"type": "string"}, "label": {"type": "string", "maxLength": 30}, **_CAMPOS_PASO}}},
+    },
+}

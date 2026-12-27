@@ -306,7 +306,7 @@ ORDEN = {"viewer": 0, "dev": 1, "lead": 2}          # un rol incluye todo lo del
 # Rol mínimo de cada acción (la matriz del documento). Una acción sin fila no la puede nadie (falla cerrada).
 MATRIZ = {
     "leer": "viewer", "consultar": "viewer", "reportar": "viewer",
-    "ticket": "dev", "pipeline": "dev", "config_validar": "dev",
+    "ticket": "dev", "mapa": "dev", "pipeline": "dev", "config_validar": "dev",
     "validar": "dev", "mergear": "dev", "job_correr": "dev", "job_pausar": "dev", "job_tarea": "dev",
     "catalogo_crear": "dev", "catalogo_editar": "dev",
     "ticket_borrar": "lead", "autopilot": "lead", "limites": "lead",

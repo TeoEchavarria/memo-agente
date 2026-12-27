@@ -1250,6 +1250,27 @@ def crear_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
     return {"ok": True, "id": nueva["id"], "woken": despierta}
 
 
+def _mapa(d: Path, env: dict, semillas: Path, proyecto: str, accion: str | None, cuerpo: dict | None, quien: str) -> dict:
+    """La pestaña Flows: ver el mapa del programa, pedir que se dibuje o se desmenuce un paso, corregirlo o pedir el cambio con un ticket (`mapa_api.py`)."""
+    from . import fuentes as F, mapa_api
+    p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
+    if p is None:
+        raise Falta("Project not found.")
+    work = Path(env.get("WORKDIR", "/work"))
+    if accion is None:
+        return mapa_api.vista(d, work, p)
+    if accion in ("build", "expand"):
+        try:
+            titulos = [r["full_title"] for r in solicitudes(d, env, semillas, proyecto)["requests"]][:6]      # el idioma de los nombres sale de tus tickets
+        except Exception:  # noqa: BLE001 - es solo una pista
+            titulos = []
+        return mapa_api.pedir(d, work, p, accion, str(cuerpo.get("step") or ""), titulos)
+    if accion == "correct":
+        return mapa_api.corregir(d, work, p, cuerpo, quien)
+    gh = any(f.tipo == "github_projects" for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista)
+    return crear_solicitud(d, env, semillas, proyecto, mapa_api.ticket(d, work, p, cuerpo, 6000 if gh else 1500))
+
+
 def feedback_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, cuerpo: dict) -> dict:
     """Feedback (con adjuntos) sobre un ticket en cualquier estado: la propia fuente lo comenta, lo reabre si estaba cerrado y lo devuelve a Ready; el agente itera."""
     from . import adjuntos as AD, fuentes as F
@@ -1786,6 +1807,11 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, plantilla_config(d, env, semillas, m.group(1))
             if m and m.group(2) == "propose" and metodo == "POST":
                 return 200, proponer_config(d, env, semillas, m.group(1), self._cuerpo())
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/flow(?:/(build|expand|correct|request))?", ruta)
+            if m and not m.group(2) and metodo == "GET":
+                return 200, _mapa(d, env, semillas, m.group(1), None, None, "")
+            if m and m.group(2) and metodo == "POST":
+                return 200, _mapa(d, env, semillas, m.group(1), m.group(2), self._cuerpo(), self.quien or "")
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/pipelines/run", ruta)
             if m and metodo == "POST":
                 return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo(), self._permite("POST", f"/projects/{m.group(1)}/promote"))
