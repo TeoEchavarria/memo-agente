@@ -15,12 +15,14 @@ const ed = (from, to, label = "") => ({ from, to, label });
 const MAP = () => ({ steps: [st("scraping", "Scraping", "start", "src/s.py"), st("clean", "Cleaning"), st("ok", "Valid?", "decision"), st("db", "<b>Save</b>", "data")],
   edges: [ed("scraping", "clean"), ed("clean", "ok"), ed("ok", "db", "Yes"), ed("ok", "scraping", "No")],
   detail: { clean: { steps: [st("clean.a", "Trim"), st("clean.b", "Parse")], edges: [ed("clean.a", "clean.b")] } } });
+const TEAM = { login: "ana", name: "Ana", scopes: [{ id: "mine", label: "My work" }, { id: "x", label: "X", role: "dev" }, { id: "all", label: "All teams" }] };
 const RUN = { id: "r1", task: "t1", title: "Fix commas", date: "2026-01-01T10:00:00", state: "failed", outside: ["x.py"], prs: [], summary: "", updated: true, reason: "", touched: ["clean", "clean.b"], next: ["ok"], path: "Cleaning", changes: [] };
+const NEW = { id: "t9", key: "#9", title: "It skips page 2", full_title: "x", state: "idle", native: "Backlog", summary: "", question: "", prs: [], children: [], after: [], owner: null, source: "gh", updated: "2026-01-01T10:00:00", thread: { messages: 0, closed: false } };
 const view = (o = {}) => ({ project: "web", exists: true, ...MAP(), base: MAP(), runs: [RUN], stale: ["db"], updated: "2026-01-01T10:00:00", corrections: [], repos: { web: { repo: "t/web", ref: "dev" } }, job: null, blocked: null, ...o });
 const PROJECT = { id: "web", teams: [], repos: [{ alias: "web", repo: "t/web", rama_base: "dev", validar: [], ramas: [{ rama: "dev", auto_merge: false }] }], rama_base: "dev", talla: "s", talla_minima: "xs", max_agentes: 1, ambientes: [], token: false };
 const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
-async function page(flow, readOnly = false) {
+async function page(flow, readOnly = false, mine = false) {
   const html = fs.readFileSync(path.join(UI, "index.html"), "utf8").replace(/<script src="[^"]+"><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/#/projects/web", runScripts: "outside-only", pretendToBeVisual: true });
   const w = dom.window, sent = [], state = { flow };
@@ -32,15 +34,16 @@ async function page(flow, readOnly = false) {
     const p = new URL(url, "http://localhost").pathname.replace("/api/settings", "");
     let body = {};
     if ((o.method || "GET") !== "GET") { sent.push([p, JSON.parse(o.body || "{}")]); body = { id: "t9" }; }
-    else if (p === "/me") body = { login: "ana", name: "Ana", scopes: [{ id: "all", label: "All teams" }] };
+    else if (p === "/me") body = mine ? TEAM : { login: "ana", name: "Ana", scopes: [{ id: "all", label: "All teams" }] };
     else if (p === "/connections") body = { read_only: readOnly };
     else if (p === "/projects/web/environments") body = { environments: [] };
     else if (p === "/projects") body = { projects: [PROJECT], total: 1, scope: "all", sizes: [] };
     else if (p === "/projects/web/flow") body = state.flow;
-    else if (p === "/projects/web/requests") body = { requests: [], states: [], sources: [] };
+    else if (p === "/projects/web/requests") body = { requests: sent.some((x) => x[0].endsWith("/flow/request")) ? [NEW] : [], states: [], sources: [] };
     else if (p === "/projects/activity") body = { read_at: new Date().toISOString(), sources: [], tasks: [], runs: [], total_tasks: 0, max_failures: 2 };
     return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
   };
+  if (mine) w.localStorage.setItem("memo.scope", "mine");
   w.eval(CODE);
   for (let i = 0; i < 6; i++) await tick();
   const d = w.document, $ = (s) => d.querySelector(s);
@@ -72,6 +75,15 @@ async function page(flow, readOnly = false) {
   p.$('dialog[open] [name="text"]').value = "It skips page 2";
   await p.submit();
   assert.deepStrictEqual(p.sent.pop(), ["/projects/web/flow/request", { step: "scraping", text: "It skips page 2", state: "backlog" }]);
+
+  // 3a. the new ticket has nobody assigned: "Only my threads" must not hide it when you land on it
+  p = await page(view(), false, true);
+  assert.ok(p.$("#mine-only").checked);
+  await p.click('[data-step="scraping"]');
+  await p.click("[data-wrong]");
+  p.$('dialog[open] [name="text"]').value = "It skips page 2";
+  await p.submit(); await tick(200);
+  assert.ok(!p.$("#p-threads").hidden && !p.$("#mine-only").checked && p.$("#p-threads").textContent.includes("It skips page 2"));
 
   // 3b. a change merged before the map: grouped apart, and it highlights its steps instead of opening a thread
   p = await page(view({ runs: [RUN, { ...RUN, id: "h1", task: "", by: "hand", state: "merged", title: "Old change", touched: ["db"], next: [], path: "Save", outside: [], prs: [{ url: "https://github.com/t/web/pull/3", repo: "web", state: "merged" }] }] }));
@@ -138,6 +150,31 @@ async function page(flow, readOnly = false) {
   assert.strictEqual(p.$("[data-charge] b"), null);
   await p.set("[data-charge]", "bruno");
   assert.deepStrictEqual(p.sent.pop(), ["/projects/web/flow/owner", { step: "db", owner: "bruno" }]);
+
+  // 5e. a big program opens on its areas: never all the steps at once; an area shows only its flow and its ways out, and a new step stays in it
+  const sa = (id, name, area) => ({ ...st(id, name, "step", `src/${id}.py`), area });
+  const BIG = { areas: [{ id: "shop", name: "Shop <b>", note: "" }, { id: "pay", name: "Payments", note: "" }], steps: [sa("cart", "Cart", "shop"), sa("buy", "Buy", "shop"), sa("charge", "Charge", "pay"), sa("book", "Book it", "pay")], edges: [ed("cart", "buy"), ed("buy", "charge"), ed("charge", "book")],
+    detail: { charge: { steps: [st("charge.a", "Ask the bank"), st("charge.b", "Wait")], edges: [] } } };
+  p = await page(view({ ...BIG, base: BIG, stale: [], runs: [{ ...RUN, state: "open", touched: ["buy", "charge"], next: ["book"] }] }));
+  assert.ok(p.d.querySelectorAll(".cv-card.area").length === 2 && !p.$("#fl-canvas [data-step]") && !p.$(".cv-card b b") && p.$("#fl-bar button[disabled]"));
+  assert.strictEqual(p.d.querySelectorAll(".cv-edge.trail").length, 1);
+  await p.click('.cv-card[data-area="pay"]');
+  assert.deepStrictEqual([...p.d.querySelectorAll("#fl-canvas [data-step]")].map((e) => e.dataset.step).sort(), ["book", "charge"]);
+  assert.ok(p.$('#fl-in [data-area="shop"].hit') && p.$("#fl-out").hidden);
+  await p.click('[data-step="charge"]');
+  assert.ok(p.$(".fl-step").textContent.includes("From other areas") && p.$('.fl-step [data-go="buy"]'));
+  await p.click('#fl-in [data-area="shop"]');
+  assert.strictEqual(p.$("#fl-area").value, "shop");
+  const q = p.$("#fl-find"); q.value = "bank"; q.dispatchEvent(new p.w.Event("input", { bubbles: true }));
+  await p.click('#fl-found [data-go="charge.a"]');                      // finds what is inside a step of another area, and goes there
+  assert.ok(p.$("#fl-area").value === "pay" && p.$('#fl-canvas [data-step="charge.a"].sel'));
+  await p.click("[data-edit]");
+  await p.click('[data-step="book"]');
+  assert.strictEqual(p.d.querySelectorAll("[data-connect] optgroup").length, 2);
+  await p.click("[data-after]");
+  await p.click("[data-continue]");
+  await p.submit();
+  assert.deepStrictEqual(p.sent.pop()[1].ops[0], { op: "step", id: "new-step", area: "pay", name: "New step", kind: "step", note: "" });
 
   // 6. no map yet: Build map; while it draws, the button says so; when blocked, it shows why
   p = await page(view({ exists: false, steps: [], edges: [], detail: {}, runs: [] }));
