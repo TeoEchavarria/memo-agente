@@ -734,12 +734,12 @@ async function pageProject(id, query) {
     if ((t.state === "done" || t.closed) && !SHOW_CLOSED) { SHOW_CLOSED = true; $("#closed").checked = true; }
     setTab("threads"); draw(true); ensureDetails().then(() => draw(false));
   };
-  const setTab = (name, task) => {
+  const setTab = (name, task, step) => {
     if (gone()) return;
     view.querySelectorAll("#seg button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     CURTAB = name;
     $("#p-activity").hidden = name !== "activity"; $("#p-threads").hidden = name !== "threads"; $("#p-memory").hidden = name !== "memory"; $("#p-flows").hidden = name !== "flows";
-    if (name === "flows") { FLOWS = FLOWS || flowsPanel($("#p-flows"), id, { gone, onTicket: openTicket }); FLOWS.show(task); }
+    if (name === "flows") { FLOWS = FLOWS || flowsPanel($("#p-flows"), id, { gone, onTicket: openTicket }); FLOWS.show(task, step); }
     if (name === "activity") pane.activity(); else if (name === "memory") pane.memory($("#p-memory"));
   };
 
@@ -921,7 +921,8 @@ async function pageProject(id, query) {
   await load(false);
   if (gone()) return;
   const quiero = new URLSearchParams(query || "").get("thread");              // un enlace (p. ej. desde Recent activity) abre directo ese hilo
-  const hilo = quiero && byId(quiero);
+  const hilo = quiero && byId(quiero), paso = new URLSearchParams(query || "").get("flow");      // ?flow=<step>: from Team, opens the map on that step
+  if (paso && !hilo) setTab("flows", "", paso);
   if (hilo) {
     if (hilo.state === "done") { SHOW_CLOSED = true; $("#closed").checked = true; }
     if (hilo.parent) OPENEP.add(hilo.parent);

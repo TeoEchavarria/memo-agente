@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import cartografo, declaracion, mapa as M
+from . import cartografo, declaracion, equipos, mapa as M
 from .fuentes.local import Local, ahora, escribir_json, leer_json
 
 MAX_LOTES = 60
@@ -57,6 +57,59 @@ def _dibujo(g: dict, m: dict) -> dict:
     return m
 
 
+def personas(d: Path, p) -> list[dict]:
+    """Quien puede encargarse de un paso: los miembros de los equipos del proyecto (sin `viewer`). Sin equipos, nadie."""
+    eq = equipos.cargar_equipos(d)
+    out: dict[str, str] = {}
+    for e in p.equipos:
+        for x in equipos.miembros(eq, e):
+            if x.rol != "viewer":
+                out.setdefault(x.login, eq.personas[x.login].nombre if x.login in eq.personas else x.login)
+    return [{"login": l, "name": n} for l, n in out.items()]
+
+
+def encargados(d: Path, p, m: dict) -> dict[str, str]:
+    """{paso: login}. Se guarda junto a las correcciones, asi que redibujar el mapa no lo borra. Un paso interno sin persona propia hereda la de su paso general;
+    quien ya no esta en el equipo se ignora."""
+    propios, gente = leer_json(cartografo.ruta_correcciones(d, p.id), {}).get("owners", {}), {x["login"] for x in personas(d, p)}
+    out = {}
+    for padre, g in M.grafos(m):
+        for s in g["steps"]:
+            quien = propios.get(s["id"])
+            quien = quien if quien in gente else propios.get(padre)
+            if quien in gente:
+                out[s["id"]] = quien
+    return out
+
+
+def encargar(d: Path, work: Path, p, cuerpo: dict) -> dict:
+    """Pone o quita (`owner` vacio) la persona encargada de un paso."""
+    paso, quien = str(cuerpo.get("step") or ""), str(cuerpo.get("owner") or "").strip().lower()
+    g, m = _base(d, work, p.id)
+    if M.buscar(_dibujo(g, m), paso) is None:
+        raise ValueError("Pick a step of the map.")
+    if quien and quien not in {x["login"] for x in personas(d, p)}:
+        raise ValueError("Pick someone from this project's team.")
+    ruta = cartografo.ruta_correcciones(d, p.id)
+    c = leer_json(ruta, {})
+    owners = {**c.get("owners", {}), paso: quien}
+    escribir_json(ruta, {**c, "owners": {k: v for k, v in owners.items() if v}})
+    return {"ok": True}
+
+
+def pasos_por_persona(d: Path, work: Path, ps) -> dict[str, list[dict]]:
+    """Para la pagina Team: de que pasos se encarga cada persona. Solo los generales y los internos con persona distinta a la de su paso general."""
+    out: dict[str, list[dict]] = {}
+    for p in ps:
+        m = _dibujo(*_base(d, work, p.id))
+        quien = encargados(d, p, m)
+        for padre, g in M.grafos(m):
+            for s in g["steps"]:
+                if s["id"] in quien and quien.get(padre) != quien[s["id"]]:
+                    out.setdefault(quien[s["id"]], []).append({"project": p.id, "step": s["id"], "name": s["name"]})
+    return out
+
+
 def vista(d: Path, work: Path, p) -> dict:
     g, m = _base(d, work, p.id)
     dib = _dibujo(g, m)
@@ -71,7 +124,7 @@ def vista(d: Path, work: Path, p) -> dict:
     return {"project": p.id, "exists": bool(dib["steps"]), "steps": dib["steps"], "edges": dib["edges"], "detail": dib["detail"], "base": m, "runs": runs, "stale": g["stale"],
             "updated": g.get("updated"), "corrections": [{"at": l.get("at"), "by": l.get("by", ""), "changes": l.get("changes", [])} for l in lotes][-10:],
             "repos": {r.alias: {"repo": r.repo, "ref": g["commits"].get(r.alias) or r.rama_base} for r in p.repos},
-            "job": _trabajo(d, work, p.id, g.get("job")), "blocked": _bloqueo(d, work)}
+            "job": _trabajo(d, work, p.id, g.get("job")), "blocked": _bloqueo(d, work), "people": personas(d, p), "owners": encargados(d, p, dib)}
 
 
 def pedir(d: Path, work: Path, p, tipo: str, paso: str, titulos: list[str]) -> dict:
@@ -99,7 +152,8 @@ def _ops_de(cuerpo: dict, m: dict) -> list[dict]:
 def corregir(d: Path, work: Path, p, cuerpo: dict, quien: str) -> dict:
     """«Only the drawing is wrong»: la correccion se guarda aqui y manda sobre lo que dibuje el agente. `{"undo": true}` quita la ultima."""
     ruta = cartografo.ruta_correcciones(d, p.id)
-    lotes = leer_json(ruta, {}).get("batches", [])
+    guardado = leer_json(ruta, {})
+    lotes = guardado.get("batches", [])
     if cuerpo.get("undo") is True:
         if not lotes:
             raise ValueError("There is no correction to undo.")
@@ -110,7 +164,7 @@ def corregir(d: Path, work: Path, p, cuerpo: dict, quien: str) -> dict:
         if len(lotes) >= MAX_LOTES:
             raise ValueError("Too many corrections: redraw the map and undo the ones that are no longer needed.")
         lotes.append({"at": ahora(), "by": quien, "changes": M.describir(m, ops), "ops": ops})
-    escribir_json(ruta, {"batches": lotes})
+    escribir_json(ruta, {**guardado, "batches": lotes})
     return {"ok": True, "corrections": len(lotes)}
 
 

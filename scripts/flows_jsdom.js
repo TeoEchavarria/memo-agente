@@ -129,6 +129,16 @@ async function page(flow, readOnly = false) {
   bar.dispatchEvent(new p.d.defaultView.Event("dblclick"));
   assert.strictEqual(bar.getAttribute("aria-valuenow"), "340");
 
+  // 5d. who is in charge: a face on the card, the filter dims the rest, and the selector saves it
+  p = await page(view({ people: [{ login: "ana", name: "Ana Ruiz" }, { login: "bruno", name: "Bruno <b>" }], owners: { clean: "ana" } }));
+  assert.strictEqual(p.d.querySelectorAll(".cv-who").length, 1);
+  await p.click('[data-only="ana"]');
+  assert.ok(!p.$('.cv-card[data-step="clean"]').classList.contains("dim") && p.$('.cv-card[data-step="db"]').classList.contains("dim"));
+  await p.click('.cv-card[data-step="db"]');
+  assert.strictEqual(p.$("[data-charge] b"), null);
+  await p.set("[data-charge]", "bruno");
+  assert.deepStrictEqual(p.sent.pop(), ["/projects/web/flow/owner", { step: "db", owner: "bruno" }]);
+
   // 6. no map yet: Build map; while it draws, the button says so; when blocked, it shows why
   p = await page(view({ exists: false, steps: [], edges: [], detail: {}, runs: [] }));
   p.state.flow = view({ exists: false, steps: [], edges: [], detail: {}, runs: [], job: { id: "j", kind: "build", step: "", state: "queued", error: "" } });

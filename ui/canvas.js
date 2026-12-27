@@ -25,9 +25,9 @@ const cvLabel = (x, y, text, cls = "") => (text ? `<span class="cv-lab ${cls}" s
 const cvIcon = (tone, icon) => `<span class="cv-ic" style="--tone:var(--t-${tone})">${icon}</span>`;
 const cvBadge = (kind, text) => `<span class="cv-badge ${kind}">${text ? `<span>${esc(text)}</span>` : ""}<i>${CV_BADGE[kind] || ICON.idle}</i></span>`;
 /* One card. It is a real button: keyboard and screen readers work. */
-function cvCard({ id, attr = "step", x, y, w, h, tone, icon, title, sub = "", badge = "", cls = "", sel = false, hint = "" }) {
+function cvCard({ id, attr = "step", x, y, w, h, tone, icon, title, sub = "", badge = "", cls = "", sel = false, hint = "", who = "" }) {
   return `<button type="button" class="cv-card ${cls} ${sel ? "sel" : ""}" data-${attr}="${esc(id)}" aria-pressed="${sel}" title="${esc(hint || title)}" style="--tone:var(--t-${tone});left:${x}px;top:${y}px;width:${w}px;height:${h}px">
-    ${cvIcon(tone, icon)}<span class="cv-tx"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>${badge}</button>`;
+    ${cvIcon(tone, icon)}<span class="cv-tx"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>${badge}${who}</button>`;
 }
 const cvZoomBar = () => `<div class="cv-zoom"><button type="button" data-z="0.83" title="Zoom out" aria-label="Zoom out">${ICON.zout}</button><button type="button" data-z="0" title="Fit" aria-label="Fit">${ICON.fit}</button><button type="button" data-z="1.2" title="Zoom in" aria-label="Zoom in">${ICON.zin}</button></div>`;
 const cvFrame = (id) => `<div class="cv" id="${id}"><div class="cv-scroll"><div class="cv-size"><div class="cv-graph"></div></div></div>${cvZoomBar()}</div>`;

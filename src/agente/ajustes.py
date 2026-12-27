@@ -513,6 +513,11 @@ def equipo_vista(d: Path, env: dict, semillas: Path, scope: str | None = None, d
     mios = [e for e in eqm.equipos if yo_login in equipos.leads(eqm, e)]
     ids = [sc] if sc in eqm.equipos else (mios or list(eqm.equipos))
     out["by_team"] = equipos.totales_por_equipo(costes, ids, desde)
+    from . import mapa_api
+    visibles = [p for p in proyectos.cargar_proyectos(semillas, d).values() if equipos.en_ambito(sc, yo_login, p, None, eqm)]
+    pasos = mapa_api.pasos_por_persona(d, Path(env.get("WORKDIR", "/work")), visibles)
+    for x in out["people"]:
+        x["steps"] = pasos.get(x["login"], [])
     out["errors"] = [s["error"] for s in act["sources"] if s.get("error")]
     out["read_at"] = act["read_at"]
     return out
@@ -776,7 +781,7 @@ def solicitudes(d: Path, env: dict, semillas: Path, proyecto: str, sincronizar: 
             _estado_prs(d, env, proyecto, prs)
             if estado == "done" and any(p["state"] in ("open", "draft") for p in prs):
                 estado = "merge"                                  # validado, pero el PR sigue abierto: falta aceptarlo
-        out.append({"id": t["id"], "source": t["source"], "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
+        out.append({"id": t["id"], "source": t["source"], "owner": t.get("owner"), "owner_name": t.get("owner_name"), "title": (ficha.get("tema") or limpiar_titulo(t["title"]) or t["title"])[:80], "full_title": t["title"],
                     "state": estado, "summary": str(ficha.get("resumen") or t["summary"] or "").splitlines()[0][:160] if (ficha.get("resumen") or t["summary"]) else "",
                     "prs": prs, "awaiting": t["awaiting"], "question": str(ficha.get("pregunta") or t["question"] or "")[:300],
                     "updated": t["updated"], "repo": t["repo"], "size": t["size"], "has_ficha": bool(ficha), "url": t["url"], "key": _etiqueta(t["url"]), "native": t["native"], "spent": t["spent"], "store_state": t["state"], "failures": t["failures"],
@@ -1333,6 +1338,8 @@ def _mapa(d: Path, env: dict, semillas: Path, proyecto: str, accion: str | None,
         return mapa_api.pedir(d, work, p, accion, str(cuerpo.get("step") or ""), titulos)
     if accion == "correct":
         return mapa_api.corregir(d, work, p, cuerpo, quien)
+    if accion == "owner":
+        return mapa_api.encargar(d, work, p, cuerpo)
     gh = any(f.tipo == "github_projects" for f in F.cargar(_cfg_fuentes(d, env, semillas)).lista)
     return crear_solicitud(d, env, semillas, proyecto, mapa_api.ticket(d, work, p, cuerpo, 6000 if gh else 1500))
 
@@ -1873,7 +1880,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, plantilla_config(d, env, semillas, m.group(1))
             if m and m.group(2) == "propose" and metodo == "POST":
                 return 200, proponer_config(d, env, semillas, m.group(1), self._cuerpo())
-            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/flow(?:/(build|expand|correct|request))?", ruta)
+            m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/flow(?:/(build|expand|correct|request|owner))?", ruta)
             if m and not m.group(2) and metodo == "GET":
                 return 200, _mapa(d, env, semillas, m.group(1), None, None, "")
             if m and m.group(2) and metodo == "POST":

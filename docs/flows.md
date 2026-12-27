@@ -37,6 +37,8 @@ Pestaña **Flows** de cada proyecto. Es la lógica interna del código traducida
 
 **Costo**: hasta 0,60 USD el primer mapa o un *Redraw* y hasta 0,30 USD cada actualización. Cuenta en el gasto normal y respeta los topes. Sin presupuesto, se marcan los pasos tocados y se avisa que el mapa no se actualizó. Un fallo aquí nunca bloquea la entrega.
 
+**Encargados** (con equipos): cada paso puede tener una persona del equipo del proyecto (*In charge* en el panel). Se ve en la tarjeta, se filtra desde la barra del mapa y sale en *Team*. Los pasos internos heredan la del paso general. Se guarda junto a las correcciones, así que redibujar no la borra. No cambia a quién se asignan los tickets.
+
 **Permisos** (modo equipo): ver, `viewer`; dibujar, desmenuzar, corregir y pedir cambios, `dev`.
 
 ## Límites
