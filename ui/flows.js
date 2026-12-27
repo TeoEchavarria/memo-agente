@@ -109,7 +109,7 @@ function flowSplit(bar, repaint) {
 }
 
 /* The drawing. `mark(id)` -> css classes, `badge(step)` -> the state badge. In edit mode every arrow has a + to put a step there. */
-function flowDraw(m, { open, sel, mark = () => "", badge = () => "", editing = false }) {
+function flowDraw(m, { open, sel, mark = () => "", badge = () => "", who = () => "", editing = false }) {
   const l = flowLayout(m, m, open, editing), P = 30, W = l.w + P * 2, H = l.h + P * 2 + 34;
   let svg = "", html = "";
   const paint = (g, lay, ox, oy) => {
@@ -120,7 +120,7 @@ function flowDraw(m, { open, sel, mark = () => "", badge = () => "", editing = f
     lay.rows.flat().forEach((id) => {
       const s = g.steps.find((x) => x.id === id), b = lay.box[id], x = ox + b.x, y = oy + b.y, [tone, icon] = FLOW_LOOK[s.kind] || FLOW_LOOK.step;
       const cls = `${mark(id)} ${s.change || ""}`, has = m.detail && m.detail[id];
-      const card = { id, x, y, w: b.w, h: b.inner ? FL.HEAD : b.h, tone, icon, title: s.name, sub: s.note || FLOW_KIND[s.kind], badge: badge(s), cls, sel: id === sel, hint: s.note || s.name };
+      const card = { id, x, y, w: b.w, h: b.inner ? FL.HEAD : b.h, tone, icon, title: s.name, sub: s.note || FLOW_KIND[s.kind], badge: badge(s), who: who(id), cls, sel: id === sel, hint: s.note || s.name };
       if (b.inner) html += `<div class="cv-group ${cls} ${id === sel ? "sel" : ""}" style="--tone:var(--t-${tone});left:${x}px;top:${y}px;width:${b.w}px;height:${b.h}px"></div>` + cvCard({ ...card, cls: "head " + cls });
       else html += cvCard(card);
       if (has) html += `<button type="button" class="cv-fold" data-fold="${esc(id)}" aria-expanded="${!!b.inner}" title="${b.inner ? "Collapse" : `Show the ${has.steps.length} steps inside`}" aria-label="${b.inner ? "Collapse" : "Open"} ${esc(s.name)}" style="left:${x + b.w - 32}px;top:${y + (b.inner ? FL.HEAD : FL.H) / 2 - 12}px">${b.inner ? ICON.zout : ICON.caret}</button>`;
@@ -135,7 +135,7 @@ function flowDraw(m, { open, sel, mark = () => "", badge = () => "", editing = f
 /* flowsPanel(host, id, {gone, onTicket}) -> { show(runTask) }. `gone()` says the page is no longer this project. */
 function flowsPanel(host, id, { gone, onTicket }) {
   const base = `/projects/${encodeURIComponent(id)}/flow`;
-  const F = { data: null, sel: null, run: null, open: new Set(), zoom: 0, edit: null, base: null, timer: null, sent: "", err: "" };
+  const F = { data: null, sel: null, run: null, open: new Set(), zoom: 0, edit: null, base: null, timer: null, sent: "", err: "", only: "" };
   const general = () => (F.edit ? F.edit : F.data);
   const step = () => (F.sel ? flowFind(general(), F.sel) : null);
   const run = () => (F.data.runs || []).find((r) => r.id === F.run) || null;
@@ -158,6 +158,12 @@ function flowsPanel(host, id, { gone, onTicket }) {
   const prNo = (r) => ((r.prs || []).length ? `#${esc(String(r.prs[0].url).split("/").pop())} ` : "");
   const runName = (r) => `<button type="button" class="linkish" ${r.task ? `data-ticket="${esc(r.task)}"` : `data-run="${esc(r.id)}"`}>${r.task ? "" : prNo(r)}${esc(r.title || r.task)}</button>`;      // a merged change from before the map has no thread here: it highlights its steps
   const stepLink = (i) => `<button type="button" class="linkish" data-go="${esc(i)}">${esc(flowName(F.data, i))}</button>`;
+
+  /* who is in charge of each step: a face on the card, a filter above the map, and a selector in the panel */
+  const people = () => F.data.people || [], owner = (i) => people().find((p) => p.login === (F.data.owners || {})[i]);
+  const face = (p, i = people().indexOf(p)) => `<span class="fl-face p${i % 6}" aria-hidden="true">${esc(initials(p.name))}</span>`;
+  const team = () => { const own = Object.values(F.data.owners || {}); return people().filter((p) => own.includes(p.login)).map((p) => `<button type="button" class="fl-who ${F.only === p.login ? "on" : ""}" data-only="${esc(p.login)}" aria-pressed="${F.only === p.login}" title="Show the steps ${esc(p.name)} is in charge of">${face(p)}${esc(p.name.split(" ")[0])}</button>`).join(""); };
+  const charge = (s) => { if (!people().length) return ""; const p = owner(s.id); return `<dt>In charge</dt><dd class="fl-charge">${p ? face(p) : '<span class="fl-face none" aria-hidden="true">?</span>'}${canWrite() ? `<select data-charge aria-label="Who is in charge of ${esc(s.name)}"><option value="">Nobody yet</option>${people().map((x) => `<option value="${esc(x.login)}" ${p === x ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>` : `<span>${esc(p ? p.name : "Nobody yet")}</span>`}</dd>`; };
 
   const runCard = () => {
     const rs = F.data.runs;
@@ -182,7 +188,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
       <p>${s.note ? esc(s.note) : '<span class="muted">No description.</span>'}</p>
       ${s.change ? `<p class="fl-warn">${{ new: "New in an open pull request: it is not in the program yet.", changed: `An open pull request changes this step${s.was ? ` (now “${esc(s.was)}”)` : ""}.`, removed: "An open pull request removes this step." }[s.change]}</p>` : ""}
       ${stale ? `<p class="fl-warn">${ICON.warn} May be outdated: this code changed outside the agent.</p>` : ""}
-      <dl><dt>Code</dt><dd>${s.anchors && s.anchors.length ? `<ul>${s.anchors.map((a) => `<li>${link(a)}</li>`).join("")}</ul>` : '<span class="muted">Not tied to a file.</span>'}</dd>
+      <dl>${charge(s)}<dt>Code</dt><dd>${s.anchors && s.anchors.length ? `<ul>${s.anchors.map((a) => `<li>${link(a)}</li>`).join("")}</ul>` : '<span class="muted">Not tied to a file.</span>'}</dd>
       ${touched.length ? `<dt>Tickets that touched it</dt><dd><ul>${touched.map((r) => `<li>${runName(r)}</li>`).join("")}</ul></dd>` : ""}</dl>
       <div class="fl-acts">${canWrite() ? `<button type="button" class="btn small primary" data-wrong>Something is wrong here</button>` : ""}
       ${x.parent || s.change === "new" ? "" : has ? `<button type="button" class="btn small" data-fold="${esc(s.id)}">${F.open.has(s.id) ? "Collapse" : "Show what's inside"}</button>${stale ? act("data-expand", "Break down again") : ""}` : act("data-expand", "Break down")}</div></div></div>`;
@@ -223,11 +229,11 @@ function flowsPanel(host, id, { gone, onTicket }) {
   /* ---- drawing the tab ---- */
   const canvas = () => {
     const r = F.edit ? null : run(), m = general(), stale = (i) => !F.edit && F.data.stale.includes(i);
-    const mark = (i) => [r && r.touched.includes(i) ? (r.state === "failed" ? "failed" : "touched") : "", r && r.next.includes(i) ? "next" : "", stale(i) ? "stale" : ""].join(" ");
+    const mark = (i) => [r && r.touched.includes(i) ? (r.state === "failed" ? "failed" : "touched") : "", r && r.next.includes(i) ? "next" : "", stale(i) ? "stale" : "", !F.edit && F.only && (F.data.owners || {})[i] !== F.only ? "dim" : ""].join(" ");
     const badge = (s) => { const hit = r && r.touched.includes(s.id);
       return drawing() === "expand" && F.data.job && F.data.job.step === s.id ? cvBadge("run", "Working") : hit && r.state === "failed" ? cvBadge("bad", "Failed") : s.change ? cvBadge(s.change === "removed" ? "idle" : "new", { new: "New", changed: "Changing", removed: "Going away" }[s.change])
         : hit ? cvBadge("touch", "Touched") : stale(s.id) ? cvBadge("warn", "Outdated?") : ""; };
-    F.z = cvPaint($("#fl-canvas", host), flowDraw(m, { open: F.open, sel: F.sel, mark, badge, editing: !!F.edit }), F.zoom);
+    F.z = cvPaint($("#fl-canvas", host), flowDraw(m, { open: F.open, sel: F.sel, mark, badge, who: (i) => { const p = !F.edit && owner(i); return p ? `<span class="cv-who" title="In charge: ${esc(p.name)}">${face(p)}<span class="sr">In charge: ${esc(p.name)}</span></span>` : ""; }, editing: !!F.edit }), F.zoom);
   };
   const side = () => { $("#fl-side", host).innerHTML = F.edit ? changesCard() + editCard() : (F.sel ? stepCard() + runCard() : runCard()) + infoCard(); };
   const draw = () => {
@@ -243,7 +249,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
     if (!$("#fl-split", host).onpointerdown) flowSplit($("#fl-split", host), canvas);
     const pend = F.data.runs.filter((r) => r.state === "open" && r.changes.length).length;
     $("#fl-bar", host).innerHTML = F.edit ? `<strong>Editing</strong><span class="muted small">Nothing changes until you choose what to do with it.</span><span class="grow"></span>`
-      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
+      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${team()}${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
     canvas(); side();
   };
 
@@ -304,6 +310,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
     if ("step" in D) { F.sel = F.sel === D.step ? null : D.step; draw(); const b = $(`[data-step="${CSS.escape(D.step)}"]`, host); if (b) b.focus({ preventScroll: true }); }
     else if ("fold" in D) { F.open.has(D.fold) ? F.open.delete(D.fold) : F.open.add(D.fold); draw(); }
     else if ("go" in D) { F.sel = D.go; const p = flowFind(F.data, D.go); if (p && p.parent) F.open.add(p.parent); draw(); }
+    else if ("only" in D) { F.only = F.only === D.only ? "" : D.only; draw(); }
     else if ("ticket" in D) onTicket(D.ticket);
     else if ("run" in D) { F.run = D.run; F.sel = null; draw(); }
     else if ("z" in D) { F.zoom = cvStep(F.z, D.z); canvas(); }
@@ -335,11 +342,12 @@ function flowsPanel(host, id, { gone, onTicket }) {
   });
   host.addEventListener("change", (ev) => {
     const t = ev.target, x = step();
+    if ("charge" in t.dataset) { S.post(`${base}/owner`, { step: F.sel, owner: t.value }).then(() => { toast(t.value ? "Saved who is in charge" : "Nobody is in charge now"); return load(); }).catch((e) => { toast(e.message, "bad"); draw(); }); return; }
     if (t.id === "fl-run") { F.run = t.value || null; draw(); } else if (F.edit && x && t.dataset.ed) {
       const v = t.value.trim(); if (t.dataset.ed === "name" && !v) { t.value = x.s.name; return; }
       x.s[t.dataset.ed] = v; canvas(); $("#fl-side", host).firstElementChild.outerHTML = changesCard();
     } else if (F.edit && x && "label" in t.dataset) { const e = x.g.edges.find((q) => q.from === x.s.id && q.to === t.dataset.label); if (e) e.label = t.value.trim(); canvas(); $("#fl-side", host).firstElementChild.outerHTML = changesCard(); }
     else if (F.edit && x && "connect" in t.dataset && t.value) { x.g.edges.push({ from: x.s.id, to: t.value, label: "" }); draw(); }
   });
-  return { show: async (task) => { host.hidden = false; if (task) F.want = task; if (!F.data) host.innerHTML = loading; await load(); watch(); }, busy: () => !!F.edit };
+  return { show: async (task, stepId) => { host.hidden = false; if (task) F.want = task; if (!F.data) host.innerHTML = loading; await load(); if (stepId && F.data && !gone()) { const p = flowFind(F.data, stepId); if (p) { F.sel = stepId; if (p.parent) F.open.add(p.parent); draw(); } } watch(); }, busy: () => !!F.edit };
 }

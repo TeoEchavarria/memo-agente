@@ -59,6 +59,7 @@ async function pageTeam(query) {
       <header><span class="tm-av">${esc(initials(p.name || p.login))}</span><div class="tm-who"><b>${esc(p.name || p.login)}</b><span class="muted small">${esc(p.role || "member")}</span></div><span class="est ${status[1]}">${status[0]}</span></header>
       ${loadBar(ts)}
       <div class="tm-stats"><span><b>${ts.length}</b> active</span><span><b>$${Number(p.usd || 0).toFixed(2)}</b> agent</span><span><b>${p.runs || 0}</b> run${p.runs === 1 ? "" : "s"}</span></div>
+      ${(p.steps || []).length ? `<div class="tm-steps"><span class="muted small">In charge of</span>${p.steps.map((s) => `<a class="chip" href="#/projects/${encodeURIComponent(s.project)}?flow=${encodeURIComponent(s.step)}" title="Open it in the flow of ${esc(s.project)}">${esc(s.name)}</a>`).join("")}</div>` : ""}
       ${ts.length ? `<ul class="tm-tasks">${shown.map(taskRow).join("")}</ul>` : '<p class="muted small tm-empty">Nothing active. Free to take work.</p>'}
       ${more > 0 ? `<button type="button" class="tm-more" data-more="${esc(p.login)}">Show ${more} more</button>` : open && ts.length > TM_MAX ? `<button type="button" class="tm-more" data-more="${esc(p.login)}">Show less</button>` : ""}
       ${bl ? `<p class="muted small tm-bl">${bl} in backlog</p>` : ""}</article>`;

@@ -382,3 +382,22 @@ def test_el_ticket_lleva_el_antes_y_el_despues_si_cabe(srv):
     t = mapa_api.ticket(aj, work, p, {"ops": [{"op": "edge", "from": "start", "to": "db"}]}, 6000)["text"]
     assert t.index("**Before**") < t.index("**After**") and t.count("```mermaid") == 2
     assert mapa_api.ticket(aj, work, p, {"ops": [{"op": "edge", "from": "start", "to": "db"}]}, 1500)["text"].count("```") % 2 == 0
+
+
+def test_cada_paso_tiene_encargado_del_equipo_y_sobrevive_a_corregir(srv):
+    c, aj, work = srv
+    def poner(paso, quien):
+        return c.post("/projects/web/flow/owner", json={"step": paso, "owner": quien}, headers=H)
+    assert c.get("/projects/web/flow").json()["people"] == [] and poner("db", "ana").status_code == 400       # sin equipo no hay a quien poner
+    (aj / "proyectos.json").write_text(json.dumps({"proyectos": [{"id": "web", "repo": "u/web", "equipos": ["datos"]}]}))
+    (aj / "equipos.json").write_text(json.dumps({"yo": "ana", "personas": [{"login": x, "nombre": x.title()} for x in ("ana", "bruno", "vera")],
+        "equipos": [{"id": "datos", "nombre": "Datos", "miembros": [{"login": "ana", "rol": "lead"}, {"login": "bruno", "rol": "dev"}, {"login": "vera", "rol": "viewer"}]}]}))
+    assert [x["login"] for x in c.get("/projects/web/flow").json()["people"]] == ["ana", "bruno"]
+    assert poner("nada", "ana").status_code == 400 and poner("db", "vera").status_code == 400
+    assert poner("db", "ana").status_code == 200 and poner("cleaning", "Bruno").status_code == 200
+    assert c.post("/projects/web/flow/correct", json={"ops": [{"op": "edge", "from": "start", "to": "db"}]}, headers=H).status_code == 200
+    v = c.get("/projects/web/flow").json()["owners"]
+    assert v["db"] == "ana" and v["cleaning"] == v["cleaning.dedupe"] == "bruno" and "start" not in v          # lo de adentro hereda
+    por = {x["login"]: [s["step"] for s in x["steps"]] for x in c.get("/team?scope=datos").json()["people"]}
+    assert por["ana"] == ["db"] and por["bruno"] == ["cleaning"]
+    assert poner("db", "").status_code == 200 and "db" not in c.get("/projects/web/flow").json()["owners"]

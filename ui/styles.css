@@ -828,6 +828,16 @@ button.gated.wait { color: var(--run); border-color: var(--run); } button.gated.
 .fl-out { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; margin-top: 6px; } .fl-out span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fl-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
 .fl-warn { color: var(--warn); font-size: 13px; } .fl-warn.bad { color: var(--bad); } .fl-warn svg { width: 13px; height: 13px; vertical-align: -2px; }
+.fl-face { flex: none; width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 10px; font-weight: 700; color: #10202c; background: var(--who, var(--muted)); }
+.fl-face.p0 { --who: #8fc7f5; } .fl-face.p1 { --who: #f2b8a0; } .fl-face.p2 { --who: #a5dcb4; } .fl-face.p3 { --who: #d3b8f5; } .fl-face.p4 { --who: #f0d58a; } .fl-face.p5 { --who: #f3aecb; }
+.fl-face.none { background: none; color: var(--muted); border: 1px dashed var(--line); }
+.cv-who { position: absolute; bottom: -10px; right: 10px; display: grid; border-radius: 50%; box-shadow: 0 0 0 3px var(--canvas); }
+.cv-who .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.cv-card.dim { opacity: .32; }
+.fl-who { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 3px; border-radius: 999px; border: 1px solid transparent; background: none; color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; }
+.fl-who:hover { background: var(--hover); } .fl-who.on { border-color: var(--primary); background: rgba(95, 168, 240, .12); }
+.fl-charge { display: flex; align-items: center; gap: 8px; } .fl-charge select { flex: 1; min-width: 0; height: 30px; }
+.tm-steps { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; } .tm-steps a.chip { text-decoration: none; }
 .fl-ch { margin: 0; padding-left: 18px; } .fl-ch li { margin: 3px 0; }
 .fl-cor { margin-top: 12px; } .fl-cor summary { cursor: pointer; color: var(--link); margin-bottom: 6px; } .fl-cor .btn { margin-top: 8px; }
 .fl-pick { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; margin: 10px 0 0; cursor: pointer; }
