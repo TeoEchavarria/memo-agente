@@ -39,11 +39,12 @@ espera POST /api/settings/projects/web/config/validate 403
 espera POST /api/settings/projects/web/pipelines/run 403   # lanzar un workflow de CI sin la cabecera
 espera PUT  /api/settings/agent/limits          403   # cambiar los topes de gasto del agente sin la cabecera X-Requested-With
 espera GET  /api/settings/projects/web/requests 200
-espera GET  /api/settings/projects/web/flow     200   # el mapa del programa (pestaña Flows)
+espera GET  /api/settings/projects/web/flow     404   # el mapa del programa (pestaña Flows): aqui el proyecto no existe
 espera POST /api/settings/projects/web/flow/build   403   # sin la cabecera X-Requested-With
 espera POST /api/settings/projects/web/flow/expand  403
 espera POST /api/settings/projects/web/flow/correct 403
 espera POST /api/settings/projects/web/flow/request 403
+espera POST /api/settings/projects/web/flow/owner   403
 espera GET  /api/settings/projects/web/events   200
 espera GET  /api/settings/projects/web/environments 200
 espera POST /api/settings/projects/web/promote  403   # promover a produccion sin la cabecera X-Requested-With
@@ -77,6 +78,13 @@ got=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'X-Requested-With: memo-a
 if [ "$got" = "403" ]; then echo "ok    Origin ajeno -> 403"; else echo "FALLA Origin ajeno -> $got (esperaba 403)"; fallos=$((fallos+1)); fi
 for ruta in connections mcp; do
   if curl -s "$B/api/settings/$ruta" | grep -Eqi '"(token|password|secret|api_key)": *"[^"]{4,}'; then echo "FALLA /api/settings/$ruta devuelve un valor secreto"; fallos=$((fallos+1)); else echo "ok    /api/settings/$ruta no devuelve valores secretos"; fi
+done
+# las cabeceras de seguridad llegan en la pagina, los scripts, los archivos de estado y el API
+for ruta in / /app.js /files/latido /api/settings/jobs; do
+  cab=$(curl -s -D- -o /dev/null "$B$ruta")
+  for h in "Content-Security-Policy: .*frame-ancestors 'none'" "X-Content-Type-Options: nosniff" "Referrer-Policy: no-referrer"; do
+    if echo "$cab" | grep -qi "^$h"; then echo "ok    $ruta trae ${h%%:*}"; else echo "FALLA $ruta sin ${h%%:*}"; fallos=$((fallos+1)); fi
+  done
 done
 # archivos del workspace y consultas SQL: sin cabecera 403; con ella, rutas fuera de /Workspace/ y sentencias de escritura 400
 espera GET  /api/settings/workspace/files       200

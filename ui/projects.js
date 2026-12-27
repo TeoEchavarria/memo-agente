@@ -22,7 +22,7 @@ async function pageProjects() {
         <td><span class="chip">${esc(p.talla.toUpperCase())}</span></td><td><span class="chip">${esc(p.talla_minima.toUpperCase())}</span></td><td class="r num">${p.max_agentes}</td>
         <td>${p.ambientes.length ? p.ambientes.map((a) => `<span class="chip">${esc(a)}</span>`).join(" ") : '<span class="muted">None</span>'}</td>
         <td>${p.token ? '<span class="pill ok">Own token</span>' : '<span class="muted">Shared GitHub token</span>'}</td></tr>`).join("")}</tbody></table>`
-      : scoped() ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
+      : scoped() ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" data-scope="all">See All teams</a>')
       : empty("No projects yet", canWrite() ? "Add a repository so tasks can target it." : "");
     $("#grid").onclick = (ev) => { const tr = ev.target.closest("tr[data-id]"); if (tr && !ev.target.closest("a")) location.hash = "#/projects/" + encodeURIComponent(tr.dataset.id); };
     $("#sizes").innerHTML = `<table><thead><tr><th>Size</th><th>What it does</th><th class="r">Agents</th><th>Assesses first</th><th>Reviewer</th><th class="r">Max USD</th></tr></thead><tbody>${data.sizes.map((s) =>
@@ -222,7 +222,7 @@ async function pageProject(id, query) {
   if (teamsOn) $("#psub").insertAdjacentHTML("beforebegin", `<p class="team-chips">${teamChips(p)}</p>`);
   if (scoped()) {        // the project page is not filtered; it only warns when the project is outside the current scope
     S.get(withScope("/projects")).then((s) => {
-      if (!s.projects.some((x) => x.id === id)) $("#psub").insertAdjacentHTML("afterend", `<p class="muted">Not in ${esc(scopeLabel())} · <a href="#" onclick="setScope('all');return false">switch to All teams</a></p>`);
+      if (!s.projects.some((x) => x.id === id)) $("#psub").insertAdjacentHTML("afterend", `<p class="muted">Not in ${esc(scopeLabel())} · <a href="#" data-scope="all">switch to All teams</a></p>`);
     }).catch(() => {});
   }
   $("#psub").innerHTML = `${p.repos.map((r) => `<span class="chip mono" title="${esc(r.repo)}">${esc(r.alias)}</span>`).join(" ")} <span class="muted small">size ${esc(p.talla.toUpperCase())} · ${p.max_agentes} agent(s)</span>`;
@@ -724,14 +724,20 @@ async function pageProject(id, query) {
     const mine = (r.prs || []).map((p) => p.url), f = FLOWRUNS.find((x) => x.task === r.id) || FLOWRUNS.find((x) => x.prs.some((p) => mine.includes(p.url)));
     return f && (f.path || f.outside.length) ? `<div class="fl-line ${f.state === "failed" ? "bad" : ""}">${ICON.jobs}<span>${f.state === "failed" ? "Was changing" : "Touched"}: <button type="button" class="linkish" data-flow="${esc(f.task || f.id)}">${esc(f.path || "nothing on the map")}</button>${f.outside.length ? ` <span class="muted small">+${f.outside.length} file${f.outside.length === 1 ? "" : "s"} outside the map</span>` : ""}</span></div>` : "";
   };
+  /* a ticket someone asked to see is never hidden by the filters: a new one has nobody assigned, so "Only my threads" would swallow it */
+  const reveal = (t) => {
+    if (!t) return;
+    if (t.parent) OPENEP.add(t.parent);
+    if ((t.state === "done" || t.closed) && !SHOW_CLOSED) { SHOW_CLOSED = true; $("#closed").checked = true; }
+    if (MINE() && t.owner !== ME.login) $("#mine-only").checked = false;
+    if (STATUS && stLabel(t) !== STATUS) STATUS = "";
+  };
   const openTicket = async (tid, fresh) => {                                // from the Flows tab: open that ticket (a new one is read from the source now)
     if (fresh) await load(true);
     if (!byId(tid)) await load(false);
     const t = byId(tid);
     if (!t) { toast("That ticket is no longer on the board", "bad"); return; }
-    SEL = tid;
-    if (t.parent) OPENEP.add(t.parent);
-    if ((t.state === "done" || t.closed) && !SHOW_CLOSED) { SHOW_CLOSED = true; $("#closed").checked = true; }
+    SEL = tid; reveal(t);
     setTab("threads"); draw(true); ensureDetails().then(() => draw(false));
   };
   const setTab = (name, task, step) => {
@@ -808,9 +814,7 @@ async function pageProject(id, query) {
     const go = ev.target.closest("[data-go]");
     if (go) {
       SEL = go.dataset.go;
-      const t = REQS.find((r) => r.id === SEL);
-      if (t && t.parent) OPENEP.add(t.parent);                                // si es tarea de una epica, se despliega
-      if (t && t.state === "done" && !SHOW_CLOSED) { SHOW_CLOSED = true; $("#closed").checked = true; }       // un ticket ya cerrado se muestra aunque no estuviera activado
+      reveal(byId(SEL));
       setTab("threads");
       load(false).then(() => draw(true));
       return;
@@ -855,6 +859,7 @@ async function pageProject(id, query) {
         toast(gh ? `Ticket #${r.number} created${ready ? (r.after && r.after.length ? `: it starts after ${r.after.join(", ")}.` : ": the agent picks it up now.") : " in Backlog."}` : "Thread created. The agent picks it up in a few seconds.");
         SEL = r.id; SHOW_CLOSED = false; $("#closed").checked = false;
         await load(true);                                                       // lee la fuente ahora: el thread nuevo aparece sin esperar la vuelta del agente
+        SEL = r.id; reveal(byId(r.id));
         setTab("threads"); draw(true);
       } catch (e) { toast(e.message, "bad"); }
       finally { btn.disabled = false; }
@@ -924,9 +929,7 @@ async function pageProject(id, query) {
   const hilo = quiero && byId(quiero), paso = new URLSearchParams(query || "").get("flow");      // ?flow=<step>: from Team, opens the map on that step
   if (paso && !hilo) setTab("flows", "", paso);
   if (hilo) {
-    if (hilo.state === "done") { SHOW_CLOSED = true; $("#closed").checked = true; }
-    if (hilo.parent) OPENEP.add(hilo.parent);
-    SEL = hilo.id;
+    SEL = hilo.id; reveal(hilo);
     setTab("threads");
     await ensureDetails();
     if (gone()) return;
@@ -1007,7 +1010,7 @@ function activityPanel(host, projectId, runsHost, onLoad) {      // D4: `runsHos
        <td>${t.size ? `<span class="chip">${esc(t.size.toUpperCase())}</span>` : '<span class="muted">–</span>'}</td>
        <td><span class="pill ${t.awaiting ? "warn" : TASK_STATE_CLASS[t.state] || ""}">${esc(t.awaiting ? { validacion: "Ready to validate", pregunta: "Needs your answer", aprobacion: "Needs your approval" }[t.awaiting] + " →" : t.state_label)}</span></td><td class="r num">${t.attempts}</td>
        <td class="r num">${t.failures ? `<span class="pill ${t.failures >= a.max_failures ? "bad" : "warn"}">${t.failures}/${a.max_failures}</span>` : "0"}</td><td>${when(t.last_run)}</td><td class="owner-col">${ownerBadge(t)}</td></tr>`).join("")}</tbody></table>`
-      : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" onclick="setScope(\'all\');return false">See All teams</a>')
+      : inScope ? empty(`Nothing in ${esc(scopeLabel())}`, '<a href="#" data-scope="all">See All teams</a>')
       : empty(projectId ? "No tasks for this project in the CLAUDE list" : "The CLAUDE list is empty", a.sources.length ? "Write a task in a source as <code>[project][repo] #s Do something</code>." : "");
     runsEl.innerHTML = runs.length ? `<table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="r">Cost</th><th>Projects</th><th>Last step</th><th class="owner-col">Owner</th></tr></thead><tbody>${runs.map((r) =>
       `<tr class="click" data-run="${esc(r.id)}"><td>${when(r.start)}</td><td>${esc(r.trigger || "")}</td><td><span class="pill ${r.state === "Succeeded" ? "ok" : r.state === "Failed" ? "bad" : "warn"}">${esc(r.state)}</span></td>
