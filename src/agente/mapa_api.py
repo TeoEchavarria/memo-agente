@@ -61,11 +61,12 @@ def vista(d: Path, work: Path, p) -> dict:
     g, m = _base(d, work, p.id)
     dib = _dibujo(g, m)
     lotes = leer_json(cartografo.ruta_correcciones(d, p.id), {}).get("batches", [])
-    runs = []
-    for it in g["runs"]:
+    runs, ya = [], {pr["url"] for it in g["runs"] for pr in it.get("prs", [])}
+    antes = [it for it in (g.get("history") or {}).get("runs", []) if not any(pr["url"] in ya for pr in it["prs"])]        # lo que el agente ya registro tiene mas detalle
+    for it in [*g["runs"], *antes]:
         tocados = [i for i in it.get("touched", []) if M.buscar(dib, i)]
         generales = [i for i in tocados if any(s["id"] == i for s in dib["steps"])]
-        runs.append({**{k: it.get(k) for k in ("id", "task", "title", "date", "state", "outside", "prs", "summary", "updated", "reason")},
+        runs.append({**{k: it.get(k) for k in ("id", "task", "title", "date", "state", "outside", "prs", "summary", "updated", "reason", "by")},
                      "touched": tocados, "next": M.siguientes(dib, generales), "path": M.camino(dib, generales), "changes": M.describir(m, it.get("ops", [])) if it.get("state") in ("open", "local") else []})
     return {"project": p.id, "exists": bool(dib["steps"]), "steps": dib["steps"], "edges": dib["edges"], "detail": dib["detail"], "base": m, "runs": runs, "stale": g["stale"],
             "updated": g.get("updated"), "corrections": [{"at": l.get("at"), "by": l.get("by", ""), "changes": l.get("changes", [])} for l in lotes][-10:],

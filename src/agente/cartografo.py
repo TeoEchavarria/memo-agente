@@ -14,6 +14,7 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import entrega, eventos, mapa as M, proyectos, repos
@@ -24,6 +25,7 @@ log = logging.getLogger("agente.cartografo")
 USD_CREAR, USD_ACTUALIZAR = 0.60, 0.30
 USD_MINIMO = 0.05                    # con menos que esto no vale la pena llamar: se marca y ya
 MAX_ITER = 40
+MAX_HISTORIAL = 40                   # cambios ya fusionados que se leen de git, por repo
 MAX_DIFF = 12000                     # caracteres del diff que ve el agente (puede abrir los archivos si le falta algo)
 SOLO_LECTURA = ("Read", "Glob", "Grep")
 CADA_PR, CADA_DERIVA = 60, 1800     # segundos entre consultas a GitHub por proyecto
@@ -166,7 +168,10 @@ def crear(cfg, pol, p, agente, usd: float, titulos: list[str] | None = None, tok
     def poner(d: dict) -> None:
         quedan = {x["id"] for x in g["steps"]} - set(d["stale"])
         d.update(v=1, steps=g["steps"], edges=g["edges"], detail={k: v for k, v in d["detail"].items() if k in quedan}, commits=commits, stale=[], updated=ahora())
-    return s, _modificar(cfg.workdir, p.id, poner)
+        d.pop("history", None)                                       # se cruza con los pasos de este mapa
+    _modificar(cfg.workdir, p.id, poner)
+    _historial_seguro(cfg, p)
+    return s, leer(cfg.workdir, p.id)
 
 
 def desmenuzar(cfg, pol, p, paso: str, agente, usd: float, token=None):
@@ -368,6 +373,51 @@ def deriva(cfg, p, traer=None) -> bool:
     return True
 
 
+_PR_FUSION = re.compile(r"^Merge pull request #(\d+) from \S+?/(\S+)")
+_PR_SQUASH = re.compile(r"\s*\(#(\d+)\)\s*$")
+
+
+def historial(cfg, p) -> bool:
+    """Que pasos toco cada cambio que YA estaba en la rama de entrada (los PR de antes de tener mapa y los hechos a mano). Sale solo de git: sin tokens ni GitHub.
+    Se cruza con el mapa ACTUAL. Se guarda aparte de `runs` y se rehace cuando la rama avanza o se redibuja el mapa. Los clones ya deben estar al dia."""
+    d = leer(cfg.workdir, p.id)
+    if not d["steps"]:
+        return False
+    m, vistas = corregido(d, correcciones(cfg.ajustes_dir, p.id)), [p.vista(r) for r in p.repos]
+    puntas = {v.alias: repos.git(["rev-parse", f"origin/{v.rama_base}"], _clon(cfg, v)) for v in vistas}
+    if (d.get("history") or {}).get("commits") == puntas:
+        return False
+    out = []
+    for v in vistas:
+        clon = _clon(cfg, v)
+        crudo = repos.git(["log", "--first-parent", "-n", str(MAX_HISTORIAL), "--format=%H%x1f%P%x1f%ct%x1f%s%x1f%b%x1e", puntas[v.alias]], clon)
+        for reg in crudo.split("\x1e"):
+            partes = reg.strip("\n").split("\x1f")
+            if len(partes) != 5 or not partes[1]:                    # el primer commit del repo no tiene con que compararse
+                continue
+            sha, _, seg, asunto, cuerpo = partes
+            fus, sq = _PR_FUSION.match(asunto), _PR_SQUASH.search(asunto)
+            n = int(fus.group(1)) if fus else int(sq.group(1)) if sq else 0
+            titulo = (next((x for x in cuerpo.splitlines() if x.strip()), asunto) if fus else _PR_SQUASH.sub("", asunto)).strip()
+            agente = fus.group(2).startswith("claude/") if fus else titulo.startswith("claude: ") or bool(re.search(r"(?m)^\* claude: ", cuerpo))
+            tocados, fuera = M.pasos_tocados(m, {v.alias: repos.cambios_entre(clon, f"{sha}^1", sha)}, lambda a, f, s=sha, c=clon: repos.texto_en(c, s, f))
+            if not (n or tocados or fuera):
+                continue
+            out.append({"id": f"h-{v.alias}-{sha[:10]}", "task": "", "title": M._texto(_sin_prefijo(titulo.removeprefix("claude: ")), 120), "state": "merged", "by": "agent" if agente else "hand",
+                        "date": datetime.fromtimestamp(int(seg), timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"), "touched": tocados, "outside": fuera[:20], "ops": [],
+                        "prs": [{"url": f"https://github.com/{v.repo}/pull/{n}", "repo": v.alias, "state": "merged"}] if n else [], "summary": "", "updated": True, "reason": ""})
+    out.sort(key=lambda x: x["date"], reverse=True)
+    _modificar(cfg.workdir, p.id, lambda x: x.update(history={"commits": puntas, "runs": out}))
+    return True
+
+
+def _historial_seguro(cfg, p) -> None:
+    try:
+        historial(cfg, p)
+    except Exception as e:  # noqa: BLE001 - es un extra: el mapa vale igual sin el
+        log.warning("no pude leer el historial de %s: %s", p.id, e)
+
+
 def poner_al_dia(cfg, token) -> None:
     """Lo que hace el programador en cada sincronizacion: barato (con ritmo propio), sin tokens y sin lanzar."""
     if not (Path(cfg.workdir) / "mapas").is_dir():
@@ -384,6 +434,7 @@ def poner_al_dia(cfg, token) -> None:
             if hubo or t - _visto.get(("deriva", pid), 0) >= CADA_DERIVA:
                 _visto[("deriva", pid)] = t
                 deriva(cfg, p, lambda v: repos.asegurar_clon(cfg.repos_dir, v, token(v)))
+                historial(cfg, p)
         except Exception as e:  # noqa: BLE001 - un repo sin acceso no frena a los demas
             log.warning("no pude poner al dia el mapa de %s: %s", pid, e)
 

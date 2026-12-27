@@ -73,6 +73,13 @@ async function page(flow, readOnly = false) {
   await p.submit();
   assert.deepStrictEqual(p.sent.pop(), ["/projects/web/flow/request", { step: "scraping", text: "It skips page 2", state: "backlog" }]);
 
+  // 3b. a change merged before the map: grouped apart, and it highlights its steps instead of opening a thread
+  p = await page(view({ runs: [RUN, { ...RUN, id: "h1", task: "", by: "hand", state: "merged", title: "Old change", touched: ["db"], next: [], path: "Save", outside: [], prs: [{ url: "https://github.com/t/web/pull/3", repo: "web", state: "merged" }] }] }));
+  assert.strictEqual(p.d.querySelectorAll("#fl-run optgroup").length, 2);
+  await p.click('[data-step="db"]');
+  await p.click('.fl-step [data-run="h1"]');
+  assert.ok(p.$("#fl-side").textContent.includes("By hand") && p.$("#fl-run").value === "h1" && p.d.querySelectorAll(".fs.touched").length === 1);
+
   // 4. edit: remove a step (the chain closes), rename; "the code should work this way" sends the operations as a ticket
   p = await page(view());
   await p.click("[data-edit]");

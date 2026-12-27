@@ -714,8 +714,8 @@ async function pageProject(id, query) {
   let FLOWS = null;
   /* «Touched: Scraping → Cleaning» on the ticket, linked to the map with that iteration highlighted. */
   const flowLine = (r) => {
-    const f = FLOWRUNS.find((x) => x.task === r.id);
-    return f && (f.path || f.outside.length) ? `<div class="fl-line ${f.state === "failed" ? "bad" : ""}">${ICON.jobs}<span>${f.state === "failed" ? "Was changing" : "Touched"}: <button type="button" class="linkish" data-flow="${esc(r.id)}">${esc(f.path || "nothing on the map")}</button>${f.outside.length ? ` <span class="muted small">+${f.outside.length} file${f.outside.length === 1 ? "" : "s"} outside the map</span>` : ""}</span></div>` : "";
+    const mine = (r.prs || []).map((p) => p.url), f = FLOWRUNS.find((x) => x.task === r.id) || FLOWRUNS.find((x) => x.prs.some((p) => mine.includes(p.url)));
+    return f && (f.path || f.outside.length) ? `<div class="fl-line ${f.state === "failed" ? "bad" : ""}">${ICON.jobs}<span>${f.state === "failed" ? "Was changing" : "Touched"}: <button type="button" class="linkish" data-flow="${esc(f.task || f.id)}">${esc(f.path || "nothing on the map")}</button>${f.outside.length ? ` <span class="muted small">+${f.outside.length} file${f.outside.length === 1 ? "" : "s"} outside the map</span>` : ""}</span></div>` : "";
   };
   const openTicket = async (tid, fresh) => {                                // from the Flows tab: open that ticket (a new one is read from the source now)
     if (fresh) await load(true);

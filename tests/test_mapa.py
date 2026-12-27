@@ -227,6 +227,31 @@ def test_lo_que_cambia_por_fuera_queda_como_posiblemente_desactualizado(programa
     assert C.deriva(cfg, p, traer) is False
 
 
+def test_el_historial_sale_de_git_sin_duplicar_lo_del_agente(programa):
+    cfg, r = programa["cfg"], programa["remoto"]
+    p = proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir)["web"]
+    sh(["checkout", "-b", "claude/t1"], r)
+    (r / "db.py").write_text("x = 3\n")
+    sh(["commit", "-am", "guardar"], r)
+    sh(["checkout", "main"], r)
+    sh(["merge", "--no-ff", "claude/t1", "-m", "Merge pull request #4 from u/claude/t1", "-m", "Guardar mejor"], r)
+    for f, asunto in (("scraper.py", "claude: [web] #s Leer mejor (#5)"), ("limpieza.py", "Limpiar (#6)"), ("nuevo.py", "Directo a la rama"), ("README.md", "solo documentos")):
+        (r / f).write_text("def leer():\n    return 1\n")
+        sh(["add", "."], r)
+        sh(["commit", "-m", asunto], r)
+    repos.asegurar_clon(cfg.repos_dir, p)
+    guardar(programa, runs=[{"id": "T9", "task": "T9", "title": "Limpiar", "date": "2026-01-01T00:00:00", "state": "merged", "touched": ["cleaning"], "outside": [], "ops": [], "updated": True,
+                             "prs": [{"url": "https://github.com/u/web/pull/6", "repo": "web", "state": "merged"}]}])
+    assert C.historial(cfg, p) is True and C.historial(cfg, p) is False                       # sin commits nuevos no se rehace
+    h = {x["title"]: x for x in mapa_de(programa)["history"]["runs"]}
+    assert h["Guardar mejor"]["touched"] == ["db"] and h["Guardar mejor"]["by"] == "agent" and h["Guardar mejor"]["prs"][0]["url"].endswith("/pull/4")
+    assert h["Leer mejor"]["touched"] == ["scraping"] and h["Leer mejor"]["by"] == "agent" and h["Limpiar"]["by"] == "hand"
+    assert h["Directo a la rama"]["outside"] == ["nuevo.py"] and "solo documentos" not in h
+    from agente import mapa_api
+    v = mapa_api.vista(cfg.ajustes_dir, cfg.workdir, p)
+    assert [x["title"] for x in v["runs"]].count("Limpiar") == 1 and v["runs"][0]["task"] == "T9" and next(x for x in v["runs"] if x["title"] == "Leer mejor")["path"] == "Scraping"
+
+
 def test_la_correccion_de_una_persona_sobrevive_a_redibujar(programa, monkeypatch):
     cfg = programa["cfg"]
     p = proyectos.cargar_proyectos(cfg.config_dir, cfg.ajustes_dir)["web"]

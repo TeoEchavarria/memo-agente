@@ -143,17 +143,19 @@ function flowsPanel(host, id, { gone, onTicket }) {
 
   const link = (a) => { const r = F.data.repos[a.repo]; return r ? `<a class="mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(r.repo)}/${a.file.endsWith("/") ? "tree" : "blob"}/${encodeURIComponent(r.ref)}/${esc(a.file.split("/").map(encodeURIComponent).join("/"))}${a.line ? "#L" + a.line : ""}">${esc(a.file)}${a.symbol ? ` · ${esc(a.symbol)}` : ""}</a>` : `<span class="mono">${esc(a.file)}</span>`; };
   const prsOf = (r) => (r.prs || []).map((p) => `<a class="chip mono" target="_blank" rel="noopener noreferrer" href="${esc(p.url)}">PR #${esc(String(p.url).split("/").pop())} ${ICON.ext}</a>`).join(" ");
+  const prNo = (r) => ((r.prs || []).length ? `#${esc(String(r.prs[0].url).split("/").pop())} ` : "");
+  const runName = (r) => `<button type="button" class="linkish" ${r.task ? `data-ticket="${esc(r.task)}"` : `data-run="${esc(r.id)}"`}>${r.task ? "" : prNo(r)}${esc(r.title || r.task)}</button>`;      // a merged change from before the map has no thread here: it highlights its steps
   const stepLink = (i) => `<button type="button" class="linkish" data-go="${esc(i)}">${esc(flowName(F.data, i))}</button>`;
 
   const runCard = () => {
     const rs = F.data.runs;
     if (!rs.length) return `<div class="side-card"><div class="pp-lh"><strong>Iterations</strong></div><div class="muted small">When the agent finishes a ticket, the steps it touched show up here and on the map.</div></div>`;
     const r = run(), st = r && (FLOW_STATE[r.state] || ["", r.state]);
-    return `<div class="side-card"><div class="pp-lh"><strong>Iteration</strong><select id="fl-run" aria-label="Iteration to highlight"><option value="">None highlighted</option>${rs.map((x) => `<option value="${esc(x.id)}" ${x.id === F.run ? "selected" : ""}>${esc(x.title || x.task)}</option>`).join("")}</select></div>${!r ? '<div class="muted small">Pick one to see which steps it touched.</div>' : `<div class="fl-run">
+    return `<div class="side-card"><div class="pp-lh"><strong>Iteration</strong><select id="fl-run" aria-label="Iteration to highlight"><option value="">None highlighted</option>${[["Recent", rs.filter((x) => x.task)], ["Already merged", rs.filter((x) => !x.task)]].map(([l, xs]) => (xs.length ? `<optgroup label="${l}">${xs.map((x) => `<option value="${esc(x.id)}" ${x.id === F.run ? "selected" : ""}>${prNo(x)}${esc(x.title || x.task)}</option>`).join("")}</optgroup>` : "")).join("")}</select></div>${!r ? '<div class="muted small">Pick one to see which steps it touched.</div>' : `<div class="fl-run">
       <div><span class="est ${st[0]}">${esc(st[1])}</span> ${prsOf(r)} <span class="muted small">${esc(fmtAgo(parseFecha(r.date)))}</span></div>
-      <p><button type="button" class="linkish" data-ticket="${esc(r.task)}">${esc(r.title || r.task)}</button></p>
+      <p>${runName(r)}${r.by ? ` <span class="muted small">${r.by === "agent" ? "By the agent" : "By hand"}</span>` : ""}</p>
       ${r.summary ? `<p class="muted">${esc(r.summary)}</p>` : ""}
-      <dl><dt>${r.state === "failed" ? "Steps it was changing" : "Steps touched"}</dt><dd>${r.touched.length ? r.touched.map(stepLink).join(", ") : "None"}</dd>
+      <dl><dt>${r.state === "failed" ? "Steps it was changing" : "Steps touched"}</dt><dd>${r.touched.length ? r.touched.map(stepLink).join(", ") : r.outside.length ? "None" : "None: only documents or tests changed"}</dd>
       ${r.next.length ? `<dt>What comes right after</dt><dd>${r.next.map(stepLink).join(", ")}</dd>` : ""}
       ${r.changes.length ? `<dt>The map will change when it merges</dt><dd><ul>${r.changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></dd>` : ""}
       ${r.outside.length ? `<dt>${ICON.warn} Changes outside the map</dt><dd><ul class="mono small">${r.outside.map((f) => `<li>${esc(f)}</li>`).join("")}</ul></dd>` : ""}</dl>
@@ -169,7 +171,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
       ${s.change ? `<p class="fl-warn">${{ new: "New in an open pull request: it is not in the program yet.", changed: `An open pull request changes this step${s.was ? ` (now “${esc(s.was)}”)` : ""}.`, removed: "An open pull request removes this step." }[s.change]}</p>` : ""}
       ${stale ? `<p class="fl-warn">${ICON.warn} May be outdated: this code changed outside the agent.</p>` : ""}
       <dl><dt>Code</dt><dd>${s.anchors && s.anchors.length ? `<ul>${s.anchors.map((a) => `<li>${link(a)}</li>`).join("")}</ul>` : '<span class="muted">Not tied to a file.</span>'}</dd>
-      ${touched.length ? `<dt>Tickets that touched it</dt><dd><ul>${touched.map((r) => `<li><button type="button" class="linkish" data-ticket="${esc(r.task)}">${esc(r.title || r.task)}</button></li>`).join("")}</ul></dd>` : ""}</dl>
+      ${touched.length ? `<dt>Tickets that touched it</dt><dd><ul>${touched.map((r) => `<li>${runName(r)}</li>`).join("")}</ul></dd>` : ""}</dl>
       <div class="fl-acts">${canWrite() ? `<button type="button" class="btn small primary" data-wrong>Something is wrong here</button>` : ""}
       ${x.parent || s.change === "new" ? "" : has ? `<button type="button" class="btn small" data-fold="${esc(s.id)}">${F.open.has(s.id) ? "Collapse" : "Show what's inside"}</button>${stale ? act("data-expand", "Break down again") : ""}` : act("data-expand", "Break down")}</div></div></div>`;
   };
@@ -249,7 +251,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
       const was = F.data && F.data.job, first = !F.data, seen = F.data && F.data.runs[0] && F.data.runs[0].id;
       F.data = d; F.sent = "";
       if (d.runs[0] && (first || d.runs[0].id !== seen) && !F.want) F.run = d.runs[0].id;                      // a new iteration is highlighted when it arrives
-      if (F.want) { const r = d.runs.find((x) => x.task === F.want); F.want = ""; if (r) F.run = r.id; }
+      if (F.want) { const r = d.runs.find((x) => x.task === F.want || x.id === F.want); F.want = ""; if (r) F.run = r.id; }
       if (was && ["queued", "running"].includes(was.state) && d.job && d.job.state === "done") { if (d.job.kind === "expand") F.open.add(d.job.step); toast(d.job.kind === "expand" ? "Step broken down" : "Map ready"); }
       const open = document.activeElement && host.contains(document.activeElement) && document.activeElement.id === "fl-run";
       if (!F.edit && !open) draw();
@@ -295,6 +297,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
     else if ("fold" in D) { F.open.has(D.fold) ? F.open.delete(D.fold) : F.open.add(D.fold); draw(); }
     else if ("go" in D) { F.sel = D.go; const p = flowFind(F.data, D.go); if (p && p.parent) F.open.add(p.parent); draw(); }
     else if ("ticket" in D) onTicket(D.ticket);
+    else if ("run" in D) { F.run = D.run; F.sel = null; draw(); }
     else if ("z" in D) { F.zoom = D.z === "0" ? 0 : Math.max(0.4, Math.min(1.6, F.zoom * Number(D.z))); canvas(); }
     else if ("unsel" in D) { F.sel = null; draw(); }
     else if ("build" in D) { if (F.data.exists) confirmBox("Redraw the map", "The agent reads the code again and redraws the map. Your corrections and the names that are still true are kept. It costs up to $0.60 of your plan.", "Redraw", () => { ask("build"); }); else ask("build"); }

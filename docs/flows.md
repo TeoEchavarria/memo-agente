@@ -11,6 +11,7 @@ Pestaña **Flows** de cada proyecto. Es la lógica interna del código traducida
 |---|---|
 | Ver qué tocó el último cambio | Se resalta solo. A un lado: ticket, PR, pasos tocados, lo que sigue en la cadena y los archivos fuera del mapa |
 | Ver qué tocó otro ticket | El selector *Iteration*, o la línea «Touched: …» del ticket en Threads |
+| Ver qué tocó un PR de antes de tener mapa | *Iteration* → *Already merged*: los últimos 40 cambios de la rama de entrada, leídos de git sin gastar tokens |
 | Entender un paso | Clic en el paso: qué hace y enlace a su archivo y función en GitHub |
 | Ver un paso por dentro | *Break down*. Se abre en su sitio; el resto sigue igual |
 | Decir que un paso falla | *Something is wrong here*: crea un ticket que ya dice en qué archivo y función está |
@@ -40,7 +41,8 @@ Pestaña **Flows** de cada proyecto. Es la lógica interna del código traducida
 
 ## Límites
 - El mapa lo redacta un modelo y puede simplificar de más. Lo comprobable (qué tocó cada cambio y qué quedó fuera) sale de git.
-- Un PR hecho a mano no actualiza el mapa: marca sus pasos como «May be outdated».
+- Un PR hecho a mano queda en el historial («By hand») pero no actualiza el mapa: marca sus pasos como «May be outdated».
+- El historial se cruza con el mapa actual: un PR viejo sobre código que ya no existe sale como «Changes outside the map».
 
 ## Pruebas
 `tests/test_mapa.py` (operaciones, anclas, PR abierto, fusionado y cerrado, correcciones, permisos) · `node scripts/flows_jsdom.js` (pestaña, con jsdom) · `make smoke` (cabecera y rutas) · `make demo` carga el proyecto de ejemplo `price-watch`.
