@@ -142,7 +142,7 @@ function flowsPanel(host, id, { gone, onTicket }) {
   /* who is in charge of each step: a face on the card, a filter above the map, and a selector in the panel */
   const people = () => F.data.people || [], owner = (i) => people().find((p) => p.login === (F.data.owners || {})[i]);
   const face = (p, i = people().indexOf(p)) => `<span class="fl-face p${i % 6}" aria-hidden="true">${esc(initials(p.name))}</span>`;
-  const team = () => { const own = Object.values(F.data.owners || {}); return people().filter((p) => own.includes(p.login)).map((p) => `<button type="button" class="fl-who ${F.only === p.login ? "on" : ""}" data-only="${esc(p.login)}" aria-pressed="${F.only === p.login}" title="Show the steps ${esc(p.name)} is in charge of">${face(p)}${esc(p.name.split(" ")[0])}</button>`).join(""); };
+  const team = () => { const own = Object.values(F.data.owners || {}); if (!own.length || F.edit) return ""; return `<div class="fl-team" role="group" aria-label="People in charge">` + people().filter((p) => own.includes(p.login)).map((p) => `<button type="button" class="fl-who ${F.only === p.login ? "on" : ""}" data-only="${esc(p.login)}" aria-pressed="${F.only === p.login}" title="Show the steps ${esc(p.name)} is in charge of">${face(p)}${esc(p.name.split(" ")[0])}</button>`).join("") + "</div>"; };
   const charge = (s) => { if (!people().length) return ""; const p = owner(s.id); return `<dt>In charge</dt><dd class="fl-charge">${p ? face(p) : '<span class="fl-face none" aria-hidden="true">?</span>'}${canWrite() ? `<select data-charge aria-label="Who is in charge of ${esc(s.name)}"><option value="">Nobody yet</option>${people().map((x) => `<option value="${esc(x.login)}" ${p === x ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select>` : `<span>${esc(p ? p.name : "Nobody yet")}</span>`}</dd>`; };
 
   const runCard = () => {
@@ -229,7 +229,8 @@ function flowsPanel(host, id, { gone, onTicket }) {
     if (!$("#fl-split", host).onpointerdown) cvSplit($("#fl-split", host), { key: "memo.flow.side", start: 340 }, canvas);
     const pend = F.data.runs.filter((r) => r.state === "open" && r.changes.length).length;
     $("#fl-bar", host).innerHTML = F.edit ? `<strong>Editing</strong><span class="muted small">Nothing changes until you choose what to do with it.</span><span class="grow"></span>`
-      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${team()}${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
+      : `<span class="fl-key"><i class="touched"></i>Touched</span><span class="fl-key"><i class="next"></i>Right after</span>${pend ? '<span class="fl-key"><i class="new"></i>Pending in a pull request</span>' : ""}<span class="grow"></span>${canWrite() ? `<button type="button" class="btn small" data-edit>${ICON.pencil} Edit flow</button>` : ""}`;
+    $("#fl-bar", host).insertAdjacentHTML("beforeend", team());
     canvas(); side();
   };
 
