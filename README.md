@@ -80,6 +80,7 @@ Con `GITHUB_TOKEN` en `.env` (fine-grained: Contents RW, Pull requests RW, Metad
 ![Jobs](docs/img/01-jobs.png)
 ![Tasks de un job](docs/img/02-job-tasks.png)
 ![Runs](docs/img/03-job-runs.png)
+![Flows: el mapa del programa](docs/img/06-flows.png)
 ![Catalog con SQL](docs/img/04-catalog-sql.png)
 
 Una interfaz **oscura, en inglés, con la estructura del workspace de Azure Databricks**, para ver y editar todo lo del agente:

@@ -55,16 +55,16 @@ async function page(flow, readOnly = false) {
 (async () => {
   // 1. the map: one button per step, the back arrow does not hang the layout, names are escaped, failed and outdated marks
   let p = await page(view());
-  assert.strictEqual(p.d.querySelectorAll("#fl-graph [data-step]").length, 4);
-  assert.strictEqual(p.$("#fl-graph [data-step] b b"), null);
-  assert.strictEqual(p.d.querySelectorAll("#fl-graph .fe").length, 4);
-  assert.strictEqual(p.d.querySelectorAll(".fs.failed").length, 1);
-  assert.ok(p.$('[data-step="db"]').textContent.includes("May be outdated"));
+  assert.strictEqual(p.d.querySelectorAll("#fl-canvas [data-step]").length, 4);
+  assert.strictEqual(p.$("#fl-canvas [data-step] b b"), null);
+  assert.strictEqual(p.d.querySelectorAll("#fl-canvas .cv-edge").length, 4);
+  assert.strictEqual(p.d.querySelectorAll(".cv-card.failed").length, 1);
+  assert.ok(p.$('[data-step="db"]').textContent.includes("Outdated?"));
   assert.ok(p.$("#fl-side").textContent.includes("x.py"));
   // 2. only the step you open shows its inside
-  await p.click('.fn-fold[data-fold="clean"]');
-  assert.strictEqual(p.d.querySelectorAll("#fl-graph [data-step]").length, 6);
-  await p.click('.fn-fold[data-fold="clean"]');
+  await p.click('.cv-fold[data-fold="clean"]');
+  assert.strictEqual(p.d.querySelectorAll("#fl-canvas [data-step]").length, 6);
+  await p.click('.cv-fold[data-fold="clean"]');
   // 3. the selected step links to its line on GitHub, and "Something is wrong here" sends that step
   await p.click('[data-step="scraping"]');
   assert.strictEqual(p.$(".fl-step a.mono").href, "https://github.com/t/web/blob/dev/src/s.py#L7");
@@ -78,7 +78,7 @@ async function page(flow, readOnly = false) {
   assert.strictEqual(p.d.querySelectorAll("#fl-run optgroup").length, 2);
   await p.click('[data-step="db"]');
   await p.click('.fl-step [data-run="h1"]');
-  assert.ok(p.$("#fl-side").textContent.includes("By hand") && p.$("#fl-run").value === "h1" && p.d.querySelectorAll(".fs.touched").length === 1);
+  assert.ok(p.$("#fl-side").textContent.includes("By hand") && p.$("#fl-run").value === "h1" && p.d.querySelectorAll(".cv-card.touched").length === 1);
 
   // 4. edit: remove a step (the chain closes), rename; "the code should work this way" sends the operations as a ticket
   p = await page(view());
@@ -109,6 +109,14 @@ async function page(flow, readOnly = false) {
   assert.strictEqual(url, "/projects/web/flow/correct");
   assert.deepStrictEqual(body.ops.map((o) => o.op), ["step", "remove_edge", "edge", "edge"]);
   assert.strictEqual(p.$("[data-continue]"), null);
+
+  // 5b. the + on an arrow puts the step right there and keeps the condition on the first half
+  await p.click("[data-edit]");
+  await p.click('[data-insert="ok|db"]');
+  await p.set('[data-ed="name"]', "Round prices");
+  await p.click("[data-continue]");
+  await p.submit();
+  assert.deepStrictEqual(p.sent.pop()[1].ops, [{ op: "step", id: "new-step", name: "Round prices", kind: "step", note: "" }, { op: "remove_edge", from: "ok", to: "db" }, { op: "edge", from: "ok", to: "new-step", label: "Yes" }, { op: "edge", from: "new-step", to: "db", label: "" }]);
 
   // 6. no map yet: Build map; while it draws, the button says so; when blocked, it shows why
   p = await page(view({ exists: false, steps: [], edges: [], detail: {}, runs: [] }));

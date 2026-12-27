@@ -59,43 +59,67 @@ async function pageRuns() {
 async function pageRun(key, id) {
   crumbs.innerHTML = crumb([`<a href="#/jobs">Jobs &amp; Pipelines</a>`, `<a href="#/jobs/${esc(key)}">${esc(key)}</a>`, "Run " + esc(id)]);
   view.innerHTML = loading;
-  const draw = async () => {
+  let tab = null, sel = null, zoom = 0, z = 1, last = "", tasks = null;
+  /* the arrows come from the job as it is today; a task that is no longer there still shows, without arrows */
+  const shape = async (r) => {
+    let job = [];
+    try { job = (await S.get("/jobs/" + encodeURIComponent(key))).tasks; } catch { /* the job may be gone: its runs stay */ }
+    return (r.tareas || []).map((t) => job.find((x) => x.key === t.key) || { key: t.key, kind: { notebook_task: "agent", spark_python_task: "script", run_job_task: "run_job", condition_task: "condition", python_wheel_task: "wheel" }[t.tipo] || "unsupported", type: t.tipo || "", level: 0, depends_on: [] });
+  };
+  const draw = async (force) => {
     const state = await loadJobState();
     const j = (state.jobs || {})[key];
     const r = j && (j.runs || []).find((x) => x.id === id);
     if (!r) { view.innerHTML = empty("Run not found", `It may be older than the history the worker keeps (50 runs per job). <a href="#/runs">Back to Job runs</a>`); return; }
-    const dur = runDuration(r);
-    view.innerHTML = `<div class="page-head"><span class="icon-box">${ICON.jobs}</span><h1>${esc(j.nombre || key)}</h1><span class="muted mono">run ${esc(r.id)}</span></div>
-      <p class="sub">${runStatus(r.estado)} &nbsp; ${esc(fmtTime(Date.parse(r.inicio)))} &nbsp;·&nbsp; ${esc(triggerLabel(r.disparador))}</p>
-      <div class="detail"><div class="panel"><div class="kv">
-        <div class="k">Job</div><div><a href="#/jobs/${esc(key)}">${esc(j.nombre || key)}</a></div>
-        <div class="k">Started</div><div>${esc(fmtTime(Date.parse(r.inicio)))}</div>
-        <div class="k">Duration</div><div class="num">${fmtDur(dur)}</div>
-        <div class="k">Trigger</div><div>${esc(triggerLabel(r.disparador))}</div></div>${r.error ? `<div class="errbox">${esc(r.error)}</div>` : ""}</div>
-        <div class="panel"><div class="kv"><div class="k">Cost</div><div class="num">${fmtUsd(r.usd)}</div><div class="k">Tokens</div><div class="num">${fmtInt(r.tokens)}</div></div></div></div>
-      ${timelinePanels(r)}
-      <h2 style="margin-top:22px">Tasks</h2>
-      <div class="panel"><div class="table-wrap"><table><thead><tr><th>Task</th><th>Type</th><th>Status</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th><th>Details</th></tr></thead><tbody>
-      ${(r.tareas || []).map((t) => `<tr><td><b>${esc(t.key)}</b></td><td class="muted">${esc(t.tipo || "–")}</td><td>${runStatus(t.estado)}</td>
-        <td class="r num">${fmtDur(t.inicio && t.fin ? (Date.parse(t.fin) - Date.parse(t.inicio)) / 1000 : null)}</td><td class="r num">${fmtInt(t.tokens)}</td><td class="r num">${fmtUsd(t.usd)}</td>
-        <td style="white-space:normal;color:var(--bad)">${esc(t.error || "")}</td></tr>${t.salida ? `<tr><td colspan="7" style="white-space:normal"><div class="hint">Output of ${esc(t.key)}</div><pre class="preview" style="padding:8px 0;max-height:200px">${esc(t.salida)}</pre></td></tr>` : ""}`).join("") || `<tr><td colspan="7">${empty("No tasks recorded", "")}</td></tr>`}</tbody></table></div></div>`;
+    const now = JSON.stringify(r);
+    if (!force && now === last) return;                      // nothing new: do not move what the person is reading
+    if (now !== last) tasks = await shape(r);
+    last = now;
+    const ts = r.tareas || [], ran = byKey(r);
+    if (!tab) tab = ts.length > 1 ? "graph" : (r.eventos || []).length ? "timeline" : "graph";
+    view.innerHTML = `<div id="run-page"><div class="page-head"><span class="icon-box">${ICON.jobs}</span><h1>${esc(j.nombre || key)}</h1><span class="muted mono">run ${esc(r.id)}</span>${runStatus(r.estado)}</div>
+      ${r.error ? `<div class="errbox">${esc(r.error)}</div>` : ""}
+      <div class="tabs" role="tablist">${[["graph", "Graph"], ["timeline", "Timeline"], ["list", "List"]].map(([v, l]) => `<button type="button" role="tab" data-tab="${v}" aria-selected="${tab === v}">${l}</button>`).join("")}</div>
+      <div class="job-layout"><div>${!ts.length ? empty("No tasks recorded", "") : tab === "graph" ? `<div class="cv-panel">${cvFrame("canvas")}</div>` : tab === "timeline" ? runBars(r, sel) + runEvents(r) : runList(ts, sel)}</div><aside class="side" id="side">${sel && ran[sel] ? taskResult(ran[sel], tasks.find((t) => t.key === sel)) : ""}${runFacts(r, j, key)}</aside></div></div>`;
+    const canvas = $("#canvas"), paint = () => { z = cvPaint(canvas, taskGraph(tasks, { sel, ran }), zoom); };
+    if (canvas) paint();
+    $("#run-page").onclick = (ev) => {                       // on the page itself, not on `view`: that one outlives it
+      const b = ev.target.closest("[data-tab],[data-task],[data-z],[data-unsel]");
+      if (!b || ev.target.closest("a")) return;
+      if ("z" in b.dataset) { zoom = cvStep(z, b.dataset.z); paint(); return; }
+      if ("tab" in b.dataset) tab = b.dataset.tab; else sel = "task" in b.dataset && b.dataset.task !== sel ? b.dataset.task : null;
+      draw(true).catch(() => {});
+    };
   };
-  try { await draw(); } catch (e) { view.innerHTML = errorBox(e, "the worker state"); }
+  try { await draw(true); } catch (e) { view.innerHTML = errorBox(e, "the worker state"); }
   schedule(() => draw().catch(() => {}));
 }
+const runFacts = (r, j, key) => { const res = r.recursos || {}, row = (k, v) => (v ? `<div class="row"><span>${k}</span><span>${v}</span></div>` : "");
+  const chips = (list, one) => (list && list.length ? list.slice(0, 12).map(one || ((x) => `<span class="chip">${esc(x)}</span>`)).join(" ") + (list.length > 12 ? ` <span class="muted">+${list.length - 12} more</span>` : "") : "");
+  return `<details class="sec" open><summary>${ICON.caret}Run details</summary>${row("Job", `<a href="#/jobs/${esc(key)}">${esc(j.nombre || key)}</a>`)}${row("Started", esc(fmtTime(Date.parse(r.inicio))))}${row("Duration", `<span class="num">${fmtDur(runDuration(r))}</span>`)}${row("Launched", esc(triggerLabel(r.disparador)))}${row("Cost", `<span class="num">${fmtUsd(r.usd)}</span>`)}${row("Tokens", `<span class="num">${fmtInt(r.tokens)}</span>`)}
+    ${row("Parameters", chips(Object.entries(r.parametros || {}).map(([k, v]) => `${k}: ${v}`)))}</details>
+    ${Object.values(res).some((x) => x && x.length) ? `<details class="sec" open><summary>${ICON.caret}What it touched</summary>${row("Projects", chips(res.proyectos, (x) => `<a class="chip" href="#/projects/${encodeURIComponent(x)}">${esc(x)}</a>`))}${row("Agents", chips(res.agentes))}${row("Branches", chips(res.ramas))}${row("Pull requests", chips(res.prs, (x) => (/^https:\/\/github\.com\//.test(x) ? `<a class="chip" href="${esc(x)}" target="_blank" rel="noopener">#${esc(x.split("/").pop())}</a>` : `<span class="chip">${esc(x)}</span>`)))}${row("Environments", chips(res.ambientes))}${row("Files", chips(res.archivos))}</details>` : ""}`; };
+const taskResult = (t, def) => { const [tone, icon] = TASK_LOOK[(def || {}).kind] || TASK_LOOK.unsupported;
+  return `<div class="side-card task-panel"><div class="fl-head">${cvIcon(tone, icon)}<span><strong>${esc(t.key)}</strong><small>${esc(KIND_LABEL[(def || {}).kind] || t.tipo || "")}</small></span><button type="button" class="icon-btn" data-unsel aria-label="Close">${ICON.cross}</button></div>
+    <div class="task-res"><p>${runStatus(t.estado)} <span class="muted num">${fmtDur(taskSecs(t))} · ${fmtInt(t.tokens)} tokens · ${fmtUsd(t.usd)}</span></p>${t.error ? `<h4>Error</h4><div class="errbox">${esc(t.error)}</div>` : ""}${t.salida ? `<h4>Output</h4><pre class="preview">${esc(t.salida)}</pre>` : t.error ? "" : '<p class="muted">This task left no output.</p>'}</div></div>`; };
+/* Timeline view: one bar per task on the run's clock */
+function runBars(r, sel) {
+  const ts = r.tareas || [], a = Date.parse(r.inicio), end = Math.max(...ts.map((t) => Date.parse(t.fin || "") || 0), Date.parse(r.fin || "") || Date.now()), all = Math.max(end - a, 1000);
+  return `<div class="panel tb"><div class="tb-row tb-head"><span></span><span class="tb-lane">${[0, 0.25, 0.5, 0.75].map((f) => `<i style="left:${f * 100}%">+${fmtDur((all * f) / 1000)}</i>`).join("")}</span></div>
+    ${ts.map((t) => { const s = Date.parse(t.inicio || "") || a, w = Math.max(0, (Date.parse(t.fin || "") || (t.estado === "Running" ? Date.now() : s)) - s);
+      return `<button type="button" class="tb-row ${t.key === sel ? "sel" : ""}" data-task="${esc(t.key)}"><span class="tb-name ${STATUS_KIND[t.estado] || "idle"}">${ICON[STATUS_KIND[t.estado] || "idle"]}<span>${esc(t.key)}</span></span><span class="tb-lane"><b class="${STATUS_KIND[t.estado] || "idle"}" style="left:${((s - a) / all) * 82}%;width:max(4px,${(w / all) * 82}%)"></b><small class="num" style="left:calc(max(4px,${(w / all) * 82}%) + ${((s - a) / all) * 82}% + 8px)">${t.inicio ? fmtDur(w / 1000) : esc(t.estado)}</small></span></button>`; }).join("")}</div>`;
+}
+const runList = (ts, sel) => `<div class="panel"><div class="table-wrap"><table><thead><tr><th>Status</th><th>Task</th><th>Type</th><th class="r">Duration</th><th class="r">Tokens</th><th class="r">Cost</th></tr></thead><tbody>
+  ${ts.map((t) => `<tr class="click ${t.key === sel ? "sel" : ""}" data-task="${esc(t.key)}"><td>${runStatus(t.estado)}</td><td><button type="button" class="linkish">${esc(t.key)}</button></td><td class="muted">${esc(t.tipo || "–")}</td><td class="r num">${fmtDur(taskSecs(t))}</td><td class="r num">${fmtInt(t.tokens)}</td><td class="r num">${fmtUsd(t.usd)}</td></tr>`).join("")}</tbody></table></div></div>`;
 
 /* Timeline: only the important steps of a run (project, size, assessment, branch, files changed, result), not every tool call. */
 const EVENT_LABEL = { proyecto: "Project", talla: "Size", valoracion: "Assessment", pregunta: "Question", plan: "Plan", agente_inicia: "Agent", rama: "Branch",
   archivo_modificado: "File", pr: "Pull request", despliegue: "Deploy", validacion: "Validation", resultado: "Result", error: "Error" };
 
-function timelinePanels(r) {
+function runEvents(r) {
   const ev = r.eventos || [];
   if (!ev.length) return "";
-  const res = r.recursos || {};
-  const chips = (title, list, one) => list && list.length ? `<div class="k">${title}</div><div>${list.slice(0, 12).map(one || ((x) => `<span class="chip mono">${esc(x)}</span>`)).join(" ")}${list.length > 12 ? ` <span class="muted">+${list.length - 12} more</span>` : ""}</div>` : "";
   const t0 = Date.parse(ev[0].t);
-  const rows = ev.map((e) => `<li class="tl ${e.tipo === "error" ? "bad" : ""}"><span class="tl-t num">+${fmtDur(Math.max(0, (Date.parse(e.t) - t0) / 1000))}</span>
-    <span class="chip">${esc(EVENT_LABEL[e.tipo] || e.tipo)}</span><span class="tl-x">${esc(e.texto)}${e.tarea ? ` <span class="muted">· ${esc(e.tarea)}</span>` : ""}</span></li>`).join("");
-  return `<h2 style="margin-top:22px">Timeline</h2><div class="detail"><div class="panel"><ul class="timeline">${rows}</ul></div>
-    <div class="panel"><div class="kv">${chips("Projects", res.proyectos, (x) => `<a class="chip mono" href="#/projects/${encodeURIComponent(x)}">${esc(x)} · threads</a>`)}${chips("Agents", res.agentes)}${chips("Branches", res.ramas)}${chips("Pull requests", res.prs)}${chips("Environments", res.ambientes)}${chips("Files changed", res.archivos)}</div></div></div>`;
+  return `<h2 class="after">What happened</h2><div class="panel"><ul class="timeline">${ev.map((e) => `<li class="tl ${e.tipo === "error" ? "bad" : ""}"><span class="tl-t num">+${fmtDur(Math.max(0, (Date.parse(e.t) - t0) / 1000))}</span>
+    <span class="chip">${esc(EVENT_LABEL[e.tipo] || e.tipo)}</span><span class="tl-x">${esc(e.texto)}${e.tarea ? ` <span class="muted">· ${esc(e.tarea)}</span>` : ""}</span></li>`).join("")}</ul></div>`;
 }
