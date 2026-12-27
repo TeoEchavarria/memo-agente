@@ -863,7 +863,11 @@ def _respuestas_sin_espejar(d: Path, env: dict, semillas: Path, tid: str, ms: li
         return []
 
 
-def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str) -> dict:
+class SinPermiso(Exception):
+    """El rol de la persona no alcanza para ESTE caso de una ruta que en general si puede usar (HTTP 403)."""
+
+
+def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str, puede_prod: bool = True) -> dict:
     """Acepta los PR abiertos de una solicitud: saca el borrador, squash merge y borra la rama. Si la solicitud espera tu validacion, la valida tambien
     (despues del merge, para que un merge rechazado no deje el hilo cerrado)."""
     ps = proyectos.cargar_proyectos(semillas, d)
@@ -879,13 +883,20 @@ def merge_solicitud(d: Path, env: dict, semillas: Path, proyecto: str, tid: str)
     por_repo = {r.repo.lower(): r for r in p.repos}
     tk = _token_github(d, env, proyecto)
     hechos, borradas = [], 0
+    if not puede_prod:                                              # fusionar hacia produccion es promover por otra via: pide el mismo rol
+        prods = {r.repo.lower(): r.cadena[-1].nombre for r in p.repos if len(r.cadena) > 1}
+        for x in pendientes:
+            ref = entrega.partir_url(x["url"])
+            if ref and x.get("base") and x["base"] == prods.get(ref[0].lower()):
+                raise SinPermiso("This pull request targets production; it needs the same role as promoting (lead).")
     for x in pendientes:
         ref = entrega.partir_url(x["url"])
         rp = por_repo.get(ref[0].lower()) if ref else None
         if rp is None:
             raise ValueError("That pull request does not belong to this project's repositories.")
         try:
-            r = entrega.mergear(x["url"], ref[0], rp.rama_base, tk, rama_prod=rp.rama_prod, solo_claude=False, permitidas=tuple(b.nombre for b in rp.cadena))
+            cad = rp.cadena if puede_prod or len(rp.cadena) == 1 else rp.cadena[:-1]
+            r = entrega.mergear(x["url"], ref[0], rp.rama_base, tk, rama_prod=rp.rama_prod if puede_prod else "", solo_claude=False, permitidas=tuple(b.nombre for b in cad))
         except repos.ErrorGit as e:
             raise ValueError((f"PR #{hechos[-1]} was merged, but " if hechos else "") + f"PR #{ref[1]} could not be merged. {e}") from None
         _CACHE_PR.pop(x["url"], None)
@@ -976,8 +987,9 @@ def _pipelines_de(r, cad, i: int, tk: str) -> dict:
     return {"pipelines": lista, **({"gate": gate} if gate else {})}
 
 
-def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict) -> dict:
-    """Lanza a mano un workflow que ESTA en la configuracion del proyecto (nunca uno cualquiera): `{repo, workflow}`."""
+def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: dict, puede_prod: bool = True) -> dict:
+    """Lanza a mano un workflow que ESTA en la configuracion del proyecto (nunca uno cualquiera): `{repo, workflow}`. El que corre sobre la rama de
+    produccion (un despliegue) exige `puede_prod`: es una promocion por otra via."""
     p = proyectos.cargar_proyectos(semillas, d).get(proyecto)
     if p is None:
         raise Falta("Project not found.")
@@ -990,6 +1002,9 @@ def correr_pipeline(d: Path, env: dict, semillas: Path, proyecto: str, cuerpo: d
         for pp in b.pipelines:
             if pp["workflow"] == wf:
                 ref = pp.get("ref") or (cad[i - 1].nombre if (pp.get("al") == "promover" and i) else b.nombre)
+                en_prod = len(cad) > 1 and (ref == cad[-1].nombre or (pp.get("al") == "merge" and i == len(cad) - 1))
+                if en_prod and not puede_prod:
+                    raise SinPermiso("This pipeline runs on production; it needs the same role as promoting (lead).")
                 try:
                     entrega.lanzar_workflow(r.repo, wf, ref, pp.get("inputs"), _token_github(d, env, proyecto))
                 except repos.ErrorGit as e:
@@ -1598,6 +1613,13 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
             q = parse_qs(urlsplit(self.path).query)
             return [q.get(k, [""])[0] for k in claves]
 
+        def _permite(self, metodo: str, ruta: str) -> bool:
+            """¿Quien hace esta peticion podria hacer esta otra? Sin modo equipo, siempre."""
+            if not modo_equipo(d, env):
+                return True
+            eqs = {pid: list(p.equipos) for pid, p in proyectos.cargar_proyectos(semillas, d).items()}
+            return permisos.permitido(equipos.cargar_equipos(d), self.quien, metodo, ruta, eqs, self.rol_fijo)
+
         def _atender(self, metodo: str) -> None:
             if not self._origen_ok():
                 return self._json(403, {"detail": "Host not allowed."})
@@ -1608,8 +1630,9 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 if self.headers.get(CABECERA[0]) != CABECERA[1]:
                     return self._json(403, {"detail": "Missing confirmation header."})
             self.quien = None
+            self.rol_fijo = None
             if modo_equipo(d, env) and not (ruta == "/health" or ruta.startswith("/auth/") or (metodo == "GET" and ruta == "/me")):
-                rol_fijo = "dev" if self._token_servicio() else None       # el agente: rol `dev` en todo, nunca `lead`
+                rol_fijo = self.rol_fijo = "dev" if self._token_servicio() else None       # el agente: rol `dev` en todo, nunca `lead`
                 self.quien = None if rol_fijo else sesiones.leer(d, sesiones.de_cookie(self.headers.get("Cookie")))
                 if not rol_fijo and not self.quien:
                     return self._json(401, {"detail": "Sign in with GitHub first.", "login": "/api/settings/auth/login"})
@@ -1626,6 +1649,8 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 codigo, cuerpo = self._despachar(metodo, ruta)
             except Falta as e:
                 codigo, cuerpo = 404, {"detail": str(e)}
+            except SinPermiso as e:
+                codigo, cuerpo = 403, {"detail": str(e)}
             except CT.NoExiste as e:
                 codigo, cuerpo = 404, {"detail": str(e)}
             except ValueError as e:
@@ -1718,7 +1743,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 if metodo == "GET" and not m.group(2):
                     return 200, solicitudes(d, env, semillas, m.group(1), parse_qs(urlsplit(self.path).query).get("sync", ["0"])[0] == "1")
                 if metodo == "POST" and m.group(2) and m.group(3) == "/merge":
-                    return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2))
+                    return 200, merge_solicitud(d, env, semillas, m.group(1), m.group(2), self._permite("POST", f"/projects/{m.group(1)}/promote"))
                 if metodo == "POST" and not m.group(2):
                     return 200, crear_solicitud(d, env, semillas, m.group(1), self._cuerpo())
                 if metodo == "GET" and m.group(2) and not m.group(3) and parse_qs(urlsplit(self.path).query).get("body", ["0"])[0] == "1":
@@ -1752,7 +1777,7 @@ def crear_manejador(d: Path, env: dict, semillas: Path = RAIZ / "config"):
                 return 200, proponer_config(d, env, semillas, m.group(1), self._cuerpo())
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/pipelines/run", ruta)
             if m and metodo == "POST":
-                return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo())
+                return 200, correr_pipeline(d, env, semillas, m.group(1), self._cuerpo(), self._permite("POST", f"/projects/{m.group(1)}/promote"))
             m = re.fullmatch(r"/projects/([a-z][a-z0-9_-]{0,40})/config(?:-(source))?", ruta)
             if m and not m.group(2) and metodo == "GET":
                 q = parse_qs(urlsplit(self.path).query)
