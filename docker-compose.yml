@@ -36,7 +36,7 @@ services:
   ajustes:
     build: {context: ., args: {VERSION: "${VERSION:-}"}}
     image: memo-agente:local
-    profiles: [ui]
+    profiles: [ui, movil]
     container_name: memo-ajustes
     command: ["python", "-m", "agente.ajustes"]
     restart: unless-stopped
@@ -62,6 +62,33 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # App movil (docs/app-movil.md): llama a Memo, deja el estado del agente y recoge las ordenes de la app. No publica puertos.
+  puente:
+    build: {context: ., args: {VERSION: "${VERSION:-}"}}
+    image: memo-agente:local
+    profiles: [movil]
+    container_name: memo-puente
+    command: ["python", "-m", "agente.puente"]
+    restart: unless-stopped
+    depends_on:
+      ajustes: {condition: service_healthy}
+    environment:
+      MEMO_URL: ${MEMO_URL:-}
+      MEMO_TOKEN: ${MEMO_TOKEN:-}
+      AJUSTES_TOKEN: ${AJUSTES_TOKEN:-}
+      WORKDIR: /work
+    volumes:
+      - ajustes:/ajustes:ro                     # la conexion con Memo que se guarda en la interfaz
+      - datos:/work:ro                          # jobs-estado.json
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
 
   # Interfaz estilo Databricks (nginx). Va aqui porque comparte el volumen `datos`.
   ui:

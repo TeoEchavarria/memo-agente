@@ -2,7 +2,7 @@
 PY ?= .venv/bin/python
 export VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null)
 .DEFAULT_GOAL := help
-.PHONY: help test una politica up ui down open demo smoke logs
+.PHONY: help test una politica up ui movil down open demo smoke logs
 
 help:  ## muestra esta ayuda
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-9s %s\n", $$1, $$2}'
@@ -22,8 +22,11 @@ up:  ## solo el agente, en Docker
 ui:  ## agente + workspace web en http://localhost:8080
 	docker compose --profile ui up -d --build
 
+movil:  ## agente + workspace web + puente con la app movil (docs/app-movil.md)
+	docker compose --profile ui --profile movil up -d --build
+
 down:  ## detiene todo
-	docker compose --profile ui down
+	docker compose --profile ui --profile movil down
 
 open:  ## abre el workspace en el navegador
 	open http://localhost:$${UI_PUERTO:-8080}

@@ -1,0 +1,6 @@
+<resources>
+    <color name="fondo">#1B252F</color>
+    <style name="Theme.MemoAgente" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/fondo</item>
+    </style>
+</resources>
